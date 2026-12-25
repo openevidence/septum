@@ -21,7 +21,7 @@ def test_zero_tuning_knob_signature():
 
 
 def test_version_string():
-    assert septum.__version__ == "0.11.0"
+    assert septum.__version__ == "0.12.0"
 
 
 def test_empty_and_tiny_inputs():

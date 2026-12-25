@@ -8,10 +8,18 @@ import numpy as np
 from .io import load_transcripts
 from .result import SegmentationResult, _cell_polygons_geojson
 from .solver import _VALID_BACKENDS, _segment_single
+from .stainmap import locate_stain, relabel_stain
 from .tiling import TILE_TRIGGER_N, segment_tiled
 
-__version__ = "0.11.0"
-__all__ = ["__version__", "SegmentationResult", "load_transcripts", "segment"]
+__version__ = "0.12.0"
+__all__ = [
+    "__version__",
+    "SegmentationResult",
+    "load_transcripts",
+    "locate_stain",
+    "relabel_stain",
+    "segment",
+]
 
 
 def segment(

@@ -2,7 +2,7 @@
 
 **SEPTUM** is a zero-tuning-knob spatial transcript-to-cell segmentation engine for 2D and 3D subcellular spatial transcriptomics (Xenium, CosMx SMI, MERFISH, and sparse 2 µm binned Visium HD).
 
-Version 0.11.0 hardens SEPTUM on single-tile split-row invariance, jittered optical-duplicate fake-nucleus rejection, 60-gene deep-cell stain-free recovery, and coordinate/noise-box stability while retiring `_PROBE_TARGET` and `_K_MESO_MAX` and preserving community PR #11 and PR #12. Because 0.11.0 is a stability and hardening release, the 15-dataset unseen table below carries forward 0.10.0.
+Version 0.12.0 adds zero-Numba C++20/OpenMP blind 2D nuclear-stain registration (`locate_stain`, `relabel_stain`), rescuing 19/19 displaced CosMx fields (F1 0.3195 to 0.6264; 0.6276 without MALAT1/NEAT1) while moving 0 of 56.9M sound Xenium transcripts, 0 of 287 nulls, and 56/59 other CosMx fields (3/59 partly moved). Core `segment()` is bit-identical to 0.11.0.
 
 On the independent 15-dataset unseen evaluation (8 Xenium, 4 MERSCOPE, 3 CosMx), 0.10.0 reaches SEPTUM's highest prior 1:1 cytoplasm F1 at 0.7368 vs. 0.7304 in 0.7.0 (+0.0064, 95% CI [+0.0026, +0.0103], 11/0/4 win), lifting fg ARI (+0.0258, 15/0/0 win), median IoU (+0.0055, win), and matched-depth hybrid fraction (0.0856 to 0.0829, win), while prior control-probe unassigned dips (-0.0109).
 
@@ -14,12 +14,37 @@ In version 0.3.0's sealed evaluation, marker co-expression and hybrid-cell share
 
 On the version 0.3.0 four-tissue holdout below, cytoplasm F1 tied or trailed a plain 5 µm nuclear expansion by 0.1 to 5.5 points, while leading on membrane-only boundary F1 (3 of 3), cell IoU (3 of 4), and marker co-expression (4 of 4).
 
-On those 15 unseen datasets, 0.10.0 is undefeated on 1:1 cytoplasm F1 against ProSeg 3.2.0 (+0.2447, 15/0/0 win) and Baysor 0.9.0 (+0.2941, 15/0/0 win; less pure on MECR 3/0/12 vs. both), leads 5 µm expansion by +0.0098 (tied within CI; cleaner MECR -0.0025, 10/0/5 win), and ties 10 µm expansion (0.7637, -0.0269, 9/0/6). Canonicalizing the 24 open internal constants remains a standing target.
+On those 15 unseen datasets, 0.10.0 is undefeated on 1:1 cytoplasm F1 against ProSeg 3.2.0 (+0.2447, 15/0/0 win) and Baysor 0.9.0 (+0.2941, 15/0/0 win; less pure on MECR 3/0/12 vs. both), leads 5 µm expansion by +0.0098 (tied within CI; cleaner MECR -0.0025, 10/0/5 win), and ties 10 µm expansion (0.7637, -0.0269, 9/0/6). Canonicalizing the 29 open internal constants remains a standing target.
 
-Version 0.11.0 runs a deterministic C++20/OpenMP solver with optional nuclear priors and an optional FP64 CUDA backend, with zero user-facing tuning knobs. Twenty-four internal empirical cliff constants remain open in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md) (`_PROBE_TARGET` and `_K_MESO_MAX` retired; `_M_MAX_CAP = 8000` promoted on deep-cell sweep; new `hw_n_eff_floor = 2.0` added; 28 counting four derived multipliers including the 2D radius-doubling octave step 4).
+Version 0.12.0 runs a deterministic C++20/OpenMP solver and stain-registration engine with optional nuclear priors and FP64 CUDA, with zero tuning knobs. Twenty-nine empirical cliff constants remain open in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md) (24 core solver plus 5 stain-registration recall/scan constants; 33 with four derived multipliers).
 
 
-## What's new in 0.11.0
+## What's new in 0.12.0
+
+- **Zero-Numba C++20/OpenMP blind 2D stain registration (`locate_stain`, `relabel_stain`):** Detects rigid and affine nuclear-stain shifts directly from transcripts and nuclear IDs with no marker gene list, field borders, or micron constants, using only NumPy, SciPy, and SEPTUM's compiled C++20/OpenMP core.
+- **Rescues 19/19 displaced public CosMx lung fields:** Median 1:1 cytoplasm F1 jumps from 0.3195 to 0.6264 (+30.7 pp, +0.244 to +0.391 across all 19 fields) and reaches 0.6276 even when MALAT1 and NEAT1 are deleted from the input, while held-out MALAT1+NEAT1 nuclear containment rises from 32.2% to 75.2% (median 7.15 s per field on 8 threads).
+- **Nulls, whole Xenium slides, and all 59 non-displaced CosMx fields:** Moves 0 of 56,886,959 transcripts across five whole sound Xenium slides and 0 of 287 adversarial null windows (287/287 "cannot tell"), with 0 false "sound" calls across hopeless whole slides and 50 hopeless quarters. Across 59 other CosMx fields, 56/59 move 0 and 3/59 are partly moved.
+- **Hardened for binned grids, separated sections, and 64x noise:** Deduplicates per-nucleus points on synthetic 1–2 µm binned grids (10/10 recovered, 0/10 sound moved), uses an O(N) sparse hash grid in `relabel_stain` (100 mm gap: ~4.6 s, ~393 MB), and scans up to 16 tiles per scale past 64x real-radius random nuclei (5/5 seeds 31–35; 16/17 across 31–47; 0% noise moved).
+- **Bit-identical core segmentation:** `segment()` and `segment_tiled()` are untouched in 0.12.0, delivering 100% bit-identical outputs across 19/19 open and development datasets and matching 0.11.0 on 6x AB/BA 8-thread 1.04M breast timing (19.17 to 19.29 s, peak RSS 2317.2 to 2314.5 MB).
+
+### Blind 2D nuclear-stain registration benchmarks (0.12.0)
+
+| Benchmark | Delivered | Repaired (0.12.0) | Notes |
+|---|---:|---:|---|
+| CosMx 19 displaced fields median F1 | 0.3195 | 0.6264 | 19/19 improved (+0.244 to +0.391); nuclei F1 0.4756 to 1.0000 |
+| CosMx 19 displaced F1 (no MALAT1/NEAT1) | 0.3195 | 0.6276 | 19/19 improved; held-out MALAT1+NEAT1 in nuclei 32.2% to 75.2% |
+| CosMx 6 sound fields median F1 | 0.6853 | 0.6853 | 0/6 fields changed (bit-identical); nuclei F1 1.0000 |
+| CosMx 59 other lung fields unchanged (of 59) | — | 56 | 56/59 move 0; 3/59 partly moved (L6 F14 32.7%, L6 F29 5.0%, L12 F20 0.9%) |
+| Real 41 windows as delivered moved (of 41) | — | 4 | 37/41 sound (0 moved); 2 truly displaced + 2 partial moves (L6 F14, L12 F20) |
+| Adversarial null windows moved (of 287) | 0 | 0 | 41 real windows x 7 nulls; 287/287 verdict "cannot tell" |
+| Whole sound Xenium slides moved (of 56.9M) | 0 | 0 | 5 whole slides incl. breast_rep1 (74.85 s) |
+| Quantized 1–2 µm grids recovered (of 10) | 0 | 10 | 5 seeds x synthetic 1 µm and 2 µm binned grids; 0/10 sound moved |
+| Displaced beside 64x random nuclei (of 5) | 0 | 5 | 5/5 seeds recovered (real-radius noise; 0/5 for random-ID noise); 0% moved |
+
+<details>
+<summary>What was new in 0.11.0</summary>
+
+### What's new in 0.11.0
 
 - **Single-tile record coalescing (preserving PR #11 & PR #12):** Uses distinct-coordinate centering, rounded gene totals, and an O(N) post-sort merge of identical rows, raising single-tile 0.5+0.5, 0.3+0.7, and 30% split-row ARI from 0.2535 (stain-free) and 0.8461 (prior) to exact 1.0000 on continuous and binned grids (except single-occurrence distinct genes sharing one spot).
 - **Scale-invariant off-diagonal cross-gene duplicate validation:** Replaces global within-nucleus dispersion with a variance-stabilized off-diagonal Huber-White Z (`nc >= 2`, exact `sqrt(4 * sum V^2)` scaling, uniform weight-scale invariant), cutting jittered duplicate fake nuclei from 105-991 to 0 at 0.05-0.16 tx/µm² (with partial leakage at 0.6-1.5 tx/µm² and 8-128 fake nuclei; 0 at 400) while holding linear gradients at 0 and keeping full-depth small-tissue F1 within -0.3 pp (low-depth 15 tx/nucleus small crops lose 1.7-2.4 pp).
@@ -27,18 +52,20 @@ Version 0.11.0 runs a deterministic C++20/OpenMP solver with optional nuclear pr
 - **Unique-site radial-tiebreak query selection (retiring `_PROBE_TARGET`):** Reuses `_M_MAX_CAP = 8,000` with evenly spaced radial-rank tie-breaking on binned grids, lifting breast float32+10k ARI (0.5995 to 0.7914), all three adjacent noise-box tissue ARIs (0 false box cells), 50/50 3x thinning foreground ARI (+5.3 to +20.3 pp), and open-6 stain-free purity.
 - **Exact sparse site-mixture homophily & normalized LOO Dirichlet:** Replaces the 0.10.0 first-gene binned approximation with exact sparse site gene mixtures and normalizes the LOO Dirichlet denominator identically across CPU, reference, and CUDA backends.
 
-### Open-tier paired evaluation (0.10.0 vs. 0.11.0, development tier)
+</details>
 
-Measured from isolated prebuilt wheels on 16 CPU threads (development tier; 0.10.0's independent 15-dataset unseen evaluation is reported immediately below and was not re-run for 0.11.0).
+### Open-tier paired evaluation (0.11.0 vs. 0.12.0, development tier)
 
-| Dataset (reference type) | v0.10.0 F1 | v0.11.0 F1 | v0.11.0 AF | 2 µm | 3 µm | 5 µm | 10 µm | dMECR vs 0.3.1 | dMECR vs 5 µm |
+Core `segment()` outputs are 100% bit-identical between 0.11.0 and 0.12.0 (verified live across all 6 open and 5 development datasets; 0.10.0's independent 15-dataset unseen evaluation is reported below).
+
+| Dataset (reference type) | v0.11.0 F1 | v0.12.0 F1 | v0.12.0 AF | 2 µm | 3 µm | 5 µm | 10 µm | dMECR vs 0.3.1 | dMECR vs 5 µm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Xenium lung cancer (stain) | 0.6425 | 0.6425 | 0.9181 | 0.5878 | 0.6382 | 0.6379 | 0.6228 | -0.00251 | -0.00559 |
-| CosMx lung 6 (stain) | 0.7086 | 0.7087 | 0.8520 | 0.7246 | 0.7279 | 0.6617 | 0.6137 | +0.00313 | -0.00319 |
-| CosMx lung 9 (stain) | 0.6448 | 0.6449 | 0.7942 | 0.5982 | 0.6555 | 0.6204 | 0.5692 | -0.00160 | -0.00515 |
-| CosMx lung 12 (stain) | 0.6525 | 0.6526 | 0.7848 | 0.6077 | 0.6648 | 0.6481 | 0.5850 | +0.00145 | -0.00289 |
-| Xenium healthy kidney (exp) | 0.6815 | 0.6773 | 0.7359 | 0.3912 | 0.5377 | 0.6933 | 0.8598 | -0.00155 | -0.00113 |
-| Xenium kidney cancer (exp) | 0.7903 | 0.7902 | 0.8802 | 0.5626 | 0.6961 | 0.8376 | 0.9359 | -0.00107 | -0.00434 |
+| CosMx lung 6 (stain) | 0.7087 | 0.7087 | 0.8520 | 0.7246 | 0.7279 | 0.6617 | 0.6137 | +0.00313 | -0.00319 |
+| CosMx lung 9 (stain) | 0.6449 | 0.6449 | 0.7942 | 0.5982 | 0.6555 | 0.6204 | 0.5692 | -0.00160 | -0.00515 |
+| CosMx lung 12 (stain) | 0.6526 | 0.6526 | 0.7848 | 0.6077 | 0.6648 | 0.6481 | 0.5850 | +0.00145 | -0.00289 |
+| Xenium healthy kidney (exp) | 0.6773 | 0.6773 | 0.7359 | 0.3912 | 0.5377 | 0.6933 | 0.8598 | -0.00155 | -0.00113 |
+| Xenium kidney cancer (exp) | 0.7902 | 0.7902 | 0.8802 | 0.5626 | 0.6961 | 0.8376 | 0.9359 | -0.00107 | -0.00434 |
 
 *(Negative dMECR is cleaner after 1:1 matching and depth equalization; 0.10.0 to 0.11.0 mean deltas across the six open tissues: vs. 5 µm -0.00381 to -0.00371 [6/6 cleaner], vs. 3 µm -0.00153 to -0.00150 [6/6 to 5/6 cleaner], vs. 0.3.1 -0.00048 to -0.00036 [4/6 cleaner], vs. Baysor +0.00172 to +0.00142, and vs. ProSeg +0.00963 to +0.00980. On the open-6 stain-free crop panel (~350-cell 1-FOV CosMx crops), both-assigned ARI rises 0.5095 to 0.5127, outside-cell bg recall rises 0.4589 to 0.4711, and raw MECR improves 0.0586 to 0.0561, while mean F1 dips 0.3525 to 0.3491 and wall rises 18.37 to 20.95 s.)*
 
@@ -97,33 +124,34 @@ Two of the five unseen tissues derive nuclear priors from inner 45% radial cores
 
 *(Matched-depth 1:1 MECR on the five unseen tissues: 0.5.0 is cleaner by 0.0084 ± 0.0038 vs. held 0.4.0 and 0.0121 vs. 5 µm expansion, within tolerance of 3 µm expansion (0.0031 lower), and statistically tied with 0.3.0 (0.0013 ± 0.0029 higher). Unseen null checks returned 0/17 prior fake-nucleus failures across 40k–1.6M transcripts, 0/6 on 400k duplicate/triplet re-detection nulls, and 0/2 on tiled 1.6M stain-free nulls.)*
 
-### Development, synthetic, null, and runtime summary (0.10.0 vs. 0.11.0)
+### Development, synthetic, null, and runtime summary (0.11.0 vs. 0.12.0)
 
-| Check | v0.10.0 | v0.11.0 | Notes |
+| Check | v0.11.0 | v0.12.0 | Notes |
 |---|---:|---:|---|
-| Breast 2-FOV ROI F1 | 0.6910 | 0.6910 | Assigned fraction 0.9600 (exact parity) |
-| Ovary tiny multimodal F1 | 0.7323 | 0.7323 | Stain-free majority-aligned F1 0.4568 to 0.4366, AF 0.722 to 0.642 |
-| Breast rep1 ROI F1 (exp) | 0.6953 | 0.6953 | Assigned fraction 0.7202 (exact parity) |
-| Pancreas ROI F1 | 0.6103 | 0.6099 | Assigned fraction 0.9136 |
-| Brain ROI F1 (exp) | 0.6725 | 0.6732 | Assigned fraction 0.7254 (+0.07 pp) |
+| Breast 2-FOV ROI F1 | 0.6910 | 0.6910 | Assigned fraction 0.9600 (bit-identical) |
+| Ovary tiny multimodal F1 | 0.7323 | 0.7323 | Bit-identical to 0.11.0 |
+| Breast rep1 ROI F1 (exp) | 0.6953 | 0.6953 | Assigned fraction 0.7202 (bit-identical) |
+| Pancreas ROI F1 | 0.6099 | 0.6099 | Assigned fraction 0.9136 (bit-identical) |
+| Brain ROI F1 (exp) | 0.6732 | 0.6732 | Assigned fraction 0.7254 (bit-identical) |
 | S4 packed prior F1 | 0.9582 | 0.9582 | ARI 0.9570; bg recall 0.7219 |
-| S4 packed stain-free bg recall | 0.7538 | 0.7196 | Macro F1 0.9691, fg ARI 0.9881 (60/60 cells) |
-| S5 corrupted-prior ARI | 0.9517 | 0.9514 | Macro F1 0.9316 (0.9328 in 0.10.0) |
+| S4 packed stain-free bg recall | 0.7196 | 0.7196 | Macro F1 0.9691, fg ARI 0.9881 (60/60 cells) |
+| S5 corrupted-prior ARI | 0.9514 | 0.9514 | Macro F1 0.9316 |
 | S6 3D stacked F1 | 0.9902 | 0.9902 | ARI 0.9974, w_z 2.9368 |
 | Low-depth 20-tx/cell cyto AF | 0.9625 | 0.9625 | 576/576 cells, W 2.9705 |
 | Held-out 600-cell SF assigned | 0.9884 | 0.9884 | Mean over 2 held-out 600-cell SF seeds |
 | Held-out prior bg recall | 0.7501 | 0.7501 | Mean over 60/240/600-cell tissues (2 seeds each) |
 | Tile-50 checkerboard SF fails | 1 | 1 | Out of 13 seeds (max 6 cells); tile-70/100 0/6 |
 | Uniform nulls 40k-3.2M (prior) | 0 | 0 | 28/28 prior, 27/27 2D SF, 3/3 3D SF (40k–400k), 0/20 on-tx |
-| 60-gene deep-cell SF (600 / 2,000 tx/cell, 3 seeds) | 0.072-0.111 / 0.002-0.023 | 0.924-0.979 / 0.543-0.784 | 300-500 gene panels at 600 tx/cell: 0.22-0.24 vs. 0.09-0.11 |
-| Single-tile split-row ARI (0.5+0.5 / 0.3+0.7, SF & prior) | 0.2535 / 0.8461 | 1.0000 / 1.0000 | Exact on continuous & binned grids (single tile; see scope note) |
-| Jittered duplicate fake nuclei (0.05-0.16 tx/µm²) | 105-498 / 989-991 | 0 / 0 | 5%-20% dups (0.05-1.0 µm jitter); linear grad 0; see density note |
-| 1.04M breast wall time (s) | 14.5703 | 15.4934 | 10x AB/BA 16t (paired +0.50 s, 95% CI [+0.22, +1.06] s) |
-| 1.04M breast peak RSS (MB) | 2152.05 | 2158.10 | VmHWM (paired +2.80 MB, 95% CI [-2.00, +9.50] MB) |
+| 1.04M breast wall time (s) | 19.1702 | 19.2864 | 6x AB/BA 8t isolated wheels (within spread; bit-identical) |
+| 1.04M breast peak RSS (MB) | 2317.19 | 2314.47 | 6x AB/BA 8t VmHWM (-2.72 MB median) |
 
 *(Memory note: 5,099 MB v0.3.1 below predates chunked k-NN. Parquet I/O code (`io.py`) is unchanged in 0.11.0; 1M parquet VmHWM is within noise at 609.71 to 592.48 MB [95% CI [-19.67, +1.81] MB]. On 5,000-gene synthetic tissue, 0.11.0 reaches 0.5470 stain-free F1 in 0.69 s and 0.9689 prior F1 in 0.38 s.)*
 
-## Known issues (0.11.0)
+## Known issues (0.12.0)
+
+- **Blind stain-registration scope (2D only):** Registers 2D `(x, y)` only (`z` ignored), correcting whole-field shifts from 0.7 to ~15 radii (shifts of 15.75 nuclear radii or more on either axis return "cannot tell"). Verdict `"sound"` speaks only for heard tissue (`facts["heard"]`, 0.38–0.65 on half-beyond-reach slides); random-ID noise returns "cannot tell".
+- **Partial CosMx moves & sparse/thinned limits:** Local shifts apply on 3/59 other CosMx fields (L6 F14 32.7%, F29 5.0%, L12 F20 0.9%; 56/59 move 0). Unblurred `K^2`/`K^4` moments + unit-normal gap floor give 0/24 false `"sound"` on 5,000-gene nulls, 0/192 at 1–3% depth, and 3/126 (2.4%, 0 moved) on sparse 0.75–1.5 mm slide crops (0.002–0.038 tx/µm²); 3–10% depth more often calls `"cannot tell"`.
+- **Open stain-registration constants:** Five recall/scan constants (`SIDE`, `REACH`, tail percentiles, local mean width, `_MAX_FIRST_SCAN = 16`) join the 24 core-solver cliffs (29 empirical cliffs; 33 with four derived multipliers; 0% false moves across all sweeps).
 
 - **Small prior F1, low-depth small crops, and sparse nuclei:** Stain-4 rises 0.6621 to 0.6622 (3/4 up), while healthy kidney dips 0.6815 to 0.6773 (all-6 0.6867 to 0.6860), nine small Xenium crops dip 0.6957 to 0.6915 (60-cell lung crop 0.5861 to 0.5848), inner-45% CosMx lung 9 dips 0.7332 to 0.6888 (six-tissue mean 0.7837 to 0.7764; half-dropped lung 6 rises 0.5164 to 0.5365, raw MECR 0.0395 to 0.0285). On 36-100 nucleus Xenium crops thinned to 15 tx/nucleus, F1 falls 0.6913 to 0.6742 (-1.7 pp; 0.6394 to 0.6150 in independent 108-crop thinning, -0.3 pp at full depth). With very sparse priors (<5% of cells, e.g. 2 nuclei for 400 cells), removing the 4,000 ceiling can drop F1 (0.892 to 0.478 synthetic; real 1% nuclei mixed, <=0.5 pp loss at >=5%).
 - **Stain-free purity vs. coverage and adjacent noise:** On the open-6 stain-free crop panel (~350-cell 1-FOV CosMx crops), both-assigned ARI (0.5095 to 0.5127), outside-cell bg recall (0.4589 to 0.4711), and raw MECR (0.0586 to 0.0561) improve, while mean F1 dips (0.3525 to 0.3491) and ovary assigned fraction falls (0.722 to 0.642). On stain-free noise beside tissue, assigned noise rises (8.4% to 15.3%, 12.4% to 21.4%, 9.5% to 20.0%) while false noise-side cells drop >50% (25 to 10, 22 to 6, 7 to 4) and tissue ARI rises (0.662 to 0.974, 0.705 to 0.969, 0.764 to 0.961).
@@ -131,7 +159,7 @@ Two of the five unseen tissues derive nuclear priors from inner 45% radial cores
 - **Duplicate-rejection density range and large-panel deep cells:** Jittered duplicate rejection holds at 0/120 at 0.05-0.16 tx/µm², while high-density fields (0.6-1.5 tx/µm²) with 8-128 fake nuclei can still leak fake nuclei (0 at 400; still far fewer than 0.10.0). Deep-cell stain-free recovery reaches 0.924-0.979 (600 tx/cell) on 60-gene panels and 0.22-0.24 on 300-500 gene panels (still above 0.10.0's 0.09-0.11).
 - **Binned inputs, split-row scope, S4 recall, and checkerboard-35:** On large-panel 2 µm binned data supplied as one row per molecule, merging identical bin-gene rows can drop most or all cells (e.g. 36 to 0 on 200-gene 2 µm prior grids, matching 0.10.0 when rows are pre-summed per bin and gene). Exact 1.0000 split-row invariance holds within a single tile except when distinct single-occurrence genes share one exact spot. S4 stain-free bg recall dips (0.7538 to 0.7196, fg ARI 0.9881) and non-gating 35 µm checkerboard seed 31 edges up (1720 to 1830).
 - **Measured runtime and memory tradeoffs:** On 10x AB/BA 1.04M breast prior mode (16t), paired median wall rises +0.50 s (group medians 14.57 to 15.49 s, 95% CI [+0.22, +1.06] s) and VmHWM edges +2.80 MB (CI [-2.00, +9.50] MB). Open-6 stain-free wall rises 18.37 to 20.95 s, 3-FOV CosMx prior wall rises 10.5-13.2 s, and 3x alternating single-thread CPU time changes by +6.7% (Xenium lung prior), +17.5% (Xenium lung SF), +7.6% (CosMx lung 6 crop prior), and -11.1% (CosMx lung 6 crop SF).
-- **Unseen 15-dataset scope & remaining limits:** The 15-dataset unseen table carries forward 0.10.0 (not re-run for 0.11.0). Fake-nucleus 50-100 µm checkerboards still retain cells, `kappa_prior` remains dataset-wide, same-type minority cell-size differences remain open, and 24 open empirical constants remain (28 with 4 derived multipliers; `hw_n_eff_floor = 2.0` added; `SEAM_UNCLAIMED_FRAC` and `hw_gene_cap` not assessed on C3).
+- **Unseen 15-dataset scope & remaining limits:** The 15-dataset unseen table carries forward 0.10.0 (not re-run for 0.11.0/0.12.0). Fake-nucleus 50-100 µm checkerboards still retain cells, `kappa_prior` remains dataset-wide, same-type minority cell-size differences remain open, and 29 open empirical constants remain (24 core solver + 5 stain-registration constants; 33 with 4 derived multipliers; `SEAM_UNCLAIMED_FRAC` and `hw_gene_cap` not assessed on C3).
 
 ## Fixed in 0.3.1
 
@@ -171,7 +199,7 @@ Two of the five unseen tissues derive nuclear priors from inner 45% radial cores
 
 ![SEPTUM 0.3.0 benchmark overview](figures/plate1_benchmark_overview.png)
 
-*Historical version 0.3.0 figure; see the version 0.11.0 tables above for current numbers.*
+*Historical version 0.3.0 figure; see the version 0.12.0 tables above for current numbers.*
 
 ## Installation
 
@@ -189,6 +217,14 @@ pip install "septum[io,polygons]"
 
 ```python
 import septum
+
+# Optional: blindly check and repair 2D (x, y) nuclear-stain misregistration
+# (axial z is ignored here and passed through unchanged to segment())
+u, facts = septum.locate_stain(x, y, gene_id, nuclear_cell_id, n_threads=8)
+if facts["verdict"] == "moved":
+    nuclear_cell_id = septum.relabel_stain(
+        x, y, nuclear_cell_id, u, facts["radius"], n_threads=8
+    )
 
 res = septum.segment(
     x=x,
@@ -291,7 +327,7 @@ On the 34.5M Breast Rep1 slide, Chromium-calibrated MECR O/E is 0.431 (vs 0.432 
 
 ![SEPTUM 0.3.0 holdout, megascale, and downstream biology](figures/plate2_scale_blind_and_biology.png)
 
-*Historical version 0.3.0 figure; see the version 0.11.0 tables above for current numbers.*
+*Historical version 0.3.0 figure; see the version 0.12.0 tables above for current numbers.*
 
 ### Null calibration and stress tests
 
@@ -305,7 +341,7 @@ On the 34.5M Breast Rep1 slide, Chromium-calibrated MECR O/E is 0.431 (vs 0.432 
 - **Specificity vs ProSeg and unstained tissues:** On marker co-expression, ProSeg remains lower than SEPTUM on most tissues (at lower cytoplasm F1 and 3.0×–17× slower CPU runtime). On unstained Breast Rep1 and Mouse Brain, version 0.3.0 assigns fewer transcripts and has higher MECR/hybrid rate than 0.2.0 (see table above), and assigned UMI on the tiny 32k-row Visium HD patch drops from 36.0% to 19.8%.
 - **Stain-free edge cases:** Supply nuclear priors whenever available. Without nuclei, real stained ROI cytoplasm F1 is 0.37–0.42 (up from 0.06–0.30 in 0.2.0), but adjacent noise beside tissue can over-split the tissue side (93–116 cells for 60 true, ARI 0.65–0.78), coarsely binned 2-unit grids recover 0–3/60 cells (13–34/60 in 0.2.0), sparse/dense CosMx can under-assign or over-split, and very dense synthetic cells (700–1,500 tx/cell) over-split (prior mode is 42–44/40, F1 0.98–0.99).
 - **Small gene panels and editable fallback:** Very small panels (G = 5 or 10) trigger roughly 1/20 Poisson null seeds at under 2% assigned. With `SEPTUM_ALLOW_PURE_PYTHON=1` and a missing compiler, wheel builds succeed while editable (`pip install -e`) builds still expect the compiled extension.
-- **Open constants:** Twenty-four open `CLIFF/HEURISTIC` rows under a 0.02 threshold (`_PROBE_TARGET` and `_K_MESO_MAX` retired in 0.11.0; `_M_MAX_CAP = 8000` promoted on 2,000 tx/cell sweep; `hw_n_eff_floor = 2.0` added; 28 with 4 derived multipliers including `oct_ratio = 4`; `sig_w_rel_floor = 1e-3` and `oct_stitch_fac = 1.05` flat; `SEAM_UNCLAIMED_FRAC = 0.5` and `hw_gene_cap = 1024` not assessed). See [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
+- **Open constants:** Twenty-nine open `CLIFF/HEURISTIC` rows under a 0.02 / weak-tissue recall threshold (24 core solver + 5 stain-registration constants; 33 with 4 derived multipliers including `oct_ratio = 4`; `sig_w_rel_floor = 1e-3` and `oct_stitch_fac = 1.05` flat; `SEAM_UNCLAIMED_FRAC = 0.5` and `hw_gene_cap = 1024` not assessed). See [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
 
 ## Documentation
 
