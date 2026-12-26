@@ -582,6 +582,51 @@ def _depth(f: _Field, s: float) -> float:
     return depth
 
 
+def _spatial_ok(f: _Field, s: float, L: int) -> bool:
+    """Axis-aligned moat-separated spatial-extension dual witness (pitch a = s / COARSE = s / 2).
+
+    Partitions each spatial axis into disjoint width-a stripes separated by a width-a empty
+    moat (50% active per phase, strict Euclidean separation >= s/2 between opposite halves)
+    across P = 4 phases in 2D (x, y x 2) or P = 6 phases in 3D (x, y, z x 2), requiring
+    at least one phase to exceed the exact Bonferroni union-bound offset log(P).
+    """
+    a = s / float(COARSE)
+    is_3d = L > 1 and f.Z is not None and f.depth > 0.0
+    axes = [np.floor(f.X / a).astype(np.int64), np.floor(f.Y / a).astype(np.int64)]
+    if is_3d:
+        axes.append(np.floor((f.Z * f.depth) / a).astype(np.int64))
+    bonf = math.log(float(2 * len(axes)))
+    _, _, h_px, w_px, _, _ = f.grid(s, COARSE, L)
+    n_sites = ((h_px + GRID * COARSE - 1) // (GRID * COARSE)) * ((w_px + GRID * COARSE - 1) // (GRID * COARSE))
+    old_half, old_wq = f.half, f.Wq
+    try:
+        for idx in axes:
+            for p in (0, 1):
+                keep = (idx & 1) == p
+                if not keep.any():
+                    continue
+                f.half = (((idx - p) >> 1) & 1).astype(np.uint8)
+                f.Wq = (old_wq * keep.astype(np.int64)) if old_wq.size else keep.astype(np.int64)
+                if hasattr(f.K, "volume_sample") and (L > 1 or n_sites > 4 * f.n):
+                    tape_sp = f.volume_tape(s, L, BLOCK, projected=True)
+                    ev_sp = (
+                        0.0
+                        if tape_sp.size == 0
+                        else float(_tissue_volume(tape_sp, f.K, f.threads, summary=True)[1]["log_e"]) / float(L)
+                    )
+                else:
+                    U, D, N, some, _ = f.votes_pooled(s, L)
+                    ev_sp = (
+                        0.0
+                        if not some.any()
+                        else float(_tissue(f.K, U, D, N, some, threads=f.threads, save=False, pooled=True)[1]["log_e"]) / float(L)
+                    )
+                if ev_sp > bonf:
+                    return True
+        return False
+    finally:
+        f.half, f.Wq = old_half, old_wq
+
 def _scan(f: _Field, deep: bool):
     """Quarter-octave width scan with narrow-strip termination and safe parabolic peak: the width of the greatest
     evidence, and whether the first octave (or a width no larger than a nucleus) shows any."""
@@ -635,16 +680,35 @@ def _scan(f: _Field, deep: bool):
 
     w = np.array(sorted(seen), dtype=np.float64)
     e = np.array([seen[q] for q in w], dtype=np.float64)
+    for _idx in np.argsort(-e, kind="stable"):
+        if e[_idx] <= 0.0:
+            break
+        _s_c = float(w[_idx])
+        if _spatial_ok(f, _s_c, _layers(f, _s_c) if deep else 1):
+            break
+        e[_idx] = 0.0
     if not e.any():
         return 0.0, False, (w, e)
     i = int(np.argmax(e))
+    body = False
+    if w[i] <= 2.01 * first:
+        body = True
+    else:
+        for _j in np.argsort(-e, kind="stable"):
+            if e[_j] <= 0.0:
+                break
+            if w[_j] <= 2.01 * first:
+                _s_j = float(w[_j])
+                if _spatial_ok(f, _s_j, _layers(f, _s_j) if deep else 1):
+                    body = True
+                    break
+                e[_j] = 0.0
     u = 0.0
     if 0 < i < len(e) - 1 and min(e[i - 1], e[i + 1]) > 0.0:
         denom = float(e[i - 1] - 2.0 * e[i] + e[i + 1])
         if denom < -1e-12:
             u = float(np.clip(0.5 * (e[i - 1] - e[i + 1]) / denom, -0.5, 0.5))
     s_peak = float(w[i] * (STEP ** u))
-    body = bool(e[w <= 2.01 * first].any())
     return s_peak, body, (w, e)
 
 

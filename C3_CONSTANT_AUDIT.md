@@ -1,4 +1,4 @@
-# C3 Adversarial Constant-Cliff Audit — SEPTUM 0.17.0
+# C3 Adversarial Constant-Cliff Audit — SEPTUM 0.18.0
 
 Version 0.15.0 replaces the legacy multi-stage iterative solver (`24` core open empirical cliffs + `5` stain-registration cliffs = `29` total in `0.13.0`) with the unified C++20 spatial-field core (`src/septum/_core.cpp`, `src/septum/solver.py`, pure-NumPy twin `src/septum/reference.py`), cutting open empirical cliffs from **29 to 9** (**4** core solver cliffs + **5** preserved `stainmap.py` cliffs).
 
@@ -42,4 +42,4 @@ Five open empirical cliffs remain in `src/septum/stainmap.py` (`locate_stain` / 
 | `_even` local-mean blur width (`SIDE`, lines 228–229) | `16` (`1 sq`) | **OPEN CLIFF #8** | Local mean/variance smoothing width (`1` voting square); doubling (`2 sq`) can drop weak-pancreas turned recall (`0.0%` false moves). |
 | `_MAX_FIRST_SCAN` (`_first_places`, lines 59, 505) | `16` | **OPEN CLIFF #9** | Candidate tiles scanned per scale in descending `says` order; halving to `8` misses `64x` random-nuclei noise seeds, while removing it slows hopeless whole slides `5–10x`. |
 
-**Total open empirical cliffs in SEPTUM 0.17.0: 9** (4 core solver + 5 stain-registration; down from 29 in 0.13.0).
+**Total open empirical cliffs in SEPTUM 0.18.0: 9** (4 core solver + 5 stain-registration; down from 29 in 0.13.0).

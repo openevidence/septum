@@ -2,6 +2,12 @@
 
 All notable changes to SEPTUM are documented here.
 
+## 0.18.0 (2026-12-26)
+
+- **Zero-constant 1D Axis-Aligned Moat-Stripe spatial-extension witness:** Eliminates cross-gene sub-micron optical-burst false calls (`0.1–0.4 µm` random-label triplets) from 66,880 / 66,809 / 66,496 to 0 / 0 / 0 in 2D, from 53,138 to 0 in 3D, and from 15,345 to 0 across 6 blurred real-tissue + triplet controls (both SF and fake-prior), using pitch `a = s / COARSE` (`s / 2`) with `50%` active stripes and exact Bonferroni offset `log(P)` (`P = 4` in 2D, `P = 6` in 3D) and validating first-octave `body` scales lazily when the peak sits above `2.01 * first`.
+- **100% bit-exact accuracy and nulls vs `0.17.0`:** All 12/12 Open-6 arms (SF and prior) produce byte-identical assignments, posteriors, and non-timing diagnostics with zero SciPy imports (`-0.01` to `+0.13` s on Open-6 [`+2.7%` to `+4.3%` on 3M–4M CosMx; `+7.4%` on Xenium kidney cancer prior], `+0.02` s [`+10.6%`] on `sparse_2d_diag`, `+0.43` s median / `+0.45` s mean [`+14.5%` / `+15.4%`] on `deep_5x5x64_guided`, and `-0.6` to `+1.8` MB RAM across 2D and 3D) and zero new empirical constants (`9` open cliffs unchanged).
+- **Hygiene & tests:** Fixed `_spatial_ok` vote-site count (`n_sites`) to match `_scan`, strengthened `reference.py` burst parity (`12,000` tx / `500 µm` box), and added blurred-tissue + triplet regression tests (`test_v0180_spatial_moat.py`).
+
 ## 0.17.0 (2026-12-26)
 
 ### Native 3D volumetric tissue detection, active-plane `O(mz)` streaming, uncapped 3D layers, and hierarchical 3D nearest search
