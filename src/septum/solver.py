@@ -1700,6 +1700,37 @@ def _update_cell_gene_norms(
     return z_n, z_c
 
 
+def _merge_split_rows(cols: tuple[np.ndarray | None, ...], w: np.ndarray):
+    """Merge rows that agree on every column, before any sort key is computed from their weights.
+
+    Returns ``(first, w_merged, inv)``: the first input row of each merged row in input order, its summed weight, and
+    each input row's merged row. Returns ``None`` when all rows differ. Sums are correctly rounded, so 0.1 + 0.2 + 0.7
+    gives exactly the weight 1.0 in any row order.
+    """
+    keys = [c for c in cols if c is not None]
+    order = np.lexsort(keys)
+    new = np.zeros(order.size, dtype=bool)
+    new[:1] = True
+    for c in keys:
+        cs = c[order]
+        new[1:] |= cs[1:] != cs[:-1]
+    start = np.flatnonzero(new)
+    if start.size == order.size:
+        return None
+    first = np.minimum.reduceat(order, start)
+    w_s = w[order]
+    w_m = np.add.reduceat(w_s, start)
+    stop = np.append(start[1:], order.size)
+    for k in np.flatnonzero(np.logical_or.reduceat(w_s != np.floor(w_s), start) & (stop - start > 1)):
+        w_m[k] = math.fsum(w_s[start[k] : stop[k]].tolist())
+    by_input = np.argsort(first)
+    rank = np.empty(start.size, dtype=np.int64)
+    rank[by_input] = np.arange(start.size)
+    inv = np.empty(order.size, dtype=np.int64)
+    inv[order] = rank[np.cumsum(new) - 1]
+    return first[by_input], w_m[by_input], inv
+
+
 def _canonicalize_axes(x: np.ndarray, y: np.ndarray, w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Map median-centered coordinates to one axis order and sign shared by all 8 axis flips and quarter turns.
 
@@ -1929,6 +1960,14 @@ def _segment_single(
 ):
     """Run exact single-tile SEPTUM segmentation on validated arrays."""
     n = x_arr.shape[0]
+    merged = _merge_split_rows((pr_arr, g_arr, z_arr, y_arr, x_arr), w_arr)
+    if merged is not None and merged[0].size >= 3:  # below 3 rows the solver returns early, without its usual diagnostics
+        first, w_m, inv = merged
+        *per_row, diag = _segment_single(
+            x_arr[first], y_arr[first], g_arr[first], None if z_arr is None else z_arr[first],
+            None if pr_arr is None else pr_arr[first], w_m, backend, n_threads, preserve_prior_ids, return_p0,
+        )
+        return (*(v[inv] for v in per_row), {**diag, "n_tx": n})
     kernels, backend_used = _select_kernels(backend, n)
     nt = max(1, int(n_threads))
 
