@@ -14,7 +14,6 @@ import time
 from typing import Any
 
 import numpy as np
-from scipy import ndimage
 
 from . import reference as _ref_mod
 try:
@@ -45,14 +44,18 @@ MAX_LAYERS = 256   # upper bound on 3D layer count keeping tile memory bounded
 _WEIGHT_SCALE = 256.0  # fixed-point sub-unit quantization for optional molecule weights
 
 
-def _axis(v: np.ndarray) -> tuple[np.ndarray, float, int]:
-    """Shift coordinate from its lowest value towards its longer tail (flip-invariant)."""
-    v = np.asarray(v, dtype=np.float64).copy()
-    s = np.sort(v)
-    d = s[np.r_[True, s[1:] != s[:-1]]]
-    k = int(d.size)
-    mid = 0.5 * (float(d[(k - 1) // 2]) + float(d[k // 2]))
-    del d
+def _axis(v: np.ndarray, K=None, threads: int = 1) -> tuple[np.ndarray, float, int]:
+    """Center a coordinate axis at its distinct-value median, orient tail positive, shift min to 0."""
+    v = np.array(v, dtype=np.float64, copy=True)
+    if K is not None and hasattr(K, "radix_sort_f64"):
+        s = K.radix_sort_f64(v, threads)
+        k, mid = K.distinct_median(s)
+    else:
+        s = np.sort(v)
+        d = s[np.r_[True, s[1:] != s[:-1]]]
+        k = int(d.size)
+        mid = 0.5 * (float(d[(k - 1) // 2]) + float(d[k // 2]))
+        del d
     s -= mid
     tail = float((s + s[::-1]).sum())
     s *= s
@@ -62,7 +65,7 @@ def _axis(v: np.ndarray) -> tuple[np.ndarray, float, int]:
     if tail < 0.0:
         np.negative(v, v)
     v -= float(v.min())
-    return v, spread, k
+    return v, spread, int(k)
 
 
 def _codes(v: np.ndarray) -> np.ndarray:
@@ -115,22 +118,30 @@ def _hash_cells_f64(K, X: np.ndarray, Y: np.ndarray, side: float) -> tuple[np.nd
     return K.distinct(keys)
 
 
-def _spacing_and_dense_mask(K, X64: np.ndarray, Y64: np.ndarray) -> tuple[float, float, np.ndarray]:
-    """Converged median inter-site spacing in float64 + occupied-area spacing + non-isolated mask.
+def _spacing_and_dense_mask(K, X64: np.ndarray, Y64: np.ndarray, threads: int = 1) -> tuple[float, float, np.ndarray]:
+    """Converged median inter-site spacing in float64 + occupied-area spacing + non-isolated mask."""
+    n = int(X64.size)
+    if n < 2:
+        return 1.0, 1.0, np.ones(n, dtype=np.bool_)
+    if hasattr(K, "first_unique_xy"):
+        Xc = np.ascontiguousarray(X64, dtype=np.float64)
+        Yc = np.ascontiguousarray(Y64, dtype=np.float64)
+        uniq_m = K.first_unique_xy(Xc, Yc)
+        nu = int(uniq_m.sum())
+        if nu < 2:
+            return 1.0, 1.0, np.ones(n, dtype=np.bool_)
+        Xu = Xc if nu == n else Xc[uniq_m]
+        Yu = Yc if nu == n else Yc[uniq_m]
+        del uniq_m
+    else:
+        ord_xy = np.lexsort((Y64, X64))
+        xs, ys = X64[ord_xy], Y64[ord_xy]
+        uniq = np.r_[True, (xs[1:] != xs[:-1]) | (ys[1:] != ys[:-1])]
+        Xu, Yu = xs[uniq], ys[uniq]
+        nu = int(Xu.size)
+        if nu < 2:
+            return 1.0, 1.0, np.ones(n, dtype=np.bool_)
 
-    Iterates until gap stabilizes within 5% (curing single-outlier 1e7 failures) and measures
-    occupied cell area so a small TMA core inside a sparse cm-wide slide never inflates gap.
-    """
-    # Deduplicate exact (x, y) sites using float64 views via exact lexsort
-    ord_xy = np.lexsort((Y64, X64))
-    xs, ys = X64[ord_xy], Y64[ord_xy]
-    uniq = np.r_[True, (xs[1:] != xs[:-1]) | (ys[1:] != ys[:-1])]
-    Xu, Yu = xs[uniq], ys[uniq]
-    nu = int(Xu.size)
-    if nu < 2:
-        return 1.0, 1.0, np.ones(X64.size, dtype=np.bool_)
-
-    # Robust initial span (95%-5% inter-percentile range) avoids starting 1000x inflated by 1 outlier
     span_x = float(np.percentile(Xu, 95) - np.percentile(Xu, 5))
     span_y = float(np.percentile(Yu, 95) - np.percentile(Yu, 5))
     if span_x <= 0.0:
@@ -141,31 +152,44 @@ def _spacing_and_dense_mask(K, X64: np.ndarray, Y64: np.ndarray) -> tuple[float,
     if gap <= 0.0:
         gap = math.sqrt(max(float(Xu.max() - Xu.min()) * float(Yu.max() - Yu.min()), 1e-30) / float(nu))
 
-    at = None
     for _ in range(16):
         side = max(4.0 * gap, 1e-12)
-        _, at = _hash_cells_f64(K, Xu, Yu, side)
-        cnt = np.bincount(at)
-        med_c = float(np.median(cnt[at]))
+        res = K.fast_occupancy_xy(Xu, Yu, side, False, threads) if hasattr(K, "fast_occupancy_xy") else None
+        if res is not None:
+            med_c = float(res[0])
+        else:
+            _, at = _hash_cells_f64(K, Xu, Yu, side)
+            cnt = np.bincount(at)
+            med_c = float(np.median(cnt[at]))
         gap_new = side / math.sqrt(max(med_c, 1.0))
         ratio = gap_new / max(gap, 1e-30)
         gap = gap_new
         if 0.95 <= ratio <= 1.05:
             break
+    del Xu, Yu
 
-    # Occupied-cell even spacing & non-isolated support mask on full cloud (for TMA + sparse slide halo)
     side_f = max(4.0 * gap, 1e-12)
-    u_keys, all_at = _hash_cells_f64(K, X64, Y64, side_f)
-    cell_cnt = np.bincount(all_at)
-    even_occ = math.sqrt(float(u_keys.size) * (side_f * side_f) / float(X64.size))
-    # Mark molecules in cells with >= 2 molecules (on uniform Poisson mean=16, P(cnt>=2)=0.9999998!)
-    non_iso = cell_cnt[all_at] >= 2
+    res_f = (
+        K.fast_occupancy_xy(np.ascontiguousarray(X64, dtype=np.float64), np.ascontiguousarray(Y64, dtype=np.float64), side_f, True, threads)
+        if hasattr(K, "fast_occupancy_xy")
+        else None
+    )
+    if res_f is not None:
+        _, n_occ_all, non_iso = res_f
+        even_occ = math.sqrt(float(n_occ_all) * (side_f * side_f) / float(n))
+    else:
+        u_keys, all_at = _hash_cells_f64(K, X64, Y64, side_f)
+        cell_cnt = np.bincount(all_at)
+        even_occ = math.sqrt(float(u_keys.size) * (side_f * side_f) / float(n))
+        non_iso = cell_cnt[all_at] >= 2
     if not np.any(non_iso):
-        non_iso = np.ones(X64.size, dtype=np.bool_)
+        non_iso = np.ones(n, dtype=np.bool_)
     return float(gap), float(even_occ), non_iso
 
 
-def _close_f64(v: np.ndarray, room: float) -> np.ndarray:
+def _close_f64(v: np.ndarray, room: float, K=None) -> np.ndarray:
+    if v.size >= 2 and room > 0.0 and K is not None and hasattr(K, 'axis_connected') and K.axis_connected(np.ascontiguousarray(v, dtype=np.float64), room):
+        return v
     """Close empty 1D strips strictly wider than `room` in float64."""
     if room <= 0.0 or v.size < 2:
         return v
@@ -193,8 +217,8 @@ class _Field:
         kernels,
     ):
         f.K = kernels
-        X64, ax, _ = _axis(x)
-        Y64, ay, _ = _axis(y)
+        X64, ax, _ = _axis(x, f.K, threads)
+        Y64, ay, _ = _axis(y, f.K, threads)
         if ay > ax:
             X64, Y64 = Y64, X64
 
@@ -210,7 +234,7 @@ class _Field:
         f.threads = int(threads)
         f.orig_n = int(X64.size)
 
-        gap, even_occ, non_iso = _spacing_and_dense_mask(f.K, X64, Y64)
+        gap, even_occ, non_iso = _spacing_and_dense_mask(f.K, X64, Y64, threads)
         room = gap * math.sqrt(float(X64.size))
 
         # Close 100%-empty 1D strips (collapses single 1e7 stray points cleanly without moving tissue!)
@@ -249,8 +273,6 @@ class _Field:
             gap, even_occ, _ = _spacing_and_dense_mask(f.K, X64, Y64)
 
         f.n = int(X64.size)
-        # Outlier-closed, cancellation-free, zero-constant 2D collinearity check:
-        # points narrower than 1 inter-molecule spacing along the orthogonal principal axis (std_perp <= std_para / n) are 1D.
         dx64 = X64 - float(np.mean(X64))
         dy64 = Y64 - float(np.mean(Y64))
         sxx = float(np.dot(dx64, dx64))
@@ -355,6 +377,13 @@ class _Field:
             px, h, w, L, k, kz, GRID * COARSE, RING * COARSE, 32, f.threads,
         )
 
+    def votes_pooled(f, s: float, L: int):
+        layer, px, h, w, k, kz = f.grid(s, COARSE, L)
+        return f.K.vote_map_pooled(
+            f.X, f.Y, layer, f.half, f.Wq, f.start, f.side, f.nx, f.ny,
+            px, h, w, L, k, kz, GRID * COARSE, RING * COARSE, 32, f.threads, BLOCK,
+        )
+
     def depth_votes(f, s: float, L: int):
         layer, px, h, w, k, kz = f.grid(s, COARSE, L)
         return f.K.depth_votes(
@@ -373,50 +402,85 @@ def _kernel(sig: float) -> np.ndarray:
     return k / (k[0] + 2.0 * k[1:].sum())
 
 
-def _tissue(K, up: np.ndarray, dn: np.ndarray, no: np.ndarray, seen: np.ndarray):
-    """Exact max-flow tissue detection under the fair-coin null."""
+def _box_morph(mask: np.ndarray, radius: int, erode: bool) -> np.ndarray:
+    """Exact 2D (2*radius+1)x(2*radius+1) square-box erosion or dilation in pure NumPy (zero SciPy import)."""
+    h, w = mask.shape
+    r = int(radius)
+    if h == 0 or w == 0:
+        return mask.copy()
+    pad_val = 1 if erode else 0
+    a = np.pad(mask.astype(np.int32), r, mode="constant", constant_values=pad_val)
+    cs = np.zeros((a.shape[0] + 1, a.shape[1] + 1), dtype=np.int32)
+    np.cumsum(a, axis=0, out=cs[1:, 1:])
+    np.cumsum(cs[1:, 1:], axis=1, out=cs[1:, 1:])
+    k = 2 * r + 1
+    s = cs[k:, k:] - cs[:-k, k:] - cs[k:, :-k] + cs[:-k, :-k]
+    return (s == (k * k)) if erode else (s > 0)
+
+
+def _tissue(K, up: np.ndarray, dn: np.ndarray, no: np.ndarray, seen: np.ndarray,
+            threads: int = 1, save: bool = True, pooled: bool = False):
+    """Exact max-flow tissue detection under the fair-coin null with dual rate-tournament pruning."""
     count = lambda v: int(v.sum(dtype=np.int64))
     M = count(up) + count(dn) + count(no)
     need = 2.0 * math.log(max(M, 2))
     info: dict[str, Any] = dict(votes=M, rate=1.0 - count(no) / max(M, 1), need=float(need), log_e=0.0, rate_tissue=0.5)
     if M == 0:
-        return np.zeros(up.shape, dtype=np.bool_), info
+        return (np.zeros(up.shape, dtype=np.bool_) if save else None), info
     price = int(round(math.log(MU) * NAT))
-    U, D, N = (K.pool(v, BLOCK) for v in (up, dn, no))
-    some = K.pool(seen, BLOCK) > 0
+    if pooled:
+        U, D, N, some = up, dn, no, seen
+    else:
+        U, D, N = (K.pool(v, BLOCK) for v in (up, dn, no))
+        some = K.pool(seen, BLOCK) > 0
+    rates = [(math.log(2.0 * r) / SHARED, math.log(2.0 * (1.0 - r)) / SHARED) for r in RATES]
+    log_mu = math.log(MU)
+
+    def _solve_indices(idxs: list[int]):
+        sub = [rates[i] for i in idxs]
+        rows = K.rate_spectrum(U, D, N, some, price, sub, float(NAT), save, threads)
+        out_r = []
+        for idx_r, (triples, piece) in zip(idxs, rows):
+            yes, nay = rates[idx_r]
+            m0, m1, ol = triples[:, 0], triples[:, 1], triples[:, 2]
+            gain = 2.0 * yes * m0 + nay * m1 - log_mu * ol - need
+            gain[0] = -1.0
+            val = float(gain[gain > 0.0].sum())
+            sel = (gain > 0.0)[piece] if (save and val > 0.0) else None
+            out_r.append((idx_r, val, sel))
+        return out_r
+
+    if save:
+        found = _solve_indices(list(range(len(rates))))
+    else:
+        bounds = K.rate_bound(U, D, N, some, log_mu, rates, need, NAT, price, threads)
+        i_best = int(np.argmax(bounds))
+        if bounds[i_best] <= 0.0:
+            found = []
+        else:
+            first_res = _solve_indices([i_best])[0]
+            cands = [j for j, bv in enumerate(bounds) if j != i_best and bv > 0.0 and bv >= first_res[1]]
+            found = [first_res]
+            if cands:
+                found.extend(_solve_indices(cands))
+            found.sort(key=lambda item: item[0])
+
     best = None
-    for r in RATES:
-        yes = math.log(2.0 * r) / SHARED
-        nay = math.log(2.0 * (1.0 - r)) / SHARED
-        gain_grid = np.rint((yes * (U + D) + nay * N) * NAT).astype(np.int32)
-        region = K.region_cut(gain_grid, some, price)
-        if not region.any():
-            continue
-        piece, k = ndimage.label(region)
-        total = lambda v: np.bincount(piece.ravel(), weights=v.ravel(), minlength=k + 1)
-        outline = np.zeros(k + 1, dtype=np.float64)
-        for a, b, c, d in (
-            (piece[:, :-1], piece[:, 1:], some[:, :-1], some[:, 1:]),
-            (piece[:-1], piece[1:], some[:-1], some[1:]),
-        ):
-            edge = ((a > 0) != (b > 0)) & c & d
-            outline += np.bincount(np.maximum(a, b)[edge], minlength=k + 1)
-        gain = 2.0 * yes * np.minimum(total(U), total(D)) + nay * total(N) - math.log(MU) * outline - need
-        gain[0] = -1.0
-        t = float(gain[gain > 0.0].sum())
-        if t > info["log_e"]:
-            info.update(log_e=t, rate_tissue=r)
-            best = (gain > 0.0)[piece]
+    for idx_r, val, sel in found:
+        if val > info["log_e"]:
+            info.update(log_e=val, rate_tissue=RATES[idx_r])
+            best = sel
+    if not save:
+        return None, info
     if best is None:
         return np.zeros(up.shape, dtype=np.bool_), info
     r = float(info["rate_tissue"])
     yes = math.log(2.0 * r) / SHARED
     nay = math.log(2.0 * (1.0 - r)) / SHARED
     region = np.repeat(np.repeat(best, BLOCK, 0), BLOCK, 1)[:up.shape[0], :up.shape[1]]
-    box = np.ones((2 * BLOCK + 1, 2 * BLOCK + 1), dtype=np.bool_)
     value = np.rint((yes * (up.astype(np.int32) + dn) + nay * no) * NAT).astype(np.int32)
-    value[ndimage.binary_erosion(region, box, border_value=1)] = 1000 * NAT
-    value[~ndimage.binary_dilation(region, box)] = -1000 * NAT
+    value[_box_morph(region, BLOCK, erode=True)] = 1000 * NAT
+    value[~_box_morph(region, BLOCK, erode=False)] = -1000 * NAT
     region = K.region_cut(value, seen, price)
     info["accepted"] = float((count(up[region]) + count(dn[region]) + count(no[region])) / max(M, 1))
     return region, info
@@ -438,8 +502,15 @@ def _depth(f: _Field, s: float) -> float:
         if tall <= 0.0:
             return 0.0
         depth = f.core / (2.0 * tall)
-        flat = int((f.nearest(np.zeros(0, np.float32), inside, other=True)[1][inside] == f.nuc[inside]).sum())
-        deep = int((f.nearest((f.Z * depth).astype(np.float32), inside, other=True)[1][inside] == f.nuc[inside]).sum())
+        if hasattr(f.K, "nearest_joint"):
+            _, _, _, _, flat, deep = f.K.nearest_joint(
+                f.X, f.Y, (f.Z * depth).astype(np.float32), f.nuc, inside,
+                f.start, f.side, f.nx, f.ny, True, f.threads,
+            )
+            flat, deep = int(flat), int(deep)
+        else:
+            flat = int((f.nearest(np.zeros(0, np.float32), inside, other=True)[1][inside] == f.nuc[inside]).sum())
+            deep = int((f.nearest((f.Z * depth).astype(np.float32), inside, other=True)[1][inside] == f.nuc[inside]).sum())
         return depth if deep > flat else 0.0
     best, depth, L = 0.0, 0.0, float(2 * RING + 1)
     lim = _most(f, s)
@@ -471,14 +542,14 @@ def _scan(f: _Field, deep: bool):
         w_px = int((f.Lx + px) / px) + 1
         if min(h, w_px) <= min_px_grid:
             return False
-        up, dn, no, some, top = f.votes(s, L)
+        U, D, N, some, top = f.votes_pooled(s, L)
         if not some.any():
             return False
         eff_top = top / (_WEIGHT_SCALE if f.Wq.size else 1.0)
         tot_w = float(f.w_f64.sum()) if f.w_f64 is not None else float(f.n)
         if 4.0 * math.pi * (COARSE ** 2) * eff_top * (2.0 * math.sqrt(math.pi) if L > 1 else 1.0) > tot_w / POPULATION:
             return False
-        seen[s] = _tissue(f.K, up, dn, no, some)[1]["log_e"] / float(L)
+        seen[s] = _tissue(f.K, U, D, N, some, threads=f.threads, save=False, pooled=True)[1]["log_e"] / float(L)
         return True
 
     s = f.gap
@@ -517,7 +588,7 @@ def _apart(f: _Field, s: float, L: int) -> bool:
     layer, px, h, w, k, kz = f.grid(s, COARSE, L)
     unit = _WEIGHT_SCALE if f.Wq.size else 1.0
     pairs, low, pieces = f.K.passes(
-        f.X, f.Y, layer, f.half, f.Wq, f.start, f.side, f.nx, f.ny, px, h, w, L, k, kz, float(COARSE), unit,
+        f.X, f.Y, layer, f.half, f.Wq, f.start, f.side, f.nx, f.ny, px, h, w, L, k, kz, float(COARSE), unit, f.threads,
     )
     return bool(2 * low > pairs and pieces >= POPULATION)
 
@@ -599,6 +670,7 @@ def segment_field(
         info["t"] = round(time.time() - t0, 4)
         return cell, post, info
 
+
     if prior_cell_id is not None and not (prior_cell_id > 0).any():
         prior_cell_id = None
 
@@ -620,7 +692,8 @@ def segment_field(
         return cell, post, info
 
     up, dn, no, seen, _ = f.votes(s, L)
-    tissue, ev = _tissue(K, up, dn, no, seen)
+    tissue, ev = _tissue(K, up, dn, no, seen, threads=f.threads, save=True, pooled=False)
+    del up, dn, no, seen
     info["evidence"] = ev
     if not tissue.any():
         info["t"] = round(time.time() - t0, 4)
@@ -658,10 +731,19 @@ def segment_field(
         number = np.cumsum(alive, dtype=np.int64) * alive.astype(np.int64)
         again = np.zeros(f.n, dtype=np.uint8)
         for q in (0, 1):
-            top = climb_map(peak.copy(), q)
-            at_q = climb_map(pixels(), q)
+            if hasattr(K, "climb_pair"):
+                at_q = pixels()
+                top = peak.copy()
+                K.climb_pair(
+                    at_q, top, q, f.X, f.Y, layer, f.half, f.Wq, f.start,
+                    f.side, f.nx, f.ny, px, h, w_px, L, k, kz, float(FINE), 256 if L == 1 else 64, f.threads,
+                )
+            else:
+                top = climb_map(peak.copy(), q)
+                at_q = climb_map(pixels(), q)
             for c in _parts(f.n):
                 again[c] += (at_q[c] == top[hill[c]])
+            del at_q, top
         at = pixels()
         _xy_step = 8.0 / float(FINE)
         for c in _parts(f.n):

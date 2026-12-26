@@ -6,12 +6,10 @@ from typing import Sequence
 import numpy as np
 
 from ._blas_guard import single_thread_blas
-from .io import load_transcripts
 from .result import SegmentationResult, _cell_polygons_geojson
 from .solver import segment_field
-from .stainmap import locate_stain, relabel_stain
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 __all__ = [
     "__version__",
     "SegmentationResult",
@@ -139,3 +137,16 @@ def segment(
         polygons=polys,
         gene_names=gnames_tup,
     )
+
+
+def __getattr__(name: str):
+    if name == "load_transcripts":
+        from .io import load_transcripts
+        globals()[name] = load_transcripts
+        return load_transcripts
+    if name in ("locate_stain", "relabel_stain"):
+        from . import stainmap
+        fn = getattr(stainmap, name)
+        globals()[name] = fn
+        return fn
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

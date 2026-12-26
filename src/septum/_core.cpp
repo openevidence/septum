@@ -1,6 +1,6 @@
 // SEPTUM v0.15.0 hardened C++20 spatial field kernels.
 //
-// Voting and hill climbing work tile by tile on exact 64-bit integer (passes() allocates L*H*W for P < INT32_MAX)
+// The field is never held in memory: every kernel works tile by tile on exact 64-bit integer
 // molecule weights per pixel, with fixed summation order and -ffp-contract=off so results are
 // bit-identical across molecule order, tile boundaries, thread counts, and SIMD widths.
 #include <pybind11/numpy.h>
@@ -16,6 +16,9 @@
 #include <vector>
 
 #include "team.hpp"
+#include "dual_cut.hpp"
+#include "vote_packets.hpp"
+#include "field_accel.hpp"
 
 #if defined(__x86_64__) && defined(__GLIBC__) && defined(__GNUC__) && !defined(__clang__)
 #define SEPTUM_WIDE __attribute__((target_clones("arch=x86-64-v4", "arch=x86-64-v3", "default")))
@@ -351,193 +354,8 @@ static void by_place(
     });
 }
 
-// Between two neighbouring hills of the smoothed density there is a highest pass.  Returns the pairs of neighbours, those
-// whose pass lies below half of the lower peak, and the pieces the field falls into when hills are joined across all other
-// passes: one over the sum of the squared shares of the molecules, so that many small pieces do not hide a large one.
-// `unit` is the weight of one molecule; hills that hold less than one are left out.
-static py::tuple passes(
-    In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
-    double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
-    In<double> k, In<double> kz, double dz, double unit
-) {
-    const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
-    const Kernel K = kernel(k, kz);
-    const i64 m = K.m(), H = h + 2 * m, W = w + 2 * m, hw = h * w, P = hw * L;
-    if (P >= std::numeric_limits<i32>::max()) throw std::invalid_argument("the map is too large");
-    i64 pairs = 0, low = 0;
-    double pieces = 0.0;
-    {
-        py::gil_scoped_release go;
-        constexpr double D = 0.7071067811865476;
-        const int dl[10] = {0, 0, 0, 0, 0, 0, 0, 0, 1, -1};
-        const int dy[10] = {0, 0, 1, -1, 1, 1, -1, -1, 0, 0};
-        const int dx[10] = {1, -1, 0, 0, 1, -1, 1, -1, 0, 0};
-        const double near[10] = {1, 1, 1, 1, D, D, D, D, 1.0 / dz, 1.0 / dz};
-        std::vector<i64> C(L * H * W);
-        std::vector<double> S(L * H * W);
-        {
-            std::vector<double> T(H * W);
-            M.fill(C.data(), 2, px, -m, -m, L, H, W);
-            blur(C.data(), S.data(), T.data(), K, L, H, W);
-        }
-        auto at = [&](i64 p) { return ((p / hw) * H + (p % hw) / w + m) * W + p % w + m; };      // a pixel in the map with its margin
-        auto step = [&](i64 p, int d) -> i64 {
-            const i64 l = p / hw + dl[d], r = (p % hw) / w + dy[d], c = p % w + dx[d];
-            return (l < 0 || l >= L || r < 0 || r >= h || c < 0 || c >= w) ? -1 : (l * h + r) * w + c;
-        };
-        // Every pixel leads uphill to a peak.
-        std::vector<i32> to(P), hill(P, -1), way;
-        for (i64 p = 0; p < P; ++p) {
-            const double v = S[at(p)];
-            double best = 0.0;
-            i64 q = p;
-            for (int d = 0; d < 10; ++d) {
-                const i64 u = step(p, d);
-                if (u < 0) continue;
-                const double e = (S[at(u)] - v) * near[d];
-                if (e > best) { best = e; q = u; }
-            }
-            to[p] = static_cast<i32>(q);
-        }
-        std::vector<double> top, mass;
-        for (i64 p = 0; p < P; ++p) {
-            i32 q = static_cast<i32>(p);
-            way.clear();
-            while (hill[q] < 0 && to[q] != q) { way.push_back(q); q = to[q]; }
-            if (hill[q] < 0) {
-                hill[q] = static_cast<i32>(top.size());
-                top.push_back(S[at(q)]);
-                mass.push_back(0.0);
-            }
-            for (i32 u : way) hill[u] = hill[q];
-            mass[hill[p]] += static_cast<double>(C[at(p)]) / static_cast<double>(Molecules::PART * Molecules::PART);
-        }
-        // The highest pass between every two neighbours.
-        struct Pass { i32 a, b; double v; };
-        std::vector<Pass> all;
-        for (i64 p = 0; p < P; ++p)
-            for (int d : {0, 2, 4, 5, 8}) {
-                const i64 u = step(p, d);
-                if (u < 0 || hill[p] == hill[u] || mass[hill[p]] < unit || mass[hill[u]] < unit) continue;
-                all.push_back({std::min(hill[p], hill[u]), std::max(hill[p], hill[u]), std::min(S[at(p)], S[at(u)])});
-            }
-        std::sort(all.begin(), all.end(), [](const Pass& p, const Pass& q) {
-            return p.a != q.a ? p.a < q.a : (p.b != q.b ? p.b < q.b : p.v > q.v);
-        });
-        all.erase(std::unique(all.begin(), all.end(), [](const Pass& p, const Pass& q) { return p.a == q.a && p.b == q.b; }), all.end());
-        pairs = static_cast<i64>(all.size());
-        for (const Pass& p : all) low += 2.0 * p.v < std::min(top[p.a], top[p.b]);
-        // Hills joined from the highest pass down, unless the pass lies below half of the lower peak.
-        std::sort(all.begin(), all.end(), [](const Pass& p, const Pass& q) {
-            return p.v != q.v ? p.v > q.v : (p.a != q.a ? p.a < q.a : p.b < q.b);
-        });
-        std::vector<i32> up(top.size());
-        for (size_t i = 0; i < up.size(); ++i) up[i] = static_cast<i32>(i);
-        auto root = [&](i32 i) { while (up[i] != i) i = up[i] = up[up[i]]; return i; };
-        for (const Pass& p : all) {
-            i32 a = root(p.a), b = root(p.b);
-            if (a == b || 2.0 * p.v < std::min(top[a], top[b])) continue;
-            if (top[a] < top[b]) std::swap(a, b);
-            up[b] = a;
-            mass[a] += mass[b];
-            mass[b] = 0.0;
-        }
-        double sum = 0.0, squares = 0.0;
-        for (double v : mass) { sum += v; squares += v * v; }
-        if (squares > 0.0) pieces = sum * sum / squares;
-    }
-    return py::make_tuple(pairs, low, pieces);
-}
-
-// Contour-tangential split-gene bump/dip voting returning (up, dn, no, seen, highest):
-//   up: both halves say bump, dn: both say dip, no: they contradict each other.
-// Under the fair-coin null (noise, ramps, edges, optical duplicates) they agree half of the time; bodies elevate (up, dn).
-static py::tuple vote_map(
-    In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
-    double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
-    In<double> k, In<double> kz, i64 step, i64 rad, i64 tile, int threads
-) {
-    const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
-    const Kernel K = kernel(k, kz);
-    const i64 py_ = (h + step - 1) / step, qx = (w + step - 1) / step;
-    const i64 m = K.m(), g = m + rad;
-    const i64 ty = (py_ + tile - 1) / tile, tx = (qx + tile - 1) / tile;
-    const i64 o = step / 2, l0 = ((L - 1) / 2) % 2;
-    py::array_t<u16> up_({py_, qx}), dn_({py_, qx}), no_({py_, qx});
-    py::array_t<bool> seen_({py_, qx});
-    u16 *up = up_.mutable_data(), *dn = dn_.mutable_data(), *no = no_.mutable_data();
-    bool* seen = seen_.mutable_data();
-    double highest = 0.0;
-    {
-        py::gil_scoped_release go;
-        std::fill(up, up + py_ * qx, 0);
-        std::fill(dn, dn + py_ * qx, 0);
-        std::fill(no, no + py_ * qx, 0);
-        std::fill(seen, seen + py_ * qx, false);
-        i64 ry[4], rx[4];
-        double cs[4], sn[4];
-        constexpr double pi = 3.141592653589793;
-        for (int q = 0; q < 4; ++q) {
-            cs[q] = std::cos(q * pi / 4.0);
-            sn[q] = std::sin(q * pi / 4.0);
-            ry[q] = static_cast<i64>(std::rint(rad * sn[q]));
-            rx[q] = static_cast<i64>(std::rint(rad * cs[q]));
-        }
-        std::vector<double> top(ty * tx, 0.0);
-        septum_mt::dynamic_pool(threads, ty * tx, [&](std::atomic<i64>& next) {
-            const i64 most = tile * step + 2 * g;
-            std::vector<i64> C(L * most * most);
-            std::vector<double> T(most * most), A(L * most * most), B(L * most * most);
-            for (i64 t; (t = next.fetch_add(1)) < ty * tx;) {
-                const i64 i0 = (t / tx) * tile, j0 = (t % tx) * tile;
-                const i64 i1 = std::min(i0 + tile, py_), j1 = std::min(j0 + tile, qx);
-                const i64 r0 = i0 * step - g, c0 = j0 * step - g;
-                const i64 H = (i1 - i0) * step + 2 * g, W = (j1 - j0) * step + 2 * g;
-                i64 n_tile = M.fill(C.data(), 0, px, r0, c0, L, H, W);
-                blur(C.data(), A.data(), T.data(), K, L, H, W);
-                n_tile += M.fill(C.data(), 1, px, r0, c0, L, H, W);
-                if (n_tile == 0) continue;
-                blur(C.data(), B.data(), T.data(), K, L, H, W);
-                double big = 0.0;
-                for (i64 i = i0; i < i1; ++i)
-                    for (i64 j = j0; j < j1; ++j) {
-                        const i64 gr = i * step + o, gc = j * step + o, at = i * qx + j;
-                        if (gr >= h || gc >= w) continue;
-                        for (i64 l = l0; l < L; l += 2) {
-                            const double* a = A.data() + ((l * H + gr - r0) * W + gc - c0);
-                            const double* b = B.data() + ((l * H + gr - r0) * W + gc - c0);
-                            const double ca = *a, cb = *b;
-                            if (ca == 0.0 && cb == 0.0) continue;
-                            seen[at] = true;
-                            big = std::max(big, ca + cb);
-                            double gy = 0.0, gx = 0.0;
-                            for (int q = 0; q < 4; ++q) {
-                                const i64 d = ry[q] * W + rx[q];
-                                const double u = (a[d] + b[d]) - (a[-d] + b[-d]);
-                                gy += u * sn[q];
-                                gx += u * cs[q];
-                            }
-                            const double e = std::sqrt(gy * gy + gx * gx);
-                            if (e > 0.0) { gy /= e; gx /= e; } else { gy = 0.0; gx = 1.0; }
-                            const i64 dy = static_cast<i64>(std::rint(rad * gx));
-                            const i64 dx = static_cast<i64>(std::rint(-rad * gy));
-                            if (!(gr + dy >= 0 && gr + dy < h && gc + dx >= 0 && gc + dx < w &&
-                                  gr - dy >= 0 && gr - dy < h && gc - dx >= 0 && gc - dx < w)) continue;
-                            const i64 d = dy * W + dx;
-                            const int va = sign2(ca, a[d], a[-d]);
-                            const int vb = sign2(cb, b[d], b[-d]);
-                            if (va * vb == -1) ++no[at];
-                            else if (va == 1 && vb == 1) ++up[at];
-                            else if (va == -1 && vb == -1) ++dn[at];
-                        }
-                    }
-                top[t] = big;
-            }
-        });
-        for (double v : top) highest = std::max(highest, v / static_cast<double>(Molecules::PART * Molecules::PART));
-    }
-    return py::make_tuple(up_, dn_, no_, seen_, highest);
-}
+// Highest passes between adjacent density hills, in first-visit raster order.
+#include "passage.hpp"
 
 // Split-gene bump/dip voting along depth (z) relative to the global axial profile.
 static py::tuple depth_votes(
@@ -647,224 +465,6 @@ static py::array_t<i32> pool(In<T> P, i64 b) {
     return Q_;
 }
 
-// Exact inclusion-minimal maximizer of sum(gain[x]) - beta * |boundary(x)| over `seen` cells.
-static py::array_t<bool> region_cut(In<i32> gain, In<bool> seen, i32 beta) {
-    const i64 h = gain.shape(0), n = gain.shape(1), N = h * n;
-    const i32 INF = static_cast<i32>(N + 5);
-    i64 most = 0;
-    for (i64 v = 0; v < N; ++v) most = std::max<i64>(most, std::abs(static_cast<i64>(gain.data()[v])));
-    if (seen.shape(0) != h || seen.shape(1) != n || beta < 0 ||
-        std::max(N + 6, most + 4 * static_cast<i64>(beta)) > std::numeric_limits<i32>::max()) {
-        throw std::invalid_argument("the grid is too large");
-    }
-    py::array_t<bool> x_({h, n});
-    bool* x = x_.mutable_data();
-    const i32* G = gain.data();
-    const bool* S = seen.data();
-    {
-        py::gil_scoped_release go;
-        std::vector<i32> ex(N, 0), ct(N, 0), cap(4 * N, 0), D(N, INF), Q(N);
-        std::vector<u8> inq(N, 0);
-        const i64 step[4] = {1, -1, n, -n};
-        for (i64 i = 0; i < h; ++i)
-            for (i64 j = 0; j < n; ++j) {
-                const i64 v = i * n + j;
-                if (!S[v]) continue;
-                if (G[v] < 0) ex[v] = -G[v]; else ct[v] = G[v];
-                if (j < n - 1 && S[v + 1]) cap[4 * v] = beta;
-                if (j > 0 && S[v - 1]) cap[4 * v + 1] = beta;
-                if (i < h - 1 && S[v + n]) cap[4 * v + 2] = beta;
-                if (i > 0 && S[v - n]) cap[4 * v + 3] = beta;
-            }
-        i64 work = 0, cnt = 0, head = 0;
-        bool fresh = true;
-        while (true) {
-            if (fresh) {
-                std::fill(D.begin(), D.end(), INF);
-                i64 qh = 0, qt = 0;
-                for (i64 v = 0; v < N; ++v) if (ct[v] > 0) { D[v] = 1; Q[qt++] = static_cast<i32>(v); }
-                while (qh < qt) {
-                    const i64 v = Q[qh++], j = v % n;
-                    for (int d = 0; d < 4; ++d) {
-                        if ((d == 0 && j == n - 1) || (d == 1 && j == 0) || (d == 2 && v >= N - n) || (d == 3 && v < n)) continue;
-                        const i64 u = v + step[d];
-                        if (D[u] == INF && cap[4 * u + (d ^ 1)] > 0) { D[u] = D[v] + 1; Q[qt++] = static_cast<i32>(u); }
-                    }
-                }
-                head = 0; cnt = 0; work = 0; fresh = false;
-                std::fill(inq.begin(), inq.end(), 0);
-                for (i64 v = 0; v < N; ++v) if (ex[v] > 0 && D[v] < INF) { Q[cnt++] = static_cast<i32>(v); inq[v] = 1; }
-                if (cnt == 0) break;
-            }
-            if (cnt == 0 || work > N / 2 + 16) { fresh = true; continue; }
-            const i64 v = Q[head];
-            head = (head + 1 < N) ? head + 1 : 0;
-            --cnt;
-            inq[v] = 0;
-            while (ex[v] > 0 && D[v] < INF) {
-                i32 low = INF;
-                if (ct[v] > 0) {
-                    if (D[v] == 1) { const i32 f = std::min(ex[v], ct[v]); ex[v] -= f; ct[v] -= f; }
-                    if (ex[v] == 0) break;
-                    if (ct[v] > 0) low = 0;
-                }
-                for (int d = 0; d < 4; ++d) {
-                    if (cap[4 * v + d] <= 0) continue;
-                    const i64 u = v + step[d];
-                    if (D[v] == D[u] + 1) {
-                        const i32 f = std::min(ex[v], cap[4 * v + d]);
-                        ex[v] -= f; cap[4 * v + d] -= f; cap[4 * u + (d ^ 1)] += f; ex[u] += f;
-                        if (!inq[u]) {
-                            i64 t = head + cnt;
-                            if (t >= N) t -= N;
-                            Q[t] = static_cast<i32>(u);
-                            ++cnt;
-                            inq[u] = 1;
-                        }
-                        if (ex[v] == 0) break;
-                    }
-                    if (cap[4 * v + d] > 0 && D[u] < low) low = D[u];
-                }
-                if (ex[v] == 0) break;
-                D[v] = std::min(low + 1, INF);
-                ++work;
-            }
-        }
-        for (i64 v = 0; v < N; ++v) x[v] = (D[v] < INF);
-    }
-    return x_;
-}
-
-// Steepest-ascent density hill-climbing on tile-computed smoothed fields (zero whole-field RAM).
-static void climb(
-    py::array_t<i64, py::array::c_style> at_, int which,
-    In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
-    double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
-    In<double> k, In<double> kz, double dz, i64 tile, i64 room, int threads
-) {
-    const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
-    const Kernel K = kernel(k, kz);
-    i64* at = at_.mutable_data();
-    const i64 n = at_.size();
-    if (n >= std::numeric_limits<i32>::max()) throw std::invalid_argument("too many walkers");
-    py::gil_scoped_release go;
-    const i64 m = K.m(), g = m + room;
-    const i64 ty = (h + tile - 1) / tile, tx = (w + tile - 1) / tile, hw = h * w;
-    const int dy8[8] = {0, 0, 1, -1, 1, 1, -1, -1}, dx8[8] = {1, -1, 0, 0, 1, -1, 1, -1};
-    std::vector<i32> open(n), lst(n);
-    std::vector<u8> left(n);
-    std::vector<i64> cnt(ty * tx + 1), pos(ty * tx);
-    for (i64 i = 0; i < n; ++i) open[i] = static_cast<i32>(i);
-    auto tile_of = [&](i64 i) { const i64 p = at[i] % hw; return (p / w) / tile * tx + (p % w) / tile; };
-    for (i64 left_over = n; left_over > 0;) {
-        std::fill(cnt.begin(), cnt.end(), 0);
-        for (i64 q = 0; q < left_over; ++q) ++cnt[tile_of(open[q]) + 1];
-        for (i64 t = 0; t < ty * tx; ++t) cnt[t + 1] += cnt[t];
-        std::copy(cnt.begin(), cnt.end() - 1, pos.begin());
-        for (i64 q = 0; q < left_over; ++q) lst[pos[tile_of(open[q])]++] = open[q];
-        std::fill(left.begin(), left.begin() + left_over, 0);
-        septum_mt::dynamic_pool(threads, ty * tx, [&](std::atomic<i64>& next) {
-            const i64 most = std::min(tile, std::max(h, w)) + 2 * g;
-            std::vector<i64> C;
-            std::vector<double> S, T;
-            for (i64 t; (t = next.fetch_add(1)) < ty * tx;) {
-                if (cnt[t] == cnt[t + 1]) continue;
-                if (C.empty()) { C.resize(L * most * most); S.resize(L * most * most); T.resize(most * most); }
-                const i64 r0 = (t / tx) * tile - g, c0 = (t % tx) * tile - g;
-                const i64 H = std::min(tile, h - r0 - g) + 2 * g;
-                const i64 W = std::min(tile, w - c0 - g) + 2 * g;
-                M.fill(C.data(), which, px, r0, c0, L, H, W);
-                blur(C.data(), S.data(), T.data(), K, L, H, W);
-                for (i64 q = cnt[t]; q < cnt[t + 1]; ++q) {
-                    const i64 i = lst[q], p = at[i];
-                    i64 l = p / hw, r = (p % hw) / w, c = p % w;
-                    while (true) {
-                        const i64 a = r - r0, b = c - c0;
-                        if (a <= m || b <= m || a >= H - m - 1 || b >= W - m - 1) { left[q] = 1; break; }
-                        const double* s = S.data() + (l * H + a) * W + b;
-                        const double v = *s;
-                        double best = 0.0;
-                        i64 bl = l, br = r, bc = c;
-                        for (int d = 0; d < 8; ++d) {
-                            const i64 rr = r + dy8[d], cc = c + dx8[d];
-                            if (rr < 0 || rr >= h || cc < 0 || cc >= w) continue;
-                            const double e = (s[dy8[d] * W + dx8[d]] - v) * (d < 4 ? 1.0 : 0.7071067811865476);
-                            if (e > best) { best = e; bl = l; br = rr; bc = cc; }
-                        }
-                        for (int d = -1; d < 2; d += 2) {
-                            if (l + d < 0 || l + d >= L) continue;
-                            const double e = (s[d * H * W] - v) / dz;
-                            if (e > best) { best = e; bl = l + d; br = r; bc = c; }
-                        }
-                        if (best <= 0.0) break;
-                        l = bl; r = br; c = bc;
-                    }
-                    at[i] = l * hw + r * w + c;
-                }
-            }
-        });
-        i64 u = 0;
-        for (i64 q = 0; q < left_over; ++q) if (left[q]) open[u++] = lst[q];
-        left_over = u;
-    }
-}
-
-static py::tuple nearest(
-    In<float> X, In<float> Y, In<float> Z, In<i32> nuc, In<bool> live,
-    In<i64> start, double side, i64 nx, i64 ny, bool other, int threads
-) {
-    const i64 n = X.size();
-    const bool deep = (Z.size() == n);
-    if (Y.size() != n || nuc.size() != n || live.size() != n || start.size() != nx * ny + 1 || start.at(nx * ny) != n) {
-        throw std::invalid_argument("arrays do not fit together");
-    }
-    py::array_t<float> d2_(n);
-    py::array_t<i32> who_(n);
-    float* d2 = d2_.mutable_data();
-    i32* who = who_.mutable_data();
-    const float *x = X.data(), *y = Y.data(), *z = Z.data();
-    const i32* N = nuc.data();
-    const bool* on = live.data();
-    const i64* st = start.data();
-    {
-        py::gil_scoped_release go;
-        const i64 far = std::max(nx, ny), chunk = 4096;
-        septum_mt::dynamic_pool(threads, (n + chunk - 1) / chunk, [&](std::atomic<i64>& next) {
-            for (i64 t; (t = next.fetch_add(1)) * chunk < n;)
-                for (i64 i = t * chunk; i < std::min(n, (t + 1) * chunk); ++i) {
-                    if (N[i] >= 0 && !other) { d2[i] = 0.0f; who[i] = N[i]; continue; }
-                    if (!on[i]) { d2[i] = std::numeric_limits<float>::infinity(); who[i] = -1; continue; }
-                    const i64 a = std::clamp<i64>(static_cast<i64>(static_cast<double>(x[i]) / side), 0, nx - 1);
-                    const i64 b = std::clamp<i64>(static_cast<i64>(static_cast<double>(y[i]) / side), 0, ny - 1);
-                    double best = std::numeric_limits<double>::infinity();
-                    i32 w = -1;
-                    auto look = [&](i64 q, i64 c) {
-                        for (i64 j = st[q * nx + c]; j < st[q * nx + c + 1]; ++j) {
-                            if (N[j] < 0 || j == i) continue;
-                            const double dx = static_cast<double>(x[j]) - x[i];
-                            const double dy = static_cast<double>(y[j]) - y[i];
-                            const double dz = deep ? static_cast<double>(z[j]) - z[i] : 0.0;
-                            const double e = dx * dx + dy * dy + dz * dz;
-                            if (e < best || (e == best && N[j] < w)) { best = e; w = N[j]; }
-                        }
-                    };
-                    for (i64 r = 0; r <= far && (w < 0 || r == 0 || ((r - 1) * side) * ((r - 1) * side) <= best); ++r)
-                        for (i64 q = std::max<i64>(0, b - r); q <= std::min(ny - 1, b + r); ++q) {
-                            if (q == b - r || q == b + r) {
-                                for (i64 c = std::max<i64>(0, a - r); c <= std::min(nx - 1, a + r); ++c) look(q, c);
-                            } else {
-                                if (a - r >= 0) look(q, a - r);
-                                if (a + r < nx) look(q, a + r);
-                            }
-                        }
-                    d2[i] = static_cast<float>(best);
-                    who[i] = w;
-                }
-        });
-    }
-    return py::make_tuple(d2_, who_);
-}
-
 static py::tuple distinct(In<i64> at_) {
     const i64 n = at_.size();
     const i64* at = at_.data();
@@ -915,25 +515,68 @@ PYBIND11_MODULE(_core, m) {
     m.doc() = "SEPTUM v0.15.0 hardened C++20 spatial field kernels.";
     auto nc = [](const char* s) { return py::arg(s).noconvert(); };
     m.def("cell_sort", &cell_sort, nc("X"), nc("Y"), py::arg("side"), py::arg("nx"), py::arg("ny"));
-    m.def("vote_map", &vote_map, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
+    m.def("vote_map", [](In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
+                         double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
+                         In<double> k, In<double> kz, i64 step, i64 rad, i64 tile, int threads) {
+              return packets::vote_map_impl<u16>(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, 1);
+          }, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
           nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"));
+    m.def("vote_map_pooled", &packets::vote_map_impl<i32>,
+          nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
+          py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
+          nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"), py::arg("pool"));
+    m.def("rate_bound", &dual::rate_bound,
+          nc("up"), nc("dn"), nc("no"), nc("keep"), py::arg("perimeter"),
+          py::arg("rates"), py::arg("need"), py::arg("units_nats"), py::arg("arc_cost"), py::arg("threads"));
+    m.def("rate_spectrum", &dual::rate_spectrum,
+          nc("up"), nc("dn"), nc("no"), nc("keep"), py::arg("beta"),
+          py::arg("rates"), py::arg("scale"), py::arg("save"), py::arg("threads"));
     m.def("depth_votes", &depth_votes, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
           nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"));
     m.def("deal", &deal, nc("gene"), nc("Wq"), nc("start"), py::arg("nx"), py::arg("ny"), nc("order"));
     m.def("by_place", &by_place, nc("half"), nc("X"), nc("Y"), nc("gene"), nc("start"), py::arg("side"), py::arg("nx"), py::arg("ny"),
           py::arg("square"), py::arg("threads"));
-    m.def("passes", &passes, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
+    m.def("passes", &passage::tiled, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
-          nc("k"), nc("kz"), py::arg("dz"), py::arg("unit"));
+          nc("k"), nc("kz"), py::arg("dz"), py::arg("unit"), py::arg("threads") = 1);
     m.def("pool", &pool<u16>, nc("P"), py::arg("b"));
     m.def("pool", &pool<bool>, nc("P"), py::arg("b"));
-    m.def("region_cut", &region_cut, nc("gain"), nc("seen"), py::arg("beta"));
-    m.def("climb", &climb, nc("at"), py::arg("which"), nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
+    m.def("region_cut", &dual::region_cut, nc("gain"), nc("seen"), py::arg("beta"));
+    m.def("climb", [](In<i64> at_, int which, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
+                      double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
+                      In<double> k, In<double> kz, double dz, i64 tile, i64 /*room*/, int threads) {
+              const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
+              const Kernel K = kernel(k, kz);
+              In<i64> empty_extra(0);
+              accel::climb_forest(at_, empty_extra, which, M, K, blur, px, h, w, L, dz, tile, threads);
+          }, nc("at"), py::arg("which"), nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
           nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("room"), py::arg("threads"));
-    m.def("nearest", &nearest, nc("X"), nc("Y"), nc("Z"), nc("nuc"), nc("live"), nc("start"),
+    m.def("climb_pair", [](In<i64> at_, In<i64> extra_, int which, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
+                           double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
+                           In<double> k, In<double> kz, double dz, i64 tile, int threads) {
+              const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
+              const Kernel K = kernel(k, kz);
+              accel::climb_forest(at_, extra_, which, M, K, blur, px, h, w, L, dz, tile, threads);
+          }, nc("at"), nc("extra"), py::arg("which"), nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
+          py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
+          nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("threads"));
+    m.def("nearest", [](In<float> X, In<float> Y, In<float> Z, In<i32> nuc, In<bool> live, In<i64> start,
+                        double side, i64 nx, i64 ny, bool other, int threads) {
+              return accel::nearest_visit(X, Y, Z, nuc, live, start, side, nx, ny, other, threads, false, true);
+          }, nc("X"), nc("Y"), nc("Z"), nc("nuc"), nc("live"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("other"), py::arg("threads"));
+    m.def("nearest_joint", [](In<float> X, In<float> Y, In<float> Z, In<i32> nuc, In<bool> live, In<i64> start,
+                              double side, i64 nx, i64 ny, bool other, int threads) {
+              return accel::nearest_visit(X, Y, Z, nuc, live, start, side, nx, ny, other, threads, true, false);
+          }, nc("X"), nc("Y"), nc("Z"), nc("nuc"), nc("live"), nc("start"),
+          py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("other"), py::arg("threads"));
+    m.def("radix_sort_f64", &accel::radix_sort_f64, nc("X"), py::arg("threads"));
+    m.def("distinct_median", &accel::distinct_median, nc("ordered"));
+    m.def("first_unique_xy", &accel::first_unique_xy, nc("X"), nc("Y"));
+    m.def("fast_occupancy_xy", &accel::fast_occupancy_xy, nc("X"), nc("Y"), py::arg("side"), py::arg("tags"), py::arg("threads"));
+    m.def("axis_connected", &accel::axis_connected, nc("values"), py::arg("room"));
     m.def("distinct", &distinct, nc("at"));
 }

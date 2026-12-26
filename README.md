@@ -2,62 +2,67 @@
 
 **SEPTUM** is a zero-tuning-knob spatial transcript-to-cell segmentation engine for 2D and 3D subcellular spatial transcriptomics (Xenium, CosMx SMI, MERFISH/MERSCOPE, Stereo-seq, and 2 µm binned Visium HD).
 
-Version 0.15.0 replaces the legacy multi-stage solver with a deterministic, tile-streamed C++20 spatial-field engine that runs identically on Linux and macOS with zero OpenMP dependency (-5,818 net lines in `src/`). Across the six full public open benchmarks (10.61M transcripts), stain-free 1:1 cytoplasm F1 jumps by +9.75 points (0.3378 to 0.4353, passing blind Baysor 0.9.0 at 0.3796 / 0.3943), prior-guided mean F1 rises by +2.94 points (0.6862 to 0.7155), segmentation speeds up 4.8x to 12.2x on 8 CPU cores (3.27M CosMx transcripts in 8.05 s vs. 93.60 s), peak host RAM drops up to 74.2% (1,739.3 to 448.8 MB on 1.15M single-FOV CosMx), and open empirical cliff constants drop from 29 to **9** (4 core solver plus 5 preserved stain-registration constants; full audit in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)).
+Version 0.16.0 accelerates the C++20 spatial-field engine with 100% bit-exact output parity against 0.15.0 across all six public open benchmarks (10.61M transcripts, identical cell IDs, posteriors, and non-timing diagnostics). On 8 CPU cores, segmentation runs **2.8x to 3.3x faster on 3M–4M CosMx tissues** (2.99M lung 9 in 1.96 s vs. 6.41 s; 3.27M lung 12 in 2.78 s vs. 7.97 s; 4.03M lung 6 in 3.19 s vs. 9.39 s; 1.15M single-FOV prior in 0.92 s), cuts Xenium peak RAM by 24%–45% (114.6 to 63.3 MB) by eliminating SciPy imports on `segment()`, and replaces dense 3D `passes()` allocation with an exact ordered-tile maximum spanning forest (**24.2x faster and 6.0x lower RAM** on a 16.8M-voxel 3D volume). Open empirical constants remain unchanged at **9** (4 core solver plus 5 preserved stain-registration constants; full audit in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)).
 
-## What's new in 0.15.0
+## What's new in 0.16.0
 
-- **Unified split-gene contour-vote & exact max-flow engine:** Segments 2D and 3D tissues from transcript clouds alone or with nuclear priors using co-occurrence-balanced gene splitting, contour-tangential voting, exact push-relabel maximum flow (with the 2D square-lattice self-avoiding-walk perimeter prior), standing-apart hill-pass validation, and steepest-ascent hill climbing.
-- **Large stain-free and prior-guided accuracy gains:** Lifts stain-free 6-dataset mean 1:1 cytoplasm F1 from 0.3378 to 0.4353 (+9.75 pp; CosMx lung 6 jumps 4.35x from 0.0743 to 0.3235, lung 12 jumps 2.12x from 0.1964 to 0.4171) and mean stain-free foreground ARI 11.2x (0.0454 to 0.5070), while lifting prior-guided mean F1 from 0.6862 to 0.7155 (+2.94 pp; Xenium kidney cancer 0.7910 to 0.9353, healthy kidney 0.6773 to 0.7349).
-- **4.8x–12.2x faster CPU engine & lower peak RAM:** Segments 3.27M CosMx transcripts in 7.96 s (prior) and 8.05 s (stain-free) on 8 CPU threads with 932–935 MB peak RSS (1.15M single-FOV prior in 2.63 s and 448.8 MB, -74.2% RAM; Xenium ROIs in 0.20–0.47 s, 6.6x–9.9x faster), running multi-threaded natively on macOS and Linux with zero `libomp` dependency.
-- **Deep/large cells, small exclusive panels, and Visium HD weights:** Handles deep (1,500–3,000 tx/cell) and large (R = 25 µm) cells in 2D and 3D, exclusive low-plex panels down to 1 gene (including spatially segregated single-marker compartments with ambient noise), UMI `weights`, extreme coordinate scales (1e-40 to 1e+37), stray 2D/3D outliers up to 1e16, shifted/jittered collinear nulls, and strictly monotone guided nuclear posteriors (`posterior = 1.0` inside live nuclei).
-- **All five null classes at zero false calls:** Zero false cells on all 5 official Open-6 nulls, 0/8,000,000 across five 1.6M uniform Poisson runs, 0/54 full-density blurred real tissues (15/30/60 µm, zero subsampling; down from 1/54 in 0.13.0) and 0/18 full-density blurred real tissues with fake nuclear priors, 0 on 3x depth ramps, exact 1.0 shuffle ARI, and 0.0 5-seed flip rate.
-- **Runtime note on BLAS concurrency:** While `segment()` or `locate_stain()` runs, SEPTUM's process-wide C-ABI BLAS guard temporarily limits other NumPy/BLAS work in the same process to 1 thread to prevent OpenBLAS 0.3.29 worker corruption, restoring prior local and global thread counts cleanly on exit.
-- **Honest tradeoffs vs. 0.13.0:** Because stain-free mode assigns nearly all transcripts inside accepted tissue (99.3%–100.0% vs. 12.2%–92.7% in 0.13.0), control-probe unassigned fraction drops (0.6388 to 0.0034 stain-free, 0.3416 to 0.1849 prior) and raw mean MECR rises (0.0583 to 0.0958 stain-free; prior median 0.0655 to 0.0768; filter control probes upstream if unwanted). Individual dips occur on Xenium kidney cancer stain-free F1 (-0.67 pp), CosMx lung 6 prior F1 (-2.13 pp), Xenium lung cancer prior F1 (-1.23 pp), and prior 1:m median F1 (0.6775 to 0.6714, -0.61 pp). Cell-sized isolated noise islands (80 µm) and sharp high-contrast (20:1) density checkerboards are called as cells by the standing-apart hill rule, and `backend="cuda"` is removed in favor of the fast portable CPU core.
+- **Dual feasible-circulation rate tournament & compact signed-imbalance push-relabel (`dual_cut.hpp`):** Certifies uncompetitive flow rates with an exact integer circulation upper bound before invoking max-flow, runs push-relabel on an exposed-only sparse graph with a single live-prefix BFS queue, and keeps 100% bit-identical cuts.
+- **Fused block voting, parallel radix sort, hash occupancy, and single-cover hill climb (`vote_packets.hpp`, `field_accel.hpp`):** Fuses two-rail contour deposition with coarse `2x2` pooling, replaces dense `np.unique` / `np.sort` scratch with parallel 64-bit radix sort and open-addressed hash occupancy, prunes leave-one-out nearest-nucleus search with bounding boxes, and climbs both rails in a single tile cover.
+- **Zero SciPy loaded on `segment()`:** Replaces `scipy.ndimage` box morphology with pure-NumPy separable prefix sums and defers `scipy` imports to `locate_stain()` and `to_count_matrix()`, cutting peak RSS by 24%–45% on Xenium ROIs and 1.4%–9.1% on multi-million-transcript CosMx tissues.
+- **Exact ordered-tile 3D `passes()` (`passage.hpp`):** Streams 3D standing-apart hill-pass validation tile by tile via an exact ordered prefix-spanning forest instead of materializing an `L x H x W` dense volume, running 24.2x faster (2.43 to 0.10 s) with 6.0x lower peak RAM (627.8 to 104.2 MB) on 16.8M voxels and 2.30x faster (193.1 to 120.3 MB, -37.7% RAM) on a degenerate 769x783 uniform occupied lattice.
+- **100% bit-exact parity & zero false calls across all five null classes:** Every cell ID, posterior, and non-timing diagnostic matches 0.15.0 identically on all 12 Open-6 stain-free and prior-guided runs, with 0 false cells across all 5 official nulls, 0/8,000,000 across five 1.6M uniform Poisson runs, 0/54 full-density blurred real tissues, 0/18 fake-prior blurred tissues, 0 on 3x/6x depth ramps, 1.0 shuffle ARI, and 0.0 5-seed flip rate.
+- **Honest tradeoff vs. 0.15.0:** Because `scipy` is now imported lazily on the first `locate_stain()` call rather than at module import time, the first in-process `locate_stain()` call pays a one-time ~0.20 s Python import cost (CosMx lung 12 FOV 1: 6.17 to 6.40 s; subsequent calls and peak RAM are unchanged).
 
-## Open-6 Paired Benchmarks (0.13.0 vs. 0.15.0, 10.61M transcripts, live 8-thread CPU)
+## Open-6 Paired Benchmarks (0.15.0 vs. 0.16.0, 10.61M transcripts, live 8-thread CPU)
 
-*Note: Foreground ARI (`fg ARI`) and both-assigned ARI (`ba ARI`) in the paired tables below are evaluated identically on both versions over all reference foreground transcripts (`ref > 0`).*
+*Note: Foreground ARI (`fg ARI`) and both-assigned ARI (`ba ARI`) are evaluated identically on both versions over all reference foreground transcripts (`ref > 0`). All 12 stain-free and prior-guided runs match 0.15.0 bit-for-bit.*
 
-### Stain-free accuracy (0.13.0 vs. 0.15.0)
+### Stain-free accuracy (0.15.0 vs. 0.16.0, 100% bit-exact)
 
-| Dataset | v0.13.0 SF F1 | v0.15.0 SF F1 | v0.13.0 SF fg ARI | v0.15.0 SF fg ARI | v0.15.0 SF ba ARI | v0.15.0 SF IoU | v0.15.0 SF MECR |
+| Dataset | v0.15.0 SF F1 | v0.16.0 SF F1 | v0.15.0 SF fg ARI | v0.16.0 SF fg ARI | v0.16.0 SF ba ARI | v0.16.0 SF IoU | v0.16.0 SF MECR |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| CosMx lung 12 (3.27M) | 0.1964 | 0.4171 | 0.0013 | 0.6229 | 0.6229 | 0.5187 | 0.1282 |
-| CosMx lung 6 (4.03M) | 0.0743 | 0.3235 | 0.0001 | 0.3966 | 0.4454 | 0.3620 | 0.0566 |
-| CosMx lung 9 (2.99M) | 0.3020 | 0.3945 | 0.0009 | 0.4688 | 0.5009 | 0.3978 | 0.0779 |
-| Xenium kidney cancer | 0.5814 | 0.5747 | 0.1813 | 0.5517 | 0.5517 | 0.3636 | 0.1296 |
-| Xenium kidney healthy | 0.4841 | 0.5067 | 0.0655 | 0.5403 | 0.5403 | 0.4545 | 0.0508 |
-| Xenium lung cancer | 0.3886 | 0.3951 | 0.0236 | 0.4618 | 0.4618 | 0.2556 | 0.1315 |
-| **Mean / Median** | **0.3378** | **0.4353** | **0.0454** | **0.5070** | **0.5205** | **0.3807** | **0.0958** |
+| CosMx lung 12 (3.27M) | 0.4171 | 0.4171 | 0.6229 | 0.6229 | 0.6229 | 0.5187 | 0.1282 |
+| CosMx lung 6 (4.03M) | 0.3235 | 0.3235 | 0.3966 | 0.3966 | 0.4454 | 0.3620 | 0.0566 |
+| CosMx lung 9 (2.99M) | 0.3945 | 0.3945 | 0.4688 | 0.4688 | 0.5009 | 0.3978 | 0.0779 |
+| Xenium kidney cancer | 0.5747 | 0.5747 | 0.5517 | 0.5517 | 0.5517 | 0.3636 | 0.1296 |
+| Xenium kidney healthy | 0.5067 | 0.5067 | 0.5403 | 0.5403 | 0.5403 | 0.4545 | 0.0508 |
+| Xenium lung cancer | 0.3951 | 0.3951 | 0.4618 | 0.4618 | 0.4618 | 0.2556 | 0.1315 |
+| **Mean / Median** | **0.4353** | **0.4353** | **0.5070** | **0.5070** | **0.5205** | **0.3807** | **0.0958** |
 
-### Prior-guided accuracy (0.13.0 vs. 0.15.0)
+### Prior-guided accuracy (0.15.0 vs. 0.16.0, 100% bit-exact)
 
-| Dataset | v0.13.0 Prior F1 | v0.15.0 Prior F1 | v0.13.0 Prior fg ARI | v0.15.0 Prior fg ARI | v0.15.0 Prior ba ARI | v0.15.0 Prior IoU | v0.15.0 Prior MECR |
+| Dataset | v0.15.0 Prior F1 | v0.16.0 Prior F1 | v0.15.0 Prior fg ARI | v0.16.0 Prior fg ARI | v0.16.0 Prior ba ARI | v0.16.0 Prior IoU | v0.16.0 Prior MECR |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| CosMx lung 12 (3.27M) | 0.6527 | 0.6548 | 0.0434 | 0.0566 | 0.9003 | 0.8000 | 0.1364 |
-| CosMx lung 6 (4.03M) | 0.7087 | 0.6874 | 0.1225 | 0.1690 | 0.9274 | 0.8243 | 0.0649 |
-| CosMx lung 9 (2.99M) | 0.6448 | 0.6506 | 0.0166 | 0.0183 | 0.8859 | 0.7961 | 0.0862 |
-| Xenium kidney cancer | 0.7910 | 0.9353 | 0.1324 | 0.8264 | 0.9704 | 0.9545 | 0.0727 |
-| Xenium kidney healthy | 0.6773 | 0.7349 | 0.0195 | 0.0280 | 0.9593 | 0.8235 | 0.0372 |
-| Xenium lung cancer | 0.6425 | 0.6302 | 0.2948 | 0.7717 | 0.8005 | 0.7123 | 0.0809 |
-| **Mean / Median** | **0.6862** | **0.7155** | **0.1049** | **0.3117** | **0.9073** | **0.8117** | **0.0768** |
+| CosMx lung 12 (3.27M) | 0.6548 | 0.6548 | 0.0566 | 0.0566 | 0.9003 | 0.8000 | 0.1364 |
+| CosMx lung 6 (4.03M) | 0.6874 | 0.6874 | 0.1690 | 0.1690 | 0.9274 | 0.8243 | 0.0649 |
+| CosMx lung 9 (2.99M) | 0.6506 | 0.6506 | 0.0183 | 0.0183 | 0.8859 | 0.7961 | 0.0862 |
+| Xenium kidney cancer | 0.9353 | 0.9353 | 0.8264 | 0.8264 | 0.9704 | 0.9545 | 0.0727 |
+| Xenium kidney healthy | 0.7349 | 0.7349 | 0.0280 | 0.0280 | 0.9593 | 0.8235 | 0.0372 |
+| Xenium lung cancer | 0.6302 | 0.6302 | 0.7717 | 0.7717 | 0.8005 | 0.7123 | 0.0809 |
+| **Mean / Median** | **0.7155** | **0.7155** | **0.3117** | **0.3117** | **0.9073** | **0.8117** | **0.0768** |
 
-### CPU speed and host RAM benchmarks (0.13.0 vs. 0.15.0, 8 threads, 3x paired AB/BA)
+### CPU speed and host RAM benchmarks (0.15.0 vs. 0.16.0, 8 threads, 3x paired AB/BA)
 
-| Workload (8 threads, n = 3 AB/BA) | v0.13.0 Wall (s) | v0.15.0 Wall (s) | Speedup | v0.13.0 RSS (MB) | v0.15.0 RSS (MB) |
+| Workload (8 threads, n = 3 AB/BA) | v0.15.0 Wall (s) | v0.16.0 Wall (s) | Speedup | v0.15.0 RSS (MB) | v0.16.0 RSS (MB) |
 |---|---:|---:|---:|---:|---:|
-| CosMx lung 12 (3.27M) SF | 93.60 | 8.05 | 11.63x | 1048.1 | 935.2 |
-| CosMx lung 12 (3.27M) Prior | 38.14 | 7.96 | 4.79x | 1131.4 | 932.2 |
-| CosMx lung 6 (4.03M) SF | 64.96 | 9.45 | 6.87x | 1378.0 | 1118.1 |
-| CosMx lung 9 (2.99M) SF | 78.38 | 6.44 | 12.17x | 1178.4 | 870.3 |
-| CosMx lung 12 FOV 1 (1.15M) Prior | 12.87 | 2.63 | 4.89x | 1739.3 | 448.8 |
-| Xenium lung cancer SF | 4.70 | 0.47 | 9.91x | 2333.8 | 2165.3 |
-| Xenium lung cancer Prior | 2.67 | 0.41 | 6.55x | 2414.4 | 2165.4 |
-| Xenium healthy kidney SF | 1.70 | 0.24 | 7.22x | 1537.2 | 1463.5 |
-| Xenium healthy kidney Prior | 1.45 | 0.20 | 7.33x | 1617.4 | 1479.6 |
-| Stain registration CosMx lung 12 FOV 1 | 6.42 | 6.32 | 1.02x | 534.7 | 533.4 |
+| CosMx lung 12 (3.27M) SF | 7.97 | 2.78 | 2.87x | 531.0 | 523.7 |
+| CosMx lung 12 (3.27M) Prior | 7.87 | 2.83 | 2.79x | 604.4 | 584.2 |
+| CosMx lung 6 (4.03M) SF | 9.39 | 3.19 | 2.94x | 641.6 | 622.9 |
+| CosMx lung 6 (4.03M) Prior | 9.33 | 3.34 | 2.80x | 730.1 | 718.2 |
+| CosMx lung 9 (2.99M) SF | 6.41 | 1.96 | 3.27x | 481.5 | 457.1 |
+| CosMx lung 9 (2.99M) Prior | 6.32 | 2.08 | 3.04x | 559.3 | 508.4 |
+| CosMx lung 12 FOV 1 (1.15M) Prior | 2.63 | 0.92 | 2.86x | 256.2 | 233.4 |
+| Xenium lung cancer SF | 0.48 | 0.24 | 2.04x | 142.9 | 108.0 |
+| Xenium lung cancer Prior | 0.42 | 0.18 | 2.26x | 127.6 | 88.2 |
+| Xenium healthy kidney SF | 0.24 | 0.14 | 1.69x | 114.6 | 75.2 |
+| Xenium healthy kidney Prior | 0.20 | 0.11 | 1.82x | 118.5 | 70.8 |
+| Xenium kidney cancer SF | 0.26 | 0.18 | 1.46x | 137.9 | 101.0 |
+| Xenium kidney cancer Prior | 0.19 | 0.12 | 1.63x | 114.6 | 63.3 |
+| Stain registration CosMx lung 12 FOV 1 | 6.17 | 6.40 | 0.97x | 375.0 | 373.1 |
 
-![SEPTUM v0.15.0 benchmark overview](figures/plate_v0150_benchmark_overview.png)
+*Visual accuracy and null overview below compares v0.13.0 against v0.15.0 (v0.16.0 matches v0.15.0 100% bit-for-bit on every accuracy and null metric while adding the 2.8x–3.3x CPU speedups and RAM reductions tabulated above):*
+
+![SEPTUM v0.15.0 accuracy and null benchmark overview (bit-exact with v0.16.0)](figures/plate_v0150_benchmark_overview.png)
 
 <details>
 <summary>Historical v0.3.0 benchmark plates (superseded by v0.15.0 above)</summary>

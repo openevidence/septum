@@ -2,6 +2,23 @@
 
 All notable changes to SEPTUM are documented here.
 
+## 0.16.0 (2026-12-26)
+
+### Bit-exact CPU engine acceleration, zero-SciPy `segment()`, and tiled 3D `passes()`
+- **100% bit-exact output parity vs. 0.15.0:** Identical `cell_id`, `posterior`, and non-timing diagnostics across all 12 full Open-6 stain-free and prior-guided runs (10.61M transcripts), adding 0 new statistical or algorithmic constants (open empirical cliffs remain at 9: 4 core plus 5 stain-registration).
+- **Dual feasible-circulation rate tournament & compact push-relabel (`src/septum/dual_cut.hpp`):** Certifies uncompetitive flow rates with an exact integer circulation bound, runs signed-imbalance push-relabel over an exposed-only sparse graph with a single live-prefix BFS queue, and evaluates surviving rates in parallel.
+- **Fused block voting & fast field primitives (`src/septum/vote_packets.hpp`, `src/septum/field_accel.hpp`):** Single-pass two-rail voting fused with `2x2` pooling, parallel 64-bit float radix sort, hash-table occupancy, bounding-box-pruned leave-one-out nearest-nucleus search, and single-cover dual-rail hill climbing.
+- **Zero SciPy loaded on `segment()`:** Replaces `scipy.ndimage` box filters with pure-NumPy separable prefix sums and defers `scipy` imports to `locate_stain()` and `to_count_matrix()`.
+- **Exact ordered-tile 3D `passes()` (`src/septum/passage.hpp`):** Tile-streamed ordered prefix-spanning forest replaces full `L x H x W` 3D grid materialization, running **24.16x faster (2.43 to 0.10 s) with 6.02x lower RAM (627.8 to 104.2 MB)** on 16.8M 3D voxels and **2.30x faster (193.1 to 120.3 MB, -37.7% RAM)** on a 769x783 uniform occupied lattice.
+- **Paired `n = 3` AB/BA CPU speed & host RAM (8 threads, fresh OS subprocesses, 0.15.0 to 0.16.0):**
+  - Full 10.61M Open-6 evaluation wall time: 205.55 to 80.71 s (**2.55x**).
+  - 2.99M CosMx lung 9 SF: 6.41 to 1.96 s (**3.27x**), RSS 481.5 to 457.1 MB.
+  - 3.27M CosMx lung 12 SF / Prior: 7.97 to 2.78 s (**2.87x**) / 7.87 to 2.83 s (**2.79x**).
+  - 4.03M CosMx lung 6 SF: 9.39 to 3.19 s (**2.94x**), RSS 641.6 to 622.9 MB.
+  - 1.15M CosMx lung 12 FOV 1 Prior: 2.63 to 0.92 s (**2.86x**), RSS 256.2 to 233.4 MB (-8.9%).
+  - Xenium ROIs: 1.46x–2.26x faster (0.11–0.24 s) with 24.4%–44.7% lower peak RAM (114.6 to 63.3 MB on kidney cancer prior).
+- **Honest tradeoff:** First in-process `locate_stain()` call pays a one-time ~0.20 s lazy `scipy` import cost (6.17 to 6.40 s on CosMx lung 12 FOV 1; peak RAM unchanged/slightly lower).
+
 ## 0.15.0 (2026-12-26)
 
 ### Architecture rebuild: split-gene contour voting, exact max-flow tissue detection, and steepest-ascent density hills

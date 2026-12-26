@@ -44,6 +44,10 @@ _EXT_SPECS = (
         "src/septum/_core.cpp",
         [
             "src/septum/team.hpp",
+            "src/septum/dual_cut.hpp",
+            "src/septum/vote_packets.hpp",
+            "src/septum/field_accel.hpp",
+            "src/septum/passage.hpp",
         ],
     ),
     (
