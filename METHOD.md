@@ -1,4 +1,4 @@
-# SEPTUM 0.19.0 — Mathematical Method & Architecture
+# SEPTUM 0.20.0 — Mathematical Method & Architecture
 
 **SEPTUM** assigns 2D or 3D subcellular spatial transcriptomics molecules (Xenium, CosMx, MERFISH/MERSCOPE, Stereo-seq, Visium HD) to cells with **zero tuning knobs**, running identically in both **stain-free** mode (from transcript coordinates and gene identities alone) and **prior-guided** mode (when nuclear or membrane masks are provided).
 
@@ -62,3 +62,11 @@ Splitting transcripts by gene identity (`deal` + `by_place`) guarantees independ
 ### Valley-margin scale compensation (`0.19.0`, zero new constants)
 
 Because raw total scale evidence `E(w)` sums across `O(A / w^2)` coarse voting sites, separated cells containing bright sub-cellular RNA foci can peak in raw `E(w)` at a fine intra-cellular width `w_Emax` even though whole-cell inter-cellular valleys become deeper at coarser widths. Starting from `w_Emax = argmax E(w)`, SEPTUM weights each standing-apart scale (`2 * low > pairs` and `pieces >= POPULATION`, passing the 1D moat-stripe witness) by `J(w) = E(w) * (w / w_Emax)^m(w)`, where `m(w) = max(0, 2 * low(w) / pairs(w) - 1) in [0, 1]` is the dimensionless excess deep-valley margin. On tightly packed continuous tissues (`2 * low <= pairs` at `w_Emax`) and smooth nulls, the loop exits after a single coarse `passes()` check and reduces identically to `E(w)` with zero new constants.
+
+
+### Bit-Exact Rolling-Frontier & Sparse Axial Acceleration (`0.20.0`)
+Version `0.20.0` adds zero new statistical constants and preserves 100% bit-exact outputs across all 2D and 3D regimes while accelerating volumetric execution and cutting peak memory on both 2D and 3D datasets:
+- **Rolling-frontier `passage.hpp`:** Contracts active upward `z`-ascents plane by plane across bounded depth bands when `L` exceeds the derived working-set crossover (`rolling_depth`), keeping short/2D stacks on the original dense planar extractor with zero overhead.
+- **Sparse axial `Columns` sampler (`frontier_3d.hpp`, `volume_cut.hpp`):** Convolves only occupied raw axial sites in exact original tap order (`center`, then `z - j` and `z + j` for `j = 1..mz`) while partitioning narrow volumes across complete axial vote bands.
+- **Shared-`ZIndex` axial `depth_votes_stream` (`frontier_3d.hpp`):** Parallelizes narrow 3D stacks across `z`-slabs with per-column reduction before `2 * min(up, dn)`.
+- **Last-use NumPy array lifetimes (`solver.py`):** Releases intermediate normalized coordinate and index buffers immediately after last use and writes output arrays directly when no outlier trim occurs.

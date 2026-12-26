@@ -256,8 +256,8 @@ class _Field:
             keep = (X64 >= x0) & (X64 <= x1) & (Y64 >= y0) & (Y64 <= y1)
             if int(keep.sum()) < 32:
                 keep = np.ones(X64.size, dtype=np.bool_)
-        f.keep_idx = np.nonzero(keep)[0].astype(np.int64)
-        if f.keep_idx.size < X64.size:
+        f.keep_idx = slice(None) if keep.all() else np.flatnonzero(keep)
+        if not isinstance(f.keep_idx, slice):
             X64 = X64[keep]
             Y64 = Y64[keep]
             X64 -= float(X64.min())
@@ -271,21 +271,28 @@ class _Field:
                 weights = weights[keep]
             gap, even_occ, _ = _spacing_and_dense_mask(f.K, X64, Y64)
 
+        del keep, non_iso
         f.n = int(X64.size)
-        dx64 = X64 - float(np.mean(X64))
-        dy64 = Y64 - float(np.mean(Y64))
+        X = X64.astype(np.float32)
+        Y = Y64.astype(np.float32)
+        # The normalized doubles are private copies. Reuse them for
+        # centering and consume each projected axis before the next.
+        dx64, dy64 = X64, Y64
+        del X64, Y64
+        dx64 -= float(np.mean(dx64))
+        dy64 -= float(np.mean(dy64))
         sxx = float(np.dot(dx64, dx64))
         syy = float(np.dot(dy64, dy64))
         sxy = float(np.dot(dx64, dy64))
         th = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
         c_th, s_th = math.cos(th), math.sin(th)
         para = c_th * dx64 + s_th * dy64
-        perp = -s_th * dx64 + c_th * dy64
         p2 = float(np.dot(para, para))
+        del para
+        perp = -s_th * dx64 + c_th * dy64
         q2 = float(np.dot(perp, perp))
+        del perp, dx64, dy64
         f.collinear = bool(p2 <= 0.0 or q2 * (float(f.n) * float(f.n)) <= p2)
-        X = X64.astype(np.float32)
-        Y = Y64.astype(np.float32)
         f.Lx = float(X.max())
         f.Ly = float(Y.max())
         even_box = math.sqrt(max(f.Lx * f.Ly, 1e-30) / float(f.n))
@@ -322,6 +329,7 @@ class _Field:
         f.half = f.K.deal(gene, f.Wq, f.start, f.nx, f.ny, often)
         f.K.by_place(f.half, f.X, f.Y, gene, f.start, f.side, f.nx, f.ny, 4.0 * f.gap, f.threads)
 
+        del gene, often
         f.Z: np.ndarray | None = None
         f.planes = 1
         f.depth = 0.0
@@ -338,6 +346,7 @@ class _Field:
             if zmax > 0.0:
                 Z64 /= zmax
                 f.Z = Z64[f.order]
+            del Z64
 
         f.core = 0.0
         if f.nuc is not None:
@@ -364,7 +373,12 @@ class _Field:
         if L == 1:
             layer = np.zeros(1, dtype=np.int32)
         else:
-            layer = np.clip((f.Z * float(L) + 1e-6).astype(np.int64), 0, L - 1).astype(np.int32)
+            # On nonnegative normalized ordinates integer clipping and
+            # truncation commute. Keep one scratch array instead of three.
+            values = f.Z * float(L)
+            values += 1e-6
+            np.clip(values, 0, L - 1, out=values)
+            layer = values.astype(np.int32)
         h = int((f.Ly + px) / px) + 1
         w = int((f.Lx + px) / px) + 1
         return layer, px, h, w, _kernel(float(pix)), (_kernel(1.0) if L > 1 else np.ones(1, dtype=np.float64))
@@ -592,15 +606,17 @@ def _spatial_ok(f: _Field, s: float, L: int) -> bool:
     """
     a = s / float(COARSE)
     is_3d = L > 1 and f.Z is not None and f.depth > 0.0
-    axes = [np.floor(f.X / a).astype(np.int64), np.floor(f.Y / a).astype(np.int64)]
-    if is_3d:
-        axes.append(np.floor((f.Z * f.depth) / a).astype(np.int64))
-    bonf = math.log(float(2 * len(axes)))
+    def axes():
+        yield np.floor(f.X / a).astype(np.int64)
+        yield np.floor(f.Y / a).astype(np.int64)
+        if is_3d:
+            yield np.floor((f.Z * f.depth) / a).astype(np.int64)
+    bonf = math.log(float(2 * (2 + int(is_3d))))
     _, _, h_px, w_px, _, _ = f.grid(s, COARSE, L)
     n_sites = ((h_px + GRID * COARSE - 1) // (GRID * COARSE)) * ((w_px + GRID * COARSE - 1) // (GRID * COARSE))
     old_half, old_wq = f.half, f.Wq
     try:
-        for idx in axes:
+        for idx in axes():
             for p in (0, 1):
                 keep = (idx & 1) == p
                 if not keep.any():
@@ -835,6 +851,7 @@ def segment_field(
 
     g_codes = _codes(gene_id)
     f = _Field(x, y, z, g_codes, prior_cell_id, weights, max(1, int(n_threads)), K)
+    del g_codes
     if f.collinear:
         info["t"] = round(time.time() - t0, 4)
         return cell, post, info
@@ -872,7 +889,10 @@ def segment_field(
         at = ((f.Y + 0.5 * px) / px).astype(np.int64)
         at *= w_px
         at += ((f.X + 0.5 * px) / px).astype(np.int64)
-        return at + layer.astype(np.int64) * hw if L > 1 else at
+        if L > 1:
+            for c in _parts(f.n):
+                at[c] += layer[c].astype(np.int64) * hw
+        return at
 
     def climb_map(at: np.ndarray, which: int) -> np.ndarray:
         K.climb(
@@ -896,10 +916,11 @@ def segment_field(
         alive = tissue.lookup(plane, np.minimum(row, tissue.shape[0] - 1), np.minimum(col, tissue.shape[1] - 1))
     else:
         alive = tissue[np.minimum(row, tissue.shape[0] - 1), np.minimum(col, tissue.shape[1] - 1)]
+    del tissue, row, col
     far = np.full(f.n, -1, dtype=np.int16)
 
-    cell_sub = np.zeros(f.n, dtype=np.int64)
-    post_sub = np.zeros(f.n, dtype=np.float64)
+    cell_sub = cell if f.n == n else np.zeros(f.n, dtype=np.int64)
+    post_sub = post if f.n == n else np.zeros(f.n, dtype=np.float64)
 
     if f.nuc is None:
         number = np.cumsum(alive, dtype=np.int64) * alive.astype(np.int64)
@@ -919,6 +940,9 @@ def segment_field(
                 again[c] += (at_q[c] == top[hill[c]])
             del at_q, top
         at = pixels()
+        # The ordered image is no longer read. Release it before the
+        # distance histogram and both returned arrays are populated.
+        del f.X, f.Y, f.Z, f.half, f.Wq, f.start, layer
         _xy_step = 8.0 / float(FINE)
         for c in _parts(f.n):
             a, b = at[c], peak[hill[c]]
@@ -927,13 +951,14 @@ def segment_field(
             dl = (a // hw) - (b // hw)
             d_bin = np.sqrt((dr * _xy_step) ** 2 + (dc * _xy_step) ** 2 + (dl * 8.0) ** 2)
             far[c] = np.minimum(d_bin, float(FAR)).astype(np.int16)
-        del at
+        del at, a, b, dr, dc, dl, d_bin
         chance = 0.5 * _fades(far, again, w=f.w_f64)[2]
         for c in _parts(f.n):
             i = f.order[c]
             cell_sub[i] = number[hill[c]]
             post_sub[i] = np.where(alive[hill[c]], chance[far[c]], 0.0)
     else:
+        del f.half, f.Wq, layer
         inside = f.nuc >= 0
         u, cnt = np.unique(f.nuc[inside].astype(np.int64) * peak.size + hill[inside], return_counts=True)
         a, b = u // peak.size, u % peak.size
@@ -944,6 +969,7 @@ def segment_field(
         # Mask dead nuclei BEFORE f.nearest so spurious/dead border nuclei never shadow live nuclei!
         nuc_alive = alive[home]
         nuc_live = np.where(inside, np.where(nuc_alive[np.maximum(f.nuc, 0)], f.nuc, -1), -1).astype(np.int32)
+        del inside, f.nuc
         inside_live = nuc_live >= 0
         live = alive[hill]
         if not np.any(inside_live):
@@ -951,8 +977,14 @@ def segment_field(
             info["t"] = round(time.time() - t0, 4)
             return cell, post, info
 
-        z_nn = np.zeros(0, np.float32) if L == 1 else (f.Z * f.depth).astype(np.float32)
+        if L == 1:
+            z_nn = np.empty(0, dtype=np.float32)
+        else:
+            f.Z *= f.depth
+            z_nn = f.Z.astype(np.float32)
+        del f.Z
         d2, who = f.nearest(z_nn, live, nuc_override=nuc_live)
+        del f.X, f.Y, f.start, nuc_live, z_nn
         same = np.zeros(f.n, dtype=np.bool_)
         for c in _parts(f.n):
             valid_w = who[c] >= 0
@@ -962,6 +994,7 @@ def segment_field(
             _cy_m = live[c] & ~inside_live[c]
             far[c] = np.where(_cy_m, np.minimum(np.sqrt(np.where(_cy_m, d2[c], 0.0)) / (s / 8.0), float(FAR)).astype(np.int16), -1)
 
+        del d2, hill
         if f.w_f64 is None:
             given = float((inside_live & live).sum())
             same_in = float((same & inside_live).sum())
@@ -992,9 +1025,7 @@ def segment_field(
             cell_sub[i] = np.where(on, f.names[w_safe], 0)
             post_sub[i] = np.where(on, chance[far[c]], 0.0)
 
-    if f.keep_idx.size == n:
-        cell, post = cell_sub, post_sub
-    else:
+    if f.n != n:
         cell[f.keep_idx] = cell_sub
         post[f.keep_idx] = post_sub
 

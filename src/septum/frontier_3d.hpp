@@ -113,6 +113,17 @@ inline bool incident(const Molecules& m, double px, i64 r0, i64 c0, i64 H, i64 W
     return false;
 }
 
+struct ZIndex {
+    std::vector<i64> begin, ids;
+    void build(const Molecules& m, i64 L) {
+        begin.assign(static_cast<size_t>(L + 1), 0);
+        for (i64 i = 0; i < m.n; ++i) ++begin[m.Zl[i]];
+        std::partial_sum(begin.begin(), begin.end(), begin.begin());
+        ids.resize(static_cast<size_t>(m.n));
+        for (i64 i = 0; i < m.n; ++i) ids[--begin[m.Zl[i]]] = i;
+    }
+};
+
 struct Buffer {
     std::vector<i64> counts, begin, ids;
     std::vector<double> temp, image;
@@ -123,9 +134,10 @@ struct Source {
     const Molecules& m;
     const Kernel& k;
     Buffer& b;
-    i64 H, W, L, r0, c0, slots, pitch, size, read = 0;
+    i64 H, W, L, r0, c0, slots, pitch, size, start, read;
     double px;
     int which;
+    const ZIndex* zidx = nullptr;
 
     template <class F>
     void ranges(i64 left, i64 right, const F& take) const {
@@ -143,7 +155,8 @@ struct Source {
         }
     }
 
-    inline void deposit(i64* raw, i64 i) const {
+    template <class F>
+    inline void distribute(i64 i, const F& add) const {
         if (m.half[i] > 1) throw std::invalid_argument("gene rail");
         if (RAILS == 1 && which < 2 && m.half[i] != which) return;
         const double y = double(m.Y[i]) / px, x = double(m.X[i]) / px;
@@ -153,18 +166,27 @@ struct Source {
         const i64 v = static_cast<i64>((y - double(iy)) * kPart + 0.5);
         const i64 u = static_cast<i64>((x - double(ix)) * kPart + 0.5);
         const i64 wm = m.has_w ? m.Wq[i] : 1;
-        i64* cell = raw + (r + 1) * pitch + RAILS * (c + 1) + (RAILS == 2 ? m.half[i] : 0);
-        cell[0] += wm * (kPart - v) * (kPart - u);
-        cell[RAILS] += wm * (kPart - v) * u;
-        cell[pitch] += wm * v * (kPart - u);
-        cell[pitch + RAILS] += wm * v * u;
+        const i64 rail = RAILS == 2 ? m.half[i] : 0;
+        add(r, c, rail, wm * (kPart - v) * (kPart - u));
+        add(r, c + 1, rail, wm * (kPart - v) * u);
+        add(r + 1, c, rail, wm * v * (kPart - u));
+        add(r + 1, c + 1, rail, wm * v * u);
+    }
+
+    inline void deposit(i64* raw, i64 i) const {
+        distribute(i, [&](i64 r, i64 c, i64 rail, i64 mass) {
+            raw[(r + 1) * pitch + RAILS * (c + 1) + rail] += mass;
+        });
     }
 
     Source(const Molecules& src, const Kernel& kern, Buffer& buf, i64 h, i64 w, i64 layers,
-           i64 row, i64 col, double step, int select, i64 radius, int team)
+           i64 row, i64 col, double step, int select, i64 radius, int team,
+           i64 first = 0, i64 end = kMaxIdx, const ZIndex* shared_z = nullptr)
         : m(src), k(kern), b(buf), H(h), W(w), L(layers), r0(row), c0(col),
           slots(diameter(L, radius)), pitch(prod(W + 2, RAILS)), size(prod(H + 2, pitch)),
-          px(step), which(select) {
+          start(first), read(first), px(step), which(select), zidx(shared_z) {
+        end = std::min(L, end);
+        if (first < 0 || first >= end) throw std::invalid_argument("empty axial source");
         if (L == 1) {
             const i64 parts = septum_mt::effective_threads(team, m.n / size);
             b.counts.assign(static_cast<size_t>(prod(parts, size)), 0);
@@ -181,48 +203,53 @@ struct Source {
             read = 1;
             return;
         }
-        b.begin.assign(static_cast<size_t>(L + 1), 0);
-        ranges(0, m.n, [&](i64 i) { ++b.begin[m.Zl[i]]; });
+        if (zidx != nullptr) {
+            b.counts.resize(static_cast<size_t>(prod(slots, size)));
+            return;
+        }
+        // A depth band includes all raw layers in its blur halo, but deposits
+        // them only as the ring advances. Indices remain global on the ring.
+        b.begin.assign(static_cast<size_t>(end - first + 1), 0);
+        ranges(0, m.n, [&](i64 i) {
+            const i64 z = m.Zl[i];
+            if (z >= first && z < end) ++b.begin[z - first];
+        });
         std::partial_sum(b.begin.begin(), b.begin.end(), b.begin.begin());
-        b.ids.resize(static_cast<size_t>(b.begin[L]));
-        ranges(0, m.n, [&](i64 i) { b.ids[--b.begin[m.Zl[i]]] = i; });
+        b.ids.resize(static_cast<size_t>(b.begin.back()));
+        ranges(0, m.n, [&](i64 i) {
+            const i64 z = m.Zl[i];
+            if (z >= first && z < end) b.ids[--b.begin[z - first]] = i;
+        });
         b.counts.resize(static_cast<size_t>(prod(slots, size)));
     }
 
     inline i64* mass(i64 z) const noexcept { return b.counts.data() + (z % slots) * size; }
     void through(i64 z) {
+        if (zidx != nullptr) {
+            while (read <= z) {
+                i64* p = mass(read);
+                std::fill_n(p, size, 0);
+                for (i64 j = zidx->begin[read]; j < zidx->begin[read + 1]; ++j) deposit(p, zidx->ids[j]);
+                ++read;
+            }
+            return;
+        }
         while (read <= z) {
             i64* p = mass(read);
             std::fill_n(p, size, 0);
-            for (i64 j = b.begin[read]; j < b.begin[read + 1]; ++j) deposit(p, b.ids[j]);
+            const i64 row = read - start;
+            for (i64 j = b.begin[row]; j < b.begin[row + 1]; ++j) deposit(p, b.ids[j]);
             ++read;
         }
     }
 };
 
 template <int R>
-FRONTIER_WIDE inline void surface(Source<R>& a, i64 z, double* __restrict__ S) {
+FRONTIER_WIDE inline void lateral(Source<R>& a, double* __restrict__ S) {
     const auto& k = a.k;
-    const i64 H = a.H, W = a.W * R, m = k.m(), extent = std::min(k.mz(), a.L - 1);
-    a.through(std::min(z + extent, a.L - 1));
+    const i64 H = a.H, W = a.W * R, m = k.m();
     a.b.temp.resize(static_cast<size_t>(H * W));
     double* __restrict__ T = a.b.temp.data();
-    for (i64 r = 0; r < H; ++r) {
-        double* t = S + r * W;
-        const i64 off = (r + 1) * a.pitch + R;
-        const i64* center = a.mass(z) + off;
-        for (i64 c = 0; c < W; ++c) t[c] = k.kz[0] * double(center[c]);
-        for (i64 j = 1; j <= extent; ++j) {
-            if (z >= j) {
-                const i64* p = a.mass(z - j) + off;
-                for (i64 c = 0; c < W; ++c) t[c] += k.kz[j] * double(p[c]);
-            }
-            if (z + j < a.L) {
-                const i64* p = a.mass(z + j) + off;
-                for (i64 c = 0; c < W; ++c) t[c] += k.kz[j] * double(p[c]);
-            }
-        }
-    }
     for (i64 r = m; r < H - m; ++r) {
         double* t = T + r * W;
         const double* s = S + r * W;
@@ -242,6 +269,97 @@ FRONTIER_WIDE inline void surface(Source<R>& a, i64 z, double* __restrict__ S) {
         }
     }
 }
+
+template <int R>
+FRONTIER_WIDE inline void surface(Source<R>& a, i64 z, double* __restrict__ S) {
+    const auto& k = a.k;
+    const i64 H = a.H, W = a.W * R, extent = std::min(k.mz(), a.L - 1);
+    a.through(std::min(z + extent, a.L - 1));
+    for (i64 r = 0; r < H; ++r) {
+        double* t = S + r * W;
+        const i64 off = (r + 1) * a.pitch + R;
+        const i64* center = a.mass(z) + off;
+        for (i64 c = 0; c < W; ++c) t[c] = k.kz[0] * double(center[c]);
+        for (i64 j = 1; j <= extent; ++j) {
+            if (z >= j) {
+                const i64* p = a.mass(z - j) + off;
+                for (i64 c = 0; c < W; ++c) t[c] += k.kz[j] * double(p[c]);
+            }
+            if (z + j < a.L) {
+                const i64* p = a.mass(z + j) + off;
+                for (i64 c = 0; c < W; ++c) t[c] += k.kz[j] * double(p[c]);
+            }
+        }
+    }
+    lateral(a, S);
+}
+
+// Only nonzero raw sites can affect the axial convolution. Keep one
+// dense scatter plane for exact integer deposition, and index each
+// touched offset once per raw layer in a kernel-diameter ring. This
+// avoids reading an entire double-rail image for each axial tap.
+struct Columns {
+    struct Term { i64 offset, mass; };
+    Source<2>& a;
+    i64 slots;
+    std::vector<std::vector<Term>> window;
+    std::vector<u8> active;
+
+    explicit Columns(Source<2>& input) : a(input), slots(diameter(a.L, a.k.mz())) {
+        if (a.L > 1) {
+            window.resize(static_cast<size_t>(slots));
+            active.resize(static_cast<size_t>(a.size));
+            std::fill_n(a.b.counts.data(), a.size, i64(0));
+        }
+    }
+
+    void through(i64 z) {
+        i64* totals = a.b.counts.data();
+        while (a.read <= z) {
+            auto& layer = window[a.read % slots];
+            layer.clear();
+            const i64 row = a.read - a.start;
+            for (i64 j = a.b.begin[row]; j < a.b.begin[row + 1]; ++j) {
+                a.distribute(a.b.ids[j], [&](i64 r, i64 c, i64 rail, i64 mass) {
+                    if (r < 0 || c < 0 || r >= a.H || c >= a.W || !mass) return;
+                    const i64 t = 2 * (r * a.W + c) + rail;
+                    if (!active[t]) {
+                        layer.push_back({t, 0});
+                        active[t] = 1;
+                    }
+                    totals[t] += mass;
+                });
+            }
+            for (auto& p : layer) {
+                p.mass = totals[p.offset];
+                totals[p.offset] = 0;
+                active[p.offset] = 0;
+            }
+            ++a.read;
+        }
+    }
+
+    void sample(i64 z, double* __restrict__ s) {
+        if (a.L == 1) {
+            surface(a, z, s);
+            return;
+        }
+        const i64 low = std::min(z, a.k.mz()), high = std::min(a.L - 1 - z, a.k.mz());
+        through(z + high);
+        std::fill_n(s, 2 * a.H * a.W, 0.);
+        for (const auto& p : window[z % slots]) s[p.offset] = a.k.kz[0] * double(p.mass);
+        auto tap = [&](i64 level, double f) {
+            for (const auto& p : window[level % slots]) s[p.offset] += f * double(p.mass);
+        };
+        // Preserve center, lower, upper for every tap in exactly the
+        // original order. Each offset appears at most once in a layer.
+        for (i64 j = 1; j <= std::max(low, high); ++j) {
+            if (j <= low) tap(z - j, a.k.kz[j]);
+            if (j <= high) tap(z + j, a.k.kz[j]);
+        }
+        lateral(a, s);
+    }
+};
 
 // --- Active-plane streaming depth_votes (exact match, O(mz) RAM) ---
 FRONTIER_WIDE inline void cross_plane(Source<2>& a, i64 z, i64 step, i64 rows, i64 cols, double* out) {
@@ -312,26 +430,41 @@ inline py::tuple depth_votes_stream(
             raw[2 * (L > 1 ? M.Zl[i] : 0) + M.half[i]] += M.has_w ? double(M.Wq[i]) : 1.0;
         }
         for (i64 z = 0; z < L; ++z) axial_ring(K, raw.data(), L, L, 2, z, profile.data() + 2 * z);
-        std::vector<std::array<i64, 4>> stats(static_cast<size_t>(ny0 * nx0));
+        const i64 n_xy = ny0 * nx0;
         const i64 aligned = rad + (border != rad % 2);
         const i64 n1 = diameter(L, K.mz()), n2 = diameter(L, rad);
-        septum_mt::dynamic_pool(threads, ny0 * nx0, [&](std::atomic<i64>& next) {
+        const i64 min_band = std::max<i64>(1, K.mz() + 1);
+        const i64 z_chunks = (n_xy < threads && L >= 2 * min_band)
+                                 ? std::min<i64>(1 + (threads - 1) / n_xy, L / min_band)
+                                 : 1;
+        const i64 n_tasks = n_xy * z_chunks;
+        ZIndex shared_z;
+        const ZIndex* zptr = nullptr;
+        if (z_chunks > 1 && n_xy == 1) { shared_z.build(M, L); zptr = &shared_z; }
+        std::vector<std::vector<std::array<i64, 3>>> chunk_votes(static_cast<size_t>(n_tasks));
+        septum_mt::dynamic_pool(threads, n_tasks, [&](std::atomic<i64>& next) {
             Buffer b;
             std::vector<double> twoD, threeD;
-            std::vector<std::array<i64, 3>> votes;
-            for (i64 t; (t = next.fetch_add(1)) < ny0 * nx0;) {
+            for (i64 task; (task = next.fetch_add(1)) < n_tasks;) {
+                const i64 t = task / z_chunks, zc = task % z_chunks;
                 const i64 y = (t / nx0) * tile, x = (t % nx0) * tile;
                 const i64 ny_t = std::min(tile, rows - y), nx_t = std::min(tile, cols - x);
                 const i64 H = step * ny_t + 2 * m, W = step * nx_t + 2 * m;
                 const i64 top = y * step - m, left = x * step - m;
                 if (!incident(M, px, top, left, H, W)) continue;
-                Source<2> source(M, K, b, H, W, L, top, left, px, 2, 0, 1);
+                const i64 z_a = (zc * L) / z_chunks;
+                const i64 z_b = ((zc + 1) * L) / z_chunks;
+                const i64 z3_lo = std::max<i64>(0, z_a - 2 * rad);
+                const i64 z2_lo = std::max<i64>(0, z3_lo - K.mz());
+                const i64 z2_hi = std::min<i64>(L, z_b + K.mz());
+                Source<2> source(M, K, b, H, W, L, top, left, px, 2, 0, 1, z2_lo, z2_hi, zptr);
                 const i64 n_sites = prod(2, prod(ny_t, nx_t));
                 twoD.resize(static_cast<size_t>(prod(n1, n_sites)));
                 threeD.resize(static_cast<size_t>(prod(n2, n_sites)));
+                auto& votes = chunk_votes[static_cast<size_t>(task)];
                 votes.assign(static_cast<size_t>(n_sites / 2), {});
-                i64 known = 0;
-                for (i64 z = 0; z < L; ++z) {
+                i64 known = z2_lo;
+                for (i64 z = z3_lo; z < z_b; ++z) {
                     const i64 upto = std::min(z + std::min(K.mz(), L - 1), L - 1);
                     while (known <= upto) {
                         cross_plane(source, known, step, ny_t, nx_t, twoD.data() + (known % n1) * n_sites);
@@ -339,6 +472,7 @@ inline py::tuple depth_votes_stream(
                     }
                     auto plane = [&](i64 idx) { return threeD.data() + (idx % n2) * n_sites; };
                     axial_ring(K, twoD.data(), L, n1, n_sites, z, plane(z));
+                    if (z < z_a) continue;
                     const i64 center = z - rad;
                     if (center < aligned || center % 2 != border) continue;
                     const double *mid = plane(center), *lo = plane(center - rad), *hi = plane(z);
@@ -358,18 +492,26 @@ inline py::tuple depth_votes_stream(
                         else if (u < 0 && v < 0) ++a[1];
                     }
                 }
-                for (i64 i = 0; i < ny_t; ++i) {
-                    for (i64 j = 0; j < nx_t; ++j) {
-                        if ((y + i) * step + step / 2 >= h || (x + j) * step + step / 2 >= w) continue;
-                        const auto& v = votes[i * nx_t + j];
-                        auto& s = stats[t];
-                        for (int q = 0; q < 3; ++q) s[q] += v[q];
-                        s[3] += 2 * std::min(v[0], v[1]);
-                    }
-                }
             }
         });
-        for (const auto& r : stats) for (int j = 0; j < 4; ++j) total[j] += r[j];
+        for (i64 t = 0; t < n_xy; ++t) {
+            const i64 y = (t / nx0) * tile, x = (t % nx0) * tile;
+            const i64 ny_t = std::min(tile, rows - y), nx_t = std::min(tile, cols - x);
+            const auto& v0 = chunk_votes[static_cast<size_t>(t * z_chunks)];
+            if (v0.empty()) continue;
+            for (i64 i = 0; i < ny_t; ++i) {
+                for (i64 j = 0; j < nx_t; ++j) {
+                    if ((y + i) * step + step / 2 >= h || (x + j) * step + step / 2 >= w) continue;
+                    std::array<i64, 3> v{};
+                    for (i64 zc = 0; zc < z_chunks; ++zc) {
+                        const auto& cv = chunk_votes[static_cast<size_t>(t * z_chunks + zc)][static_cast<size_t>(i * nx_t + j)];
+                        for (int q = 0; q < 3; ++q) v[q] += cv[q];
+                    }
+                    for (int q = 0; q < 3; ++q) total[q] += v[q];
+                    total[3] += 2 * std::min(v[0], v[1]);
+                }
+            }
+        }
     }
     return py::make_tuple(total[0], total[1], total[2], total[3]);
 }

@@ -456,7 +456,7 @@ inline int sign2(double c, double p, double q) noexcept {
     return (c > p && c > q) ? 1 : ((c < p && c < q) ? -1 : 0);
 }
 
-inline void merge_packets(std::vector<Packet>& pkts, Tape& frame) {
+inline void merge_packets(std::vector<Packet>& pkts, Tape& frame, bool projected) {
     using Head = std::pair<L, size_t>;
     std::priority_queue<Head, std::vector<Head>, std::greater<Head>> heads;
     size_t n = 0;
@@ -466,16 +466,27 @@ inline void merge_packets(std::vector<Packet>& pkts, Tape& frame) {
         frame.top = std::max(frame.top, p.top);
         if (!p.hits.empty()) heads.emplace(p.hits.front().key, j);
     }
-    frame.reserve(n);
+    frame.reserve(std::min(n, static_cast<size_t>(frame.z * frame.h * frame.w)));
+    size_t consumed = 0;
     while (!heads.empty()) {
-        const size_t j = heads.top().second;
-        heads.pop();
-        Packet& p = pkts[j];
-        const auto& q = p.hits[p.first++];
-        frame.append(q.key, q.values.up, q.values.dn, q.values.no);
-        if (p.first < p.hits.size()) heads.emplace(p.hits[p.first].key, j);
+        const L key = heads.top().first;
+        Count result;
+        do {
+            const size_t j = heads.top().second;
+            heads.pop();
+            Packet& p = pkts[j];
+            const auto& hit = p.hits[p.first++].values;
+            // Disjoint axial bands share an output key only on projection.
+            // Each sampled lattice point contributes at most one integer vote.
+            result.up += hit.up;
+            result.dn += hit.dn;
+            result.no += hit.no;
+            ++consumed;
+            if (p.first < p.hits.size()) heads.emplace(p.hits[p.first].key, j);
+        } while (projected && !heads.empty() && heads.top().first == key);
+        frame.append(key, result.up, result.dn, result.no);
     }
-    if (frame.key.size() != n) throw std::logic_error("incomplete volume");
+    if (consumed != n) throw std::logic_error("incomplete volume");
 }
 
 // Active-plane streaming sparse sampler. When projected=true, sums across all
@@ -532,6 +543,22 @@ inline Surface sample(
                 bins.push_back({t, {}, 0.0, 0});
             }
         }
+        // Share the available workers across tiles and, on narrow grids,
+        // complete groups of output levels. Never split a native pooled
+        // voxel. A band spans at least a kernel diameter on average, so
+        // halo duplication stays bounded as the worker count grows.
+        const L tiles = static_cast<L>(bins.size());
+        const L stride_z = projected ? 1 : pool;
+        const L groups = ceildiv(samples, stride_z);
+        const L nt = septum_mt::effective_threads(threads, tiles * groups);
+        const L bands = std::min({groups, ceildiv(nt, std::max<L>(1, tiles)),
+                                  layers / frontier3d::diameter(layers, K.mz())});
+        bins.resize(static_cast<size_t>(tiles * bands));
+        for (L i = tiles; i < tiles * bands; ++i) bins[i].id = bins[i % tiles].id;
+        auto boundary = [&](L j) {
+            if (j == bands) return samples;
+            return (j * (groups / bands) + std::min(j, groups % bands)) * stride_z;
+        };
         septum_mt::dynamic_pool(threads, static_cast<L>(bins.size()), [&](std::atomic<L>& next) {
             frontier3d::Buffer work;
             std::vector<Count> marks;
@@ -542,14 +569,19 @@ inline Surface sample(
                 const L i1 = std::min(i0 + tile, py_), j1 = std::min(j0 + tile, qx);
                 const L r0 = i0 * step - g, c0 = j0 * step - g;
                 const L H = (i1 - i0) * step + 2 * g, W = (j1 - j0) * step + 2 * g;
-                frontier3d::Source<2> input(M, K, work, H, W, layers, r0, c0, px, 2, K.mz(),
-                                            ty * tx == 1 ? threads : 1);
+                const L band = bi / tiles, left = boundary(band), right = boundary(band + 1);
+                const L bottom = l0 + 2 * left, top = l0 + 2 * (right - 1);
+                const L first = std::max<L>(0, bottom - K.mz());
+                const L end = top + 1 + std::min(K.mz(), layers - 1 - top);
+                frontier3d::Source<2> input(M, K, work, H, W, layers, r0, c0, px, 2, 0,
+                                            ty * tx == 1 ? threads : 1, first, end);
+                frontier3d::Columns columns(input);
                 work.image.resize(static_cast<size_t>(2 * H * W));
                 const L hp = ceildiv(i1 - i0, pool), wp = ceildiv(j1 - j0, pool);
                 marks.assign(static_cast<size_t>(hp * wp), {});
                 double big = 0.0;
-                for (L l = l0; l < layers; l += 2) {
-                    frontier3d::surface(input, l, work.image.data());
+                for (L l = bottom; l <= top; l += 2) {
+                    columns.sample(l, work.image.data());
                     for (L i = i0; i < i1; ++i) {
                         for (L j = j0; j < j1; ++j) {
                             const L gr = i * step + o, gc = j * step + o;
@@ -606,7 +638,7 @@ inline Surface sample(
                 bin.top = big / static_cast<double>(frontier3d::kPart * frontier3d::kPart);
             }
         });
-        merge_packets(bins, *frame);
+        merge_packets(bins, *frame, projected);
     }
     return frame;
 }

@@ -53,3 +53,25 @@ def test_passes_weight_order_and_ties():
     args = _args(x.ravel(), y.ravel(), z, 33, 531, 1, np.empty(0, np.int64))
     expected = reference.passes(*args)
     assert _core.passes(*args) == _core.passes(*args, threads=2) == expected
+
+
+def test_passes_multiband_rolling_frontier():
+    # L = 48 exceeds rolling_depth so multi-band rolling sweep and vertical
+    # z-seam contact stitching are exercised directly against reference.passes.
+    rng = np.random.default_rng(2026)
+    h, w, levels = 18, 20, 48
+    xs, ys, zs = [], [], []
+    for iz in (6, 15, 23, 25, 34, 42):
+        for iy in (5, 12):
+            for ix in (5, 14):
+                pts = rng.normal(0.0, [1.2, 1.2, 1.5], (25, 3))
+                xs.append(np.clip(ix + pts[:, 0], 0.5, w - 0.5))
+                ys.append(np.clip(iy + pts[:, 1], 0.5, h - 0.5))
+                zs.append(np.clip(np.rint(iz + pts[:, 2]), 0, levels - 1))
+    x = np.concatenate(xs).astype(np.float32)
+    y = np.concatenate(ys).astype(np.float32)
+    z = np.concatenate(zs).astype(np.int32)
+    args = _args(x, y, z, h, w, levels, np.empty(0, np.int64))
+    expected = reference.passes(*args)
+    assert expected[0] > 0
+    assert _core.passes(*args, threads=1) == _core.passes(*args, threads=4) == expected

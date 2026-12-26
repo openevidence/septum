@@ -1,8 +1,8 @@
 // The highest saddle between adjacent hills in a molecular density field.
-// Work in planar tiles spanning every depth. Resolve a path to the local
-// summit or to the first pixel in another tile, then join those exits.
-// Keep the exact blur, first raster positions, masses and highest contacts;
-// a smooth field needs no array indexed by every voxel in the volume.
+// Follow strict ascents across the active z frontier and contract each
+// resolved path to its terminal. Only summits, contact edges and band
+// boundaries survive the sweep. Short volumes use ordinary dense
+// tiles if they fit the same bounded working-set budget.
 #pragma once
 
 namespace passage {
@@ -24,17 +24,20 @@ static L product(L a, L b) {
     return a * b;
 }
 struct Chart {
-    L h, w, l, side, hw, nx, ny;
-    Chart(L h_, L w_, L l_, L side_) : h(h_), w(w_), l(l_), side(side_), hw(product(h, w)) {
+    L h, w, l, side, span, hw, nx, ny, nz;
+    Chart(L h_, L w_, L l_, L side_, L span_)
+        : h(h_), w(w_), l(l_), side(side_), span(span_), hw(product(h, w)) {
         product(hw, l);
-        check(side > 0, "empty tile");
+        check(side > 0 && span > 0, "empty tile");
         nx = 1 + (w - 1) / side;
         ny = 1 + (h - 1) / side;
-        L maxPixels = product(product(std::min(h, side), std::min(w, side)), l);
+        nz = 1 + (l - 1) / span;
+        L maxPixels = product(product(std::min(h, side), std::min(w, side)), std::min(l, span));
         check(maxPixels < std::numeric_limits<I>::max(), "tile ordinal overflow");
     }
     L raster(L z, L r, L c) const { return (z * h + r) * w + c; }
-    L owner(L r, L c) const { return (r / side) * nx + c / side; }
+    L owner(L z, L r, L c) const { return ((z / span) * ny + r / side) * nx + c / side; }
+    bool lateral() const { return nx * ny > 1; }
 };
 // target before linking: -1 for an internal summit, else an entrance pixel
 // across a seam. After linking it is a global region index, then its root.
@@ -69,6 +72,7 @@ template <class J> static void coalesce(std::vector<Arc<J>>& a) {
 }
 struct Sheet {
     L r0 = 0, c0 = 0, h = 0, w = 0, base = 0;
+    L z0 = 0, z1 = 0, lower = -1, upper = -1;
     std::vector<Region> hill;
     std::vector<Face> side;
     std::vector<Arc<I>> within, forest;
@@ -80,7 +84,10 @@ struct Sheet {
         return ~j;
     }
     L border(L z, L r, L c) const {
-        return z * (2 * w + 2 * h) + (r == 0 ? c : r == h - 1 ? w + c : c == 0 ? 2 * w + r : 2 * w + h + r);
+        if (z == z0 && lower >= 0) return lower + r * w + c;
+        if (z == z1 - 1 && upper >= 0) return upper + r * w + c;
+        return (z - z0) * (2 * w + 2 * h) +
+               (r == 0 ? c : r == h - 1 ? w + c : c == 0 ? 2 * w + r : 2 * w + h + r);
     }
     Face contact(L z, L r, L c) const { return side.empty() ? Face{0., -1} : side[border(z, r, c)]; }
 };
@@ -175,6 +182,7 @@ static void certify(Sheet& t, std::vector<Arc<I>>& edges, double unit) {
 
 static void extract(const Molecules& m, const Kernel& k, const Chart& g, L t, Sheet& out, Scratch& s, double px, double dz,
                     bool replay, double unit) {
+    out.z1 = g.l;
     const L y0 = out.r0 = (t / g.nx) * g.side, x0 = out.c0 = (t % g.nx) * g.side;
     const L h = out.h = std::min(g.side, g.h - y0), w = out.w = std::min(g.side, g.w - x0), hw = h * w;
     const L halo = k.m() + 1, H = h + 2 * halo, W = w + 2 * halo, A = product(H, W), P = product(A, g.l);
@@ -273,6 +281,284 @@ static void extract(const Molecules& m, const Kernel& k, const Chart& g, L t, Sh
     certify(out, s.links, unit);
 }
 
+// A terminal is either ~j for a resolved hill j, or the index of a
+// strictly ascending move across the active plane. The latter bound the
+// live path state by one label per pixel, not one label per voxel.
+struct Ascent {
+    I pixel, alias;
+    L first;
+    double mass;
+};
+struct Wave {
+    std::vector<I> previous, label, parent, forward, alias;
+    std::vector<Ascent> old, next;
+    std::vector<I> head, best;
+    std::vector<Arc<I>> open, pending, finished;
+    size_t retained = 0;
+
+    // When a path crosses a worker seam or contributes to a floating
+    // replay, save a handle to its eventual terminal. Ordinary upward
+    // paths vanish as soon as the next plane has consumed them.
+    I handle(I x) {
+        if (x < 0) return x;
+        I& a = next[x].alias;
+        if (a == none) {
+            a = I(alias.size());
+            alias.push_back(none);
+        }
+        return a;
+    }
+    I resolve(I a) {
+        I q = a;
+        while (q >= 0) q = alias[q];
+        if (q == none) {
+            check(a == none, "unresolved boundary handle");
+            return -1;
+        }
+        while (a >= 0) {
+            I b = alias[a];
+            alias[a] = q;
+            a = b;
+        }
+        return ~q;
+    }
+    I map(I x) const {
+        if (x < 0) return x;
+        const I q = I(old.size());
+        I y = x < q ? forward[x] : x;
+        return y < 0 ? y : y - q;
+    }
+
+    // Paths can turn back across the previous plane. Contract those
+    // chains first, then push the mass of each old path exactly once.
+    void contract(Sheet& out) {
+        const I count = I(old.size());
+        forward.resize(old.size());
+        for (I j = 0; j < count; ++j) forward[j] = label[old[j].pixel];
+        for (I j = 0; j < count; ++j) {
+            I root = forward[j];
+            while (root >= 0 && root < count) root = forward[root];
+            I i = j;
+            while (forward[i] != root) {
+                I u = forward[i];
+                forward[i] = root;
+                i = u;
+            }
+            const auto& p = old[j];
+            if (root < 0) {
+                check(root != none, "missing axial entrance");
+                auto& dst = out.hill[~root];
+                dst.first = std::min(dst.first, p.first);
+                dst.mass += p.mass;
+                if (p.alias != none) alias[p.alias] = root;
+            } else {
+                auto& dst = next[root - count];
+                dst.first = std::min(dst.first, p.first);
+                dst.mass += p.mass;
+                if (p.alias != none) {
+                    if (dst.alias == none)
+                        dst.alias = p.alias;
+                    else
+                        alias[p.alias] = dst.alias;
+                }
+            }
+        }
+        for (I& a : label) a = map(a);
+        for (I& a : previous) a = map(a);
+        head.assign(next.size(), -1);
+        for (const auto& edge : open) contact(map(edge.a), map(edge.b), edge.v);
+        open.clear();
+    }
+
+    void contact(I a, I b, double v) {
+        if (a == b || a == none || b == none) return;
+        if (a < b) std::swap(a, b);
+        if (a < 0) {
+            finished.push_back({~a, ~b, v});
+        } else {
+            I i = I(pending.size());
+            pending.push_back({head[a], b, v});
+            head[a] = i;
+        }
+    }
+    // Parallel contacts with the same endpoints carry only their maximum.
+    // A pending edge has at least one unresolved endpoint: bucket by it,
+    // then address the opposite endpoint directly and clear only used slots.
+    void close(size_t hills) {
+        best.resize(hills + next.size(), -1);
+        auto index = [&](I x) { return x < 0 ? size_t(~x) : hills + size_t(x); };
+        for (I a = 0; a < I(head.size()); ++a) {
+            size_t first = open.size();
+            for (I j = head[a]; j >= 0; j = pending[j].a) {
+                const auto& p = pending[j];
+                I& entry = best[index(p.b)];
+                if (entry < 0) {
+                    entry = I(open.size());
+                    open.push_back({a, p.b, p.v});
+                } else {
+                    open[entry].v = std::max(open[entry].v, p.v);
+                }
+            }
+            for (size_t j = first; j < open.size(); ++j) best[index(open[j].b)] = -1;
+        }
+        pending.clear();
+        // Amortize compaction over a plane or a doubling of retained edges.
+        if (finished.size() - retained >= std::max(retained, label.size())) {
+            collect_pairs(finished, hills);
+            retained = finished.size();
+        }
+        std::swap(previous, label);
+        std::swap(old, next);
+        next.clear();
+    }
+};
+
+static void sweep(const frontier3d::Molecules& m, const frontier3d::Kernel& k,
+                  const Chart& g, L t, Sheet& out, double px, double dz, bool replay, double unit) {
+    const L y0 = out.r0 = (t / g.nx % g.ny) * g.side, x0 = out.c0 = (t % g.nx) * g.side;
+    const L h = out.h = std::min(g.side, g.h - y0), w = out.w = std::min(g.side, g.w - x0), hw = h * w;
+    const L z0 = out.z0 = (t / (g.nx * g.ny)) * g.span;
+    const L z1 = out.z1 = z0 + std::min(g.span, g.l - z0);
+    const L halo = k.m() + 1, H = h + 2 * halo, W = w + 2 * halo, A = product(H, W);
+    const L margin = halo * W + halo;
+    if (!frontier3d::incident(m, px, y0 - halo, x0 - halo, H, W)) return;
+    const L first = std::max<L>(0, z0 - k.mz() - 1);
+    const L end = z1 + std::min(g.l - z1, k.mz() + 1);
+    frontier3d::Buffer work;
+    // At least three raw slots retain the central mass when the next
+    // smoothed plane is read, including a delta-function depth kernel.
+    frontier3d::Source<1> input(m, k, work, H, W, g.l, y0 - halo, x0 - halo, px, 2,
+                                std::max<L>(1, k.mz()), 1, first, end);
+    if (work.ids.empty()) return;
+    work.image.resize(static_cast<size_t>(product(3, A)));
+    auto plane = [&](L z) { return work.image.data() + (z % 3) * A + margin; };
+    auto fill = [&](L z) {
+        double* p = plane(z);
+        frontier3d::surface(input, z, p - margin);
+        if (y0 == 0) std::fill_n(p - W - 1, w + 2, 0.);
+        if (y0 + h == g.h) std::fill_n(p + h * W - 1, w + 2, 0.);
+        if (x0 == 0)
+            for (L r = -1; r <= h; ++r) p[r * W - 1] = 0.;
+        if (x0 + w == g.w)
+            for (L r = -1; r <= h; ++r) p[r * W + w] = 0.;
+    };
+    L seams = g.lateral() ? product(z1 - z0, 2 * (w + h)) : 0;
+    if (z0 > 0) {
+        out.lower = seams;
+        seams += hw;
+    }
+    if (z1 < g.l) {
+        out.upper = seams;
+        seams += hw;
+    }
+    out.side.assign(static_cast<size_t>(seams), Face{0., none});
+    const L delta[8] = {1, -1, W, -W, W + 1, W - 1, 1 - W, -W - 1};
+    const double inv = 1. / dz;
+    Wave f;
+    f.previous.assign(hw, none);
+    f.label.resize(hw);
+    f.parent.resize(hw);
+    if (z0) fill(z0 - 1);
+    fill(z0);
+    for (L z = z0; z < z1; ++z) {
+        if (z + 1 < g.l) fill(z + 1);
+        const double* v = plane(z);
+        const double* below = z > 0 ? plane(z - 1) : v;
+        const double* above = z + 1 < g.l ? plane(z + 1) : v;
+        const L* raw = input.mass(z) + (halo + 1) * input.pitch + halo + 1;
+        const L raster = g.raster(z, y0, x0);
+        for (L r = 0; r < h; ++r) {
+            for (L c = 0; c < w; ++c) {
+                const L at = r * W + c, i = r * w + c, p = raster + g.w * r + c;
+                int d = -1;
+                double best = 0.;
+                auto offer = [&](int q, double e) {
+                    if (e > best) {
+                        best = e;
+                        d = q;
+                    }
+                };
+                for (int q = 0; q < 8; ++q)
+                    offer(q, (v[at + delta[q]] - v[at]) * (q < 4 ? 1. : diag));
+                offer(8, (above[at] - v[at]) * inv);
+                offer(9, (below[at] - v[at]) * inv);
+                f.parent[i] = I(i);
+                if (d < 0) {
+                    f.label[i] = v[at] == 0. && raw[r * input.pitch + c] == 0 ? none : out.make(-1, p, v[at]);
+                } else if (d < 8) {
+                    const L a = r + dy[d], b = c + dx[d];
+                    if (a >= 0 && a < h && b >= 0 && b < w)
+                        f.parent[i] = I(a * w + b);
+                    else
+                        f.label[i] = out.make(g.raster(z, y0 + a, x0 + b), p, 0.);
+                } else if (d == 8) {
+                    if (z + 1 == z1) {
+                        f.label[i] = out.make(p + g.hw, p, 0.);
+                    } else {
+                        f.label[i] = I(f.old.size() + f.next.size());
+                        f.next.push_back({I(i), none, p, 0.});
+                    }
+                } else {
+                    f.label[i] = z == z0 ? out.make(p - g.hw, p, 0.) : f.previous[i];
+                }
+            }
+        }
+        for (I i = 0; i < I(hw); ++i) {
+            I j = i;
+            while (f.parent[j] != j) {
+                f.parent[j] = f.parent[f.parent[j]];
+                j = f.parent[j];
+            }
+            f.label[i] = f.label[j];
+        }
+        f.contract(out);
+        const bool cap = (z == z0 && z0 > 0) || (z + 1 == z1 && z1 < g.l);
+        for (L r = 0; r < h; ++r) {
+            for (L c = 0; c < w; ++c) {
+                const L at = r * W + c, i = r * w + c;
+                const I j = f.label[i];
+                if (j == none) continue;
+                if (cap || (g.lateral() && (r == 0 || c == 0 || r + 1 == h || c + 1 == w)))
+                    out.side[out.border(z, r, c)] = {v[at], f.handle(j)};
+                const L p = raster + r * g.w + c, deposit = raw[r * input.pitch + c];
+                auto accumulate = [&](auto& dst) {
+                    dst.first = std::min(dst.first, p);
+                    if (deposit) dst.mass += double(deposit) / double(divisor);
+                };
+                if (j < 0)
+                    accumulate(out.hill[~j]);
+                else
+                    accumulate(f.next[j]);
+                if (replay && deposit) out.pieces.push_back({p, f.handle(j), deposit});
+                auto pair = [&](I other, double u) {
+                    if (j != other) f.contact(j, other, std::min(v[at], u));
+                };
+                if (c + 1 < w) pair(f.label[i + 1], v[at + 1]);
+                if (r + 1 < h) {
+                    if (c > 0) pair(f.label[i + w - 1], v[at + W - 1]);
+                    pair(f.label[i + w], v[at + W]);
+                    if (c + 1 < w) pair(f.label[i + w + 1], v[at + W + 1]);
+                }
+                if (z > z0) pair(f.previous[i], below[at]);
+            }
+        }
+        f.close(out.hill.size());
+    }
+    check(f.old.empty() && f.open.empty(), "open axial path");
+    for (auto& face : out.side) face.node = f.resolve(face.node);
+    if (!out.pieces.empty()) {
+        // Interior hills are checked for mass before global stitching.
+        // Replay them now too, in the exact raster order of the deposits.
+        for (auto& p : out.hill) p.mass = 0.;
+        for (auto& term : out.pieces) {
+            term.id = f.resolve(I(term.id));
+            out.hill[term.id].mass += double(term.c) / double(divisor);
+        }
+    }
+    collect_pairs(f.finished, out.hill.size());
+    certify(out, f.finished, unit);
+}
+
 static void stitch(const Chart& g, std::vector<Sheet>& tiles, std::vector<Region*>& list) {
     L regions = 0, parts = 0;
     for (auto& t : tiles) {
@@ -287,7 +573,7 @@ static void stitch(const Chart& g, std::vector<Sheet>& tiles, std::vector<Region
                 a.target = L(list.size());
             else {
                 L p = a.target, z = p / g.hw, r = (p % g.hw) / g.w, c = p % g.w;
-                auto& u = tiles[g.owner(r, c)];
+                auto& u = tiles[g.owner(z, r, c)];
                 const auto side = u.contact(z, r - u.r0, c - u.c0);
                 check(side.node >= 0, "missing uphill entrance");
                 a.target = u.base + side.node;
@@ -352,7 +638,7 @@ static std::vector<Arc<L>> contacts(const Chart& g, std::vector<Sheet>& sheets, 
         local.clear();
         for (const auto& a : t.within) add(local, rank(t, a.a), rank(t, a.b), a.v);
         // The four forward planar moves own each crossing once, including
-        // diagonal contacts where four tiles meet. Z neighbors share a tile.
+        // diagonal contacts where four tiles meet.
         auto offer = [&](L z, L r, L c) {
             const Face a = t.contact(z, r, c);
             L i = rank(t, a.node);
@@ -363,12 +649,12 @@ static std::vector<Arc<L>> contacts(const Chart& g, std::vector<Sheet>& sheets, 
                 y += t.r0;
                 x += t.c0;
                 if (y < 0 || y >= g.h || x < 0 || x >= g.w) continue;
-                auto& u = sheets[g.owner(y, x)];
+                auto& u = sheets[g.owner(z, y, x)];
                 const Face b = u.contact(z, y - u.r0, x - u.c0);
                 add(local, i, rank(u, b.node), std::min(a.value, b.value));
             }
         };
-        for (L z = 0; z < g.l; ++z) {
+        for (L z = t.z0; g.lateral() && z < t.z1; ++z) {
             for (L c = 0; c < t.w; ++c) {
                 offer(z, 0, c);
                 if (t.h > 1) offer(z, t.h - 1, c);
@@ -376,6 +662,16 @@ static std::vector<Arc<L>> contacts(const Chart& g, std::vector<Sheet>& sheets, 
             for (L r = 1; r < t.h - 1; ++r) {
                 offer(z, r, 0);
                 if (t.w > 1) offer(z, r, t.w - 1);
+            }
+        }
+        if (t.z1 < g.l) {
+            const auto& u = sheets[g.owner(t.z1, t.r0, t.c0)];
+            for (L r = 0; r < t.h; ++r) {
+                for (L c = 0; c < t.w; ++c) {
+                    const auto a = t.contact(t.z1 - 1, r, c);
+                    const auto b = u.contact(t.z1, r, c);
+                    add(local, rank(t, a.node), rank(u, b.node), std::min(a.value, b.value));
+                }
             }
         }
         coalesce(local);
@@ -463,10 +759,34 @@ static py::tuple tiled(In<float> X, In<float> Y, In<I> Zl, In<u8> half, In<L> Wq
     check(std::is_sorted(begin.data(), begin.data() + begin.size()), "nonmonotone index");
     const auto m = molecules(X, Y, Zl, half, Wq, begin, side, nx, ny, levels);
     const auto kernel0 = kernel(k, kz);
+    check(kernel0.m() >= 0 && kernel0.mz() >= 0, "empty kernel");
     check(kernel0.m() < std::numeric_limits<I>::max(), "padding overflow");
-    const L tile = tile_side(h, w, levels, kernel0.m() + 1, nt);
-    const Chart g(h, w, levels, tile);
-    check(nt > 0 && kernel0.m() >= 0 && kernel0.mz() >= 0 && px > 0. && dz > 0. && unit > 0. && std::isfinite(px) &&
+    check(h > 0 && w > 0 && levels > 0 && nt > 0, "invalid map size");
+    const L support = frontier3d::diameter(levels, kernel0.mz());
+    // Choose storage, not a different estimator. The active window
+    // holds the raw kernel, three blurred planes, a separable scratch
+    // plane, six path tables, two sets of ascents and two contact lists
+    // with five forward neighbors per site. A shorter stack can be
+    // cheaper as one dense tile. Its maximum depth is O(1 + radius).
+    constexpr L contacts_per_site = 5;
+    constexpr L live = 6 * sizeof(I) + 2 * sizeof(Ascent) + 2 * contacts_per_site * sizeof(Arc<I>);
+    constexpr L dense = sizeof(double) + sizeof(L) + sizeof(I);
+    const L rolling_depth = (support * sizeof(L) + 3 * sizeof(double) + live) / dense;
+    const bool rolling = levels > std::max(support, rolling_depth);
+    // Charge the same local path cache to the previous and new labels,
+    // planar links and forwarding indices, not a full stack of pointers.
+    constexpr L active_pixels = (L(1) << 20) / (4 * sizeof(I));
+    const L tile = rolling ? L(std::sqrt(double(active_pixels)))
+                           : tile_side(h, w, levels, kernel0.m() + 1, nt);
+    const L xy = product(1 + (h - 1) / tile, 1 + (w - 1) / tile);
+    const L target = 1 + (septum_mt::effective_threads(nt, levels) - 1) / xy;
+    const L bands = std::min(target, levels / support);
+    // At most five forward contacts per pixel with signed local indices.
+    const L max_depth = (std::numeric_limits<I>::max() - 1) /
+                        (contacts_per_site * product(std::min(h, tile), std::min(w, tile)));
+    const L span = rolling ? std::min(max_depth, 1 + (levels - 1) / bands) : levels;
+    const Chart g(h, w, levels, tile, span);
+    check(px > 0. && dz > 0. && unit > 0. && std::isfinite(px) &&
               std::isfinite(side) && std::isfinite(dz) && std::isfinite(unit),
           "invalid map units");
     check(std::max(g.h, g.w) <= maxL / 2, "padding overflow");
@@ -486,11 +806,18 @@ static py::tuple tiled(In<float> X, In<float> Y, In<I> Zl, In<u8> half, In<L> Wq
                 limit -= z;
             check(m.X[i] >= 0. && m.Y[i] >= 0. && m.X[i] / px < g.w && m.Y[i] / px < g.h, "coordinates outside field");
         }
-        std::vector<Sheet> sheets(g.nx * g.ny);
+        const frontier3d::Molecules events{m.X, m.Y, m.Zl, m.half, m.Wq, m.start,
+                                           m.side, m.n, m.nx, m.ny, m.has_w};
+        const frontier3d::Kernel window{kernel0.k, kernel0.kz};
+        std::vector<Sheet> sheets(g.nx * g.ny * g.nz);
         septum_mt::dynamic_pool(nt, L(sheets.size()), [&](std::atomic<L>& work) {
             Scratch s;
-            for (L t; (t = work.fetch_add(1)) < L(sheets.size());)
-                extract(m, kernel0, g, t, sheets[t], s, px, dz, replay, unit);
+            for (L t; (t = work.fetch_add(1)) < L(sheets.size());) {
+                if (rolling)
+                    sweep(events, window, g, t, sheets[t], px, dz, replay, unit);
+                else
+                    extract(m, kernel0, g, t, sheets[t], s, px, dz, replay, unit);
+            }
         });
         std::vector<Region*> list;
         stitch(g, sheets, list);

@@ -2,6 +2,12 @@
 
 All notable changes to SEPTUM are documented here.
 
+## 0.20.0 (2026-12-26)
+
+- **Bit-exact rolling-frontier `passage.hpp`, sparse axial `Columns` sampler, & z-slab `depth_votes_stream` (`0` new constants):** Contracts active upward 3D ascents plane by plane across bounded depth bands when `L` exceeds the derived working-set crossover (`rolling_depth`), convolves only occupied axial sites in exact original tap order (`frontier_3d.hpp`, `volume_cut.hpp`), and parallelizes narrow 3D `depth_votes` across `z`-slabs via a shared `O(N)` `ZIndex`. Cuts peak `VmHWM` on 160k–640k-molecule 3D volumes by **-51.7% to -60.9%** (`tall_3d_5x5x64_sf`: `370.7 -> 145.0` MiB, `4.75 -> 2.70` s [`1.76x`]; `deep_3d_5x5x64_guided`: `375.1 -> 154.8` MiB, `4.13 -> 2.38` s [`1.74x`]; `vertical_occlusion_40um_sf`: `148.5 -> 71.7` MiB, `0.87 -> 0.52` s [`1.67x`]; `sparse_2d_diag`: `61.1 -> 59.8` MiB, `0.22 -> 0.21` s).
+- **Last-use NumPy array lifetimes (`solver.py`):** Releases normalized coordinate and index buffers immediately after last use and writes outputs directly when no outlier trim occurs, cutting peak `VmHWM` by **-114.7 to -232.4 MiB (-23.8% to -32.3%)** across 3M–4M CosMx slides (`523.9 -> 399.3` MiB lung 12 SF, `584.4 -> 411.3` MiB lung 12 Prior, `622.8 -> 438.7` MiB lung 6 SF, `718.6 -> 486.2` MiB lung 6 Prior, `456.7 -> 342.0` MiB lung 9 SF, `511.0 -> 353.1` MiB lung 9 Prior) and **-2.1 to -10.9 MiB** on Xenium ROIs.
+- **100% bit-exact parity & honest tradeoffs:** `12/12` Open-6 arms, all `6/6` `S-BIAD3825` MERSCOPE regions, all 3D stacks, and all 5 null classes + optical-burst controls (`0` false calls everywhere) are 100% bit-exact (`0` accuracy or `segment()` regressions). Minor measurement jitter appears only on untouched `locate_stain` (`cosmx_lung6` FOV 1 wall `3.45 -> 3.49` s [`+1.1%`]; `cosmx_lung12` FOV 1 RSS `373.6 -> 373.9` MiB [`+0.08%`]) and the 16.8M-voxel `deep3d_16m` kernel microbenchmark (`0.1075 -> 0.1080` s, `104.04 -> 104.26` MiB, exact output match). Added `tests/test_axial_bands.py` (`126/126` full-IO `pytest -W error` pass, `0` skipped; ASan+UBSan pass; `4/4` `clang++`/`g++ -Werror` clean).
+
 ## 0.19.0 (2026-12-26)
 
 - **Zero-constant valley-margin scale compensation (`src/septum/solver.py::_scan`):** Weights standing-apart candidate scales `w >= w_Emax` (`2 * low > pairs`, `pieces >= POPULATION`, validated by `_spatial_ok`) by `J(w) = E(w) * (w / w_Emax)^max(0, 2*low/pairs - 1)`, adding 0 new constants (`9` open cliffs unchanged) and exiting after one coarse `passes()` call on continuous packed tissues.
