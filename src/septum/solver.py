@@ -689,7 +689,31 @@ def _scan(f: _Field, deep: bool):
         e[_idx] = 0.0
     if not e.any():
         return 0.0, False, (w, e)
-    i = int(np.argmax(e))
+    i0_e = int(np.argmax(e))
+    score = e.copy()
+    unit_p = _WEIGHT_SCALE if f.Wq.size else 1.0
+    any_apart = False
+    for _j in range(i0_e, len(w)):
+        if e[_j] <= 0.0:
+            continue
+        _sj = float(w[_j])
+        _Lj = _layers(f, _sj) if deep else 1
+        layer_p, px_p, h_p, w_p, k_p, kz_p = f.grid(_sj, COARSE, _Lj)
+        pairs_p, low_p, pieces_p = f.K.passes(
+            f.X, f.Y, layer_p, f.half, f.Wq, f.start, f.side, f.nx, f.ny,
+            px_p, h_p, w_p, _Lj, k_p, kz_p, float(COARSE), unit_p, f.threads,
+        )
+        if pairs_p > 0 and 2 * low_p > pairs_p and pieces_p >= POPULATION:
+            if _j == i0_e or _spatial_ok(f, _sj, _Lj):
+                any_apart = True
+                margin = max(0.0, (2.0 * float(low_p) / float(pairs_p)) - 1.0)
+                score[_j] = float(e[_j]) * ((_sj / float(w[i0_e])) ** margin)
+            else:
+                e[_j] = 0.0
+                score[_j] = 0.0
+        elif _j == i0_e and not any_apart:
+            break
+    i = int(np.argmax(score))
     body = False
     if w[i] <= 2.01 * first:
         body = True
@@ -703,11 +727,12 @@ def _scan(f: _Field, deep: bool):
                     body = True
                     break
                 e[_j] = 0.0
+                score[_j] = 0.0
     u = 0.0
-    if 0 < i < len(e) - 1 and min(e[i - 1], e[i + 1]) > 0.0:
-        denom = float(e[i - 1] - 2.0 * e[i] + e[i + 1])
+    if 0 < i < len(score) - 1 and min(score[i - 1], score[i + 1]) > 0.0:
+        denom = float(score[i - 1] - 2.0 * score[i] + score[i + 1])
         if denom < -1e-12:
-            u = float(np.clip(0.5 * (e[i - 1] - e[i + 1]) / denom, -0.5, 0.5))
+            u = float(np.clip(0.5 * (score[i - 1] - score[i + 1]) / denom, -0.5, 0.5))
     s_peak = float(w[i] * (STEP ** u))
     return s_peak, body, (w, e)
 

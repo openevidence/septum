@@ -1,4 +1,4 @@
-# C3 Adversarial Constant-Cliff Audit — SEPTUM 0.18.0
+# C3 Adversarial Constant-Cliff Audit — SEPTUM 0.19.0
 
 Version 0.15.0 replaces the legacy multi-stage iterative solver (`24` core open empirical cliffs + `5` stain-registration cliffs = `29` total in `0.13.0`) with the unified C++20 spatial-field core (`src/septum/_core.cpp`, `src/septum/solver.py`, pure-NumPy twin `src/septum/reference.py`), cutting open empirical cliffs from **29 to 9** (**4** core solver cliffs + **5** preserved `stainmap.py` cliffs).
 
@@ -10,19 +10,19 @@ Base `0.15.0` scores: CosMx L12 FOV 1 SF `fg_ARI` = 0.6012, Xenium healthy kidne
 
 | Constant (`solver.py`) | Value | Perturbations | CosMx SF `fg_ARI` | Xenium SF `fg_ARI` | Deep 1500-tx ARI | 40k / Smooth15 Null | Classification |
 |---|---:|---|---:|---:|---:|---:|---|
-| `MU` (line 38) | `2.63815853` | `0.5x / 2.0x` | 0.0222 / 0.6015 | 0.0369 / 0.5415 | 0.9992 / 0.9992 | 0 / 0 | `DERIVED` (square-lattice SAW connective constant; halving drops `log(MU)` 3.5x to `0.277`) |
-| `SHARED` (line 39) | `4.0 / 3.0` | `0.5x / 2.0x` | 0.6010 / 0.6014 | 0.5399 / 0.5403 | 0.9991 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` |
-| `2.0 * log(M)` (line 426) | `2.0` | `1.0 / 4.0` | 0.6012 / 0.6007 | 0.5404 / 0.5403 | 0.9992 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` (union bound over `M^2` component shapes) |
-| `RING` (line 36) | `3` | `2 / 6` (`0.67x / 2x`) | 0.5874 / 0.4645 | 0.5071 / 0.4871 | 0.9993 / 0.9989 | 0 / 0 | **OPEN CLIFF #4** (`-13.67 pp` CosMx / `-5.44 pp` Xenium at `2x` when ±6s spans neighboring cells) |
-| `2.01 * first` (line 577) | `2.01` | octave boundary | — | — | rescues 1500–3000 tx/cell via `_apart` | 0 / 0 | **OPEN CLIFF #1** (first-octave vs. standing-apart hill-pass boundary) |
-| `POPULATION` (line 43) | `16` | `8 / 32` | 0.6012 / 0.6012 | 0.5415 / 0.5415 | 0.9992 / 0.9992 | 0 / 0 | **OPEN CLIFF #2** (hard floor of 16 equal-mass cells for small tissues) |
+| `MU` (line 37) | `2.63815853` | `0.5x / 2.0x` | 0.0222 / 0.6015 | 0.0369 / 0.5415 | 0.9992 / 0.9992 | 0 / 0 | `DERIVED` (square-lattice SAW connective constant; halving drops `log(MU)` 3.5x to `0.277`) |
+| `SHARED` (line 38) | `4.0 / 3.0` | `0.5x / 2.0x` | 0.6010 / 0.6014 | 0.5399 / 0.5403 | 0.9991 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` |
+| `2.0 * log(M)` (lines 432, 519) | `2.0` | `1.0 / 4.0` | 0.6012 / 0.6007 | 0.5404 / 0.5403 | 0.9992 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` (union bound over `M^2` component shapes) |
+| `RING` (line 35) | `3` | `2 / 6` (`0.67x / 2x`) | 0.5874 / 0.4645 | 0.5071 / 0.4871 | 0.9993 / 0.9989 | 0 / 0 | **OPEN CLIFF #4** (`-13.67 pp` CosMx / `-5.44 pp` Xenium at `2x` when ±6s spans neighboring cells) |
+| `2.01 * first` (lines 718, 724) | `2.01` | octave boundary | — | — | rescues 1500–3000 tx/cell via `_apart` | 0 / 0 | **OPEN CLIFF #1** (first-octave vs. standing-apart hill-pass boundary) |
+| `POPULATION` (line 42) | `16` | `8 / 32` | 0.6012 / 0.6012 | 0.5415 / 0.5415 | 0.9992 / 0.9992 | 0 / 0 | **OPEN CLIFF #2** (hard floor of 16 equal-mass cells for small tissues) |
 | `0.5` pass height (`_core.cpp`) | `0.5` | saddle ratio | — | — | standing-apart hill threshold | 0 / 0 | **OPEN CLIFF #3** (inter-hill saddle height `< 0.5` of lower peak) |
-| `COARSE` (line 32) | `2` | `1 / 4` | 0.5909 / 0.6010 | 0.5432 / 0.5408 | 0.9991 / 0.9992 | 0 / 0 | `INFRA / GRID` |
-| `FINE` (line 33) | `4` | `2 / 8` | 0.6018 / 0.6014 | 0.5359 / 0.5421 | 0.9991 / 0.9991 | 0 / 0 | `HARMLESS_FLAT` |
-| `GRID` (line 35) | `2` | `1 / 4` | 0.5729 / 0.6002 | 0.5395 / 0.5386 | 0.9993 / 0.9991 | 0 / 0 | `INFRA / GRID` |
-| `BLOCK` (line 37) | `2` | `1 / 4` | 0.6025 / 0.6007 | 0.5415 / 0.5412 | 0.9992 / 0.9992 | 0 / 0 | `HARMLESS_FLAT` |
-| `STEP` (line 34) | `2 ** 0.25` | `0.5 / 0.125` oct | 0.6013 / 0.6008 | 0.5397 / 0.5384 | 0.9991 / 0.9991 | 0 / 0 | `INFRA / GRID` |
-| `RATES` (line 40) | 9 rates (`0.55..0.95`) | 4 / 18 rates | 0.6001 / 0.6014 | 0.5394 / 0.5428 | 0.9991 / 0.9992 | 0 / 0 | `INFRA / GRID` |
+| `COARSE` (line 31) | `2` | `1 / 4` | 0.5909 / 0.6010 | 0.5432 / 0.5408 | 0.9991 / 0.9992 | 0 / 0 | `INFRA / GRID` |
+| `FINE` (line 32) | `4` | `2 / 8` | 0.6018 / 0.6014 | 0.5359 / 0.5421 | 0.9991 / 0.9991 | 0 / 0 | `HARMLESS_FLAT` |
+| `GRID` (line 34) | `2` | `1 / 4` | 0.5729 / 0.6002 | 0.5395 / 0.5386 | 0.9993 / 0.9991 | 0 / 0 | `INFRA / GRID` |
+| `BLOCK` (line 36) | `2` | `1 / 4` | 0.6025 / 0.6007 | 0.5415 / 0.5412 | 0.9992 / 0.9992 | 0 / 0 | `HARMLESS_FLAT` |
+| `STEP` (line 33) | `2 ** 0.25` | `0.5 / 0.125` oct | 0.6013 / 0.6008 | 0.5397 / 0.5384 | 0.9991 / 0.9991 | 0 / 0 | `INFRA / GRID` |
+| `RATES` (line 39) | 9 rates (`0.55..0.95`) | 4 / 18 rates | 0.6001 / 0.6014 | 0.5394 / 0.5428 | 0.9991 / 0.9992 | 0 / 0 | `INFRA / GRID` |
 
 ## 2. Infrastructure, Numerical Guard, and Export Constants (`INFRA / NUMERICAL`)
 
@@ -42,4 +42,4 @@ Five open empirical cliffs remain in `src/septum/stainmap.py` (`locate_stain` / 
 | `_even` local-mean blur width (`SIDE`, lines 228–229) | `16` (`1 sq`) | **OPEN CLIFF #8** | Local mean/variance smoothing width (`1` voting square); doubling (`2 sq`) can drop weak-pancreas turned recall (`0.0%` false moves). |
 | `_MAX_FIRST_SCAN` (`_first_places`, lines 59, 505) | `16` | **OPEN CLIFF #9** | Candidate tiles scanned per scale in descending `says` order; halving to `8` misses `64x` random-nuclei noise seeds, while removing it slows hopeless whole slides `5–10x`. |
 
-**Total open empirical cliffs in SEPTUM 0.18.0: 9** (4 core solver + 5 stain-registration; down from 29 in 0.13.0).
+**Total open empirical cliffs in SEPTUM 0.19.0: 9** (4 core solver + 5 stain-registration; down from 29 in 0.13.0; 0 new constants added by v0.18.0 spatial moat or v0.19.0 valley-margin scale compensation).
