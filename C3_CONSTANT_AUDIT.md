@@ -12,9 +12,9 @@ Base `0.15.0` scores: CosMx L12 FOV 1 SF `fg_ARI` = 0.6012, Xenium healthy kidne
 |---|---:|---|---:|---:|---:|---:|---|
 | `MU` (line 38) | `2.63815853` | `0.5x / 2.0x` | 0.0222 / 0.6015 | 0.0369 / 0.5415 | 0.9992 / 0.9992 | 0 / 0 | `DERIVED` (square-lattice SAW connective constant; halving drops `log(MU)` 3.5x to `0.277`) |
 | `SHARED` (line 39) | `4.0 / 3.0` | `0.5x / 2.0x` | 0.6010 / 0.6014 | 0.5399 / 0.5403 | 0.9991 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` |
-| `2.0 * log(M)` (line 366) | `2.0` | `1.0 / 4.0` | 0.6012 / 0.6007 | 0.5404 / 0.5403 | 0.9992 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` (union bound over `M^2` component shapes) |
+| `2.0 * log(M)` (line 426) | `2.0` | `1.0 / 4.0` | 0.6012 / 0.6007 | 0.5404 / 0.5403 | 0.9992 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` (union bound over `M^2` component shapes) |
 | `RING` (line 36) | `3` | `2 / 6` (`0.67x / 2x`) | 0.5874 / 0.4645 | 0.5071 / 0.4871 | 0.9993 / 0.9989 | 0 / 0 | **OPEN CLIFF #4** (`-13.67 pp` CosMx / `-5.44 pp` Xenium at `2x` when ±6s spans neighboring cells) |
-| `2.01 * first` (line 492) | `2.01` | octave boundary | — | — | rescues 1500–3000 tx/cell via `_apart` | 0 / 0 | **OPEN CLIFF #1** (first-octave vs. standing-apart hill-pass boundary) |
+| `2.01 * first` (line 577) | `2.01` | octave boundary | — | — | rescues 1500–3000 tx/cell via `_apart` | 0 / 0 | **OPEN CLIFF #1** (first-octave vs. standing-apart hill-pass boundary) |
 | `POPULATION` (line 43) | `16` | `8 / 32` | 0.6012 / 0.6012 | 0.5415 / 0.5415 | 0.9992 / 0.9992 | 0 / 0 | **OPEN CLIFF #2** (hard floor of 16 equal-mass cells for small tissues) |
 | `0.5` pass height (`_core.cpp`) | `0.5` | saddle ratio | — | — | standing-apart hill threshold | 0 / 0 | **OPEN CLIFF #3** (inter-hill saddle height `< 0.5` of lower peak) |
 | `COARSE` (line 32) | `2` | `1 / 4` | 0.5909 / 0.6010 | 0.5432 / 0.5408 | 0.9991 / 0.9992 | 0 / 0 | `INFRA / GRID` |

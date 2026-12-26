@@ -173,7 +173,7 @@ def by_place(half, X, Y, gene, start, side, nx, ny, square, threads):
         half[i] = orig[j] if orig[j] < 2 else ((int(x[j] / square) + int(y[j] / square)) & 1)
 
 
-def passes(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, unit):
+def passes(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, unit, threads=1):
     """Pairs of neighboring hills, those with a pass below half of the lower peak, and the pieces left when hills are joined
     across all other passes (see ``_core.cpp``)."""
     m = int(k.size) - 1
@@ -499,3 +499,38 @@ def nearest(X, Y, Z, nuc, live, start, side, nx, ny, other, threads):
 def distinct(at: np.ndarray):
     u, inv = np.unique(at, return_inverse=True)
     return u.astype(np.int64), inv.astype(np.int32)
+
+
+def vote_map_pooled(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, pool_b):
+    up, dn, no, seen, top = vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads)
+    return pool(up, pool_b), pool(dn, pool_b), pool(no, pool_b), (pool(seen, pool_b) > 0), top
+
+
+def rate_bound(up, dn, no, keep, perimeter, rates, need, units_nats, arc_cost, threads):
+    return np.full(len(rates), np.inf, dtype=np.float64)
+
+
+def rate_spectrum(up, dn, no, keep, beta, rates, scale, save, threads):
+    from scipy import ndimage
+    out = []
+    for yes, nay in rates:
+        gain_grid = np.rint((yes * (up.astype(np.float64) + dn) + nay * no) * scale).astype(np.int32)
+        reg = region_cut(gain_grid, keep, beta)
+        piece, k_c = ndimage.label(reg)
+        if k_c == 0:
+            out.append((np.zeros((1, 3), dtype=np.float64), np.zeros((keep.shape[0] if save else 0, keep.shape[1]), dtype=np.int32)))
+            continue
+        tu = np.bincount(piece.ravel(), weights=up.ravel(), minlength=k_c + 1)
+        td = np.bincount(piece.ravel(), weights=dn.ravel(), minlength=k_c + 1)
+        tn = np.bincount(piece.ravel(), weights=no.ravel(), minlength=k_c + 1)
+        ol = np.zeros(k_c + 1, dtype=np.float64)
+        for a, b, c, d in (
+            (piece[:, :-1], piece[:, 1:], keep[:, :-1], keep[:, 1:]),
+            (piece[:-1], piece[1:], keep[:-1], keep[1:]),
+        ):
+            edge = ((a > 0) != (b > 0)) & c & d
+            ol += np.bincount(np.maximum(a, b)[edge], minlength=k_c + 1)
+        triples = np.column_stack([np.minimum(tu, td), tn, ol])
+        triples[0] = 0.0
+        out.append((triples, piece.astype(np.int32) if save else np.zeros((0, keep.shape[1]), dtype=np.int32)))
+    return out

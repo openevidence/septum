@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-import scipy.sparse as sp
 
 
 def _refuse_symlink(path: Path) -> None:
@@ -152,8 +151,9 @@ class SegmentationResult:
         gene_id: np.ndarray,
         n_genes: int | None = None,
         weights: np.ndarray | None = None,
-    ) -> tuple[sp.csr_matrix, np.ndarray]:
+    ):
         """Return ``(counts_csr, unique_cell_ids)`` for positive cell IDs."""
+        import scipy.sparse as sp
         gid = np.asarray(gene_id, dtype=np.int64)
         cid = self.cell_id
         if gid.shape != cid.shape:

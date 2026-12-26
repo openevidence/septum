@@ -1,0 +1,738 @@
+// Portable C++20 field acceleration primitives: parallel float64 radix sort,
+// exact hash occupancy & first-occurrence deduplication, bounding-box-pruned
+// 2D/3D nearest-nucleus lookup, and single-cover perimeter-exit tiled hill climb.
+#pragma once
+
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "team.hpp"
+
+namespace accel {
+
+namespace py = pybind11;
+using i32 = int32_t;
+using i64 = int64_t;
+using u32 = uint32_t;
+using u64 = uint64_t;
+using u8 = uint8_t;
+template <class T>
+using Buf = py::array_t<T, py::array::c_style>;
+
+// --- Exact scalar support median (zero np.unique copy) ---
+inline py::tuple distinct_median(Buf<double> ordered) {
+    const i64 n = ordered.size();
+    if (ordered.ndim() != 1 || n < 1) throw std::invalid_argument("need sorted non-empty axis");
+    const double* x = ordered.data();
+    i64 k = 1;
+    double median = x[0];
+    {
+        py::gil_scoped_release go;
+        for (i64 j = 1; j < n; ++j) k += (x[j] != x[j - 1]);
+        const i64 a = (k - 1) / 2, b = k / 2;
+        i64 z = 0;
+        double u = x[0], v = x[0];
+        for (i64 j = 1; j < n && z < b; ++j) {
+            z += (x[j] != x[j - 1]);
+            if (z == a) u = x[j];
+            if (z == b) v = x[j];
+        }
+        median = 0.5 * (u + v);
+    }
+    return py::make_tuple(k, median);
+}
+
+// --- Parallel 8-pass LSB radix sort for finite float64 arrays ---
+inline i32 f64_digit(double x, unsigned shift) {
+    constexpr u64 sign = u64(1) << 63;
+    const u64 bits = std::bit_cast<u64>(x);
+    const u64 mon = bits ^ ((bits & sign) ? ~u64(0) : sign);
+    return static_cast<i32>((mon >> shift) & u64(255));
+}
+
+inline py::array_t<double> radix_sort_f64(Buf<double> X, int nt) {
+    if (X.ndim() != 1 || nt < 1) throw std::invalid_argument("invalid sort input");
+    const i64 n = X.size();
+    py::array_t<double> out(static_cast<py::ssize_t>(n));
+    if (n == 0) return out;
+    const double* x = X.data();
+    double* y = out.mutable_data();
+    {
+        py::gil_scoped_release go;
+        constexpr i32 bins = 256;
+        septum_mt::Team team(septum_mt::effective_threads(nt, (n + bins - 1) / bins));
+        const i64 m = team.size();
+        std::vector<i64> offsets(static_cast<size_t>(bins * m));
+        std::unique_ptr<double[]> tmp(new double[static_cast<size_t>(n)]);
+        for (unsigned pass = 0; pass < 8; ++pass) {
+            double* dest = (pass & 1) ? y : tmp.get();
+            const unsigned shift = 8 * pass;
+            team.each(n, [&](i64 lo, i64 hi, int k) {
+                i64* f = offsets.data() + k * bins;
+                std::fill(f, f + bins, 0);
+                for (i64 j = lo; j < hi; ++j) ++f[f64_digit(x[j], shift)];
+            });
+            i64 first = 0;
+            for (i32 r = 0; r < bins; ++r) {
+                for (int k = 0; k < m; ++k) {
+                    i64& t = offsets[k * bins + r];
+                    const i64 begin = first;
+                    first += t;
+                    t = begin;
+                }
+            }
+            team.each(n, [&](i64 lo, i64 hi, int k) {
+                i64* p = offsets.data() + k * bins;
+                for (i64 j = lo; j < hi; ++j) dest[p[f64_digit(x[j], shift)]++] = x[j];
+            });
+            x = dest;
+        }
+    }
+    return out;
+}
+
+// --- Exact hash deduplication, occupied-cell median/dense-mask, and O(N) 1D gap check ---
+inline u64 payload(double x) { return x == 0.0 ? 0 : std::bit_cast<u64>(x); }
+inline u64 fold_hash(u64 h) {
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    return h ^ (h >> 31);
+}
+
+inline i32 check_xy_len(const Buf<double>& x, const Buf<double>& y) {
+    if (x.ndim() != 1 || y.ndim() != 1 || x.size() != y.size() || x.size() >= std::numeric_limits<i32>::max()) {
+        throw std::invalid_argument("invalid site lengths");
+    }
+    return static_cast<i32>(x.size());
+}
+
+inline py::array_t<bool> first_unique_xy(Buf<double> X, Buf<double> Y) {
+    const i32 n = check_xy_len(X, Y);
+    const double *x = X.data(), *y = Y.data();
+    py::array_t<bool> unique(static_cast<py::ssize_t>(n));
+    bool* ok = unique.mutable_data();
+    const size_t size = std::bit_ceil<size_t>(static_cast<size_t>(n) + static_cast<size_t>(n) / 2 + 1);
+    {
+        py::gil_scoped_release go;
+        std::vector<i32> index(size, -1);
+        for (i32 j = 0; j < n; ++j) {
+            size_t i = fold_hash(payload(x[j]) + std::rotl(payload(y[j]), 23)) & (size - 1);
+            for (; index[i] >= 0; i = (i + 1) & (size - 1)) {
+                const i32 q = index[i];
+                if (x[j] == x[q] && y[j] == y[q]) break;
+            }
+            ok[j] = (index[i] < 0);
+            if (ok[j]) index[i] = j;
+        }
+    }
+    return unique;
+}
+
+struct OccEntry {
+    u64 key;
+    i32 first, count;
+};
+
+struct OccHistogram {
+    std::vector<OccEntry> table;
+    size_t size = 0;
+    explicit OccHistogram(i32 n) : table(std::bit_ceil<size_t>(static_cast<size_t>(n) / 8 + 2)) {}
+    OccEntry& slot(u64 key) {
+        const size_t mask = table.size() - 1;
+        size_t i = fold_hash(key) & mask;
+        while (table[i].count && table[i].key != key) i = (i + 1) & mask;
+        return table[i];
+    }
+    void add(u64 key, i32 index, bool* ok) {
+        if (3 * size >= 2 * table.size()) {
+            std::vector<OccEntry> old(table.size() * 2);
+            old.swap(table);
+            for (const auto& e : old) {
+                if (e.count) slot(e.key) = e;
+            }
+        }
+        auto& v = slot(key);
+        if (v.count == 0) {
+            ++size;
+            v = {key, index, 1};
+            if (ok) ok[index] = false;
+        } else {
+            ++v.count;
+            if (ok) ok[index] = ok[v.first] = true;
+        }
+    }
+    double median(i32 n) const {
+        std::vector<i32> values;
+        values.reserve(size);
+        for (const auto& v : table) {
+            if (v.count) values.push_back(v.count);
+        }
+        std::sort(values.begin(), values.end());
+        i64 k = 0;
+        i32 lo = -1;
+        for (i32 v : values) {
+            k += v;
+            if (k > (n - 1) / 2 && lo < 0) lo = v;
+            if (k > n / 2) return 0.5 * (static_cast<double>(lo) + v);
+        }
+        throw std::logic_error("occupancy median failed");
+    }
+};
+
+inline py::object hash_occupancy_xy(Buf<double> X, Buf<double> Y, double side, bool tags) {
+    const i32 n = check_xy_len(X, Y);
+    const double *x = X.data(), *y = Y.data();
+    if (n == 0 || !(side > 0.0)) throw std::invalid_argument("invalid occupancy input");
+    py::array_t<bool> dense(static_cast<py::ssize_t>(tags ? n : 0));
+    bool* ok = tags ? dense.mutable_data() : nullptr;
+    bool valid = true;
+    double result = 0.0;
+    i64 count = 0;
+    {
+        py::gil_scoped_release go;
+        OccHistogram hist(n);
+        for (i32 i = 0; i < n; ++i) {
+            const double ax = std::floor(x[i] / side), ay = std::floor(y[i] / side);
+            if (!(ax >= -0x1p63 && ay >= -0x1p63 && ax < 0x1p63 && ay < 0x1p63)) {
+                valid = false;
+                break;
+            }
+            const u64 key = (static_cast<u64>(static_cast<i64>(ay)) * 0x9E3779B97F4A7C15ULL) ^
+                            (static_cast<u64>(static_cast<i64>(ax)) + 0xBF58476D1CE4E5B9ULL);
+            hist.add(key, i, ok);
+        }
+        if (valid) {
+            count = static_cast<i64>(hist.size);
+            if (!tags) result = hist.median(n);
+        }
+    }
+    if (!valid) return py::none();
+    return py::make_tuple(result, count, dense);
+}
+
+inline bool keys_injective(i64 height, i64 width) {
+    if (height <= 0 || width <= 0) return false;
+    constexpr u64 A = 0x9E3779B97F4A7C15ULL, B = 0xBF58476D1CE4E5B9ULL;
+    if (static_cast<u64>(width - 1) > ~B) return false;
+    const auto skip = std::bit_width(B ^ (B + static_cast<u64>(width - 1)));
+    if (skip >= 64) return false;
+    std::vector<u64> k(static_cast<size_t>(height));
+    for (i64 i = 0; i < height; ++i) k[i] = (A * static_cast<u64>(i)) >> skip;
+    std::sort(k.begin(), k.end());
+    return std::adjacent_find(k.begin(), k.end()) == k.end();
+}
+
+inline py::object fast_occupancy_xy(Buf<double> X, Buf<double> Y, double side, bool tags, int nt) {
+    const i64 n = check_xy_len(X, Y);
+    const double *x = X.data(), *y = Y.data();
+    if (n < 1 || !(side > 0.0) || nt < 1) throw std::invalid_argument("invalid grid occupancy");
+    i64 width = 0, height = 0, nc = 0, workers = 0;
+    {
+        py::gil_scoped_release go;
+        auto extent = [&](const double* v) {
+            const auto [lo, hi] = std::minmax_element(v, v + n);
+            if (!(*lo >= 0.0 && *hi / side < static_cast<double>(4 * n))) return i64(0);
+            return static_cast<i64>(*hi / side) + 1;
+        };
+        width = extent(x);
+        height = extent(y);
+        if (width > 0 && height > 0 && height <= 2 * n && width <= 4 * n / height) {
+            nc = width * height;
+            if (keys_injective(height, width)) {
+                workers = septum_mt::effective_threads(nt, std::min(n, 4 * n / nc));
+            }
+        }
+    }
+    if (!workers) return hash_occupancy_xy(X, Y, side, tags);
+    py::array_t<bool> dense(static_cast<py::ssize_t>(tags ? n : 0));
+    bool* ok = dense.mutable_data();
+    double med = 0.0;
+    i64 count = 0;
+    {
+        py::gil_scoped_release go;
+        std::vector<i32> hist(static_cast<size_t>(workers * nc), 0);
+        septum_mt::slices(static_cast<int>(workers), 0, workers, [&](i64 a, i64 b) {
+            for (i64 l = a; l < b; ++l) {
+                i32* vals = hist.data() + nc * l;
+                const i64 i0 = n * l / workers, i1 = n * (l + 1) / workers;
+                for (i64 i = i0; i < i1; ++i) {
+                    const i64 col = static_cast<i64>(x[i] / side), row = static_cast<i64>(y[i] / side);
+                    i32& cell = vals[row * width + col];
+                    if (tags) cell = cell ? -1 : static_cast<i32>(i + 1);
+                    else ++cell;
+                }
+            }
+        });
+        if (tags) {
+            std::fill(ok, ok + n, true);
+            for (i64 i = 0; i < nc; ++i) {
+                i32 only = 0;
+                for (i64 j = 0; j < workers; ++j) {
+                    const i32 v = hist[i + j * nc];
+                    if (v) only = only ? -1 : v;
+                }
+                if (only > 0) ok[only - 1] = false;
+                count += (only != 0);
+            }
+        } else {
+            for (i64 j = 1; j < workers; ++j) {
+                for (i64 i = 0; i < nc; ++i) hist[i] += hist[j * nc + i];
+            }
+            for (i64 i = 0; i < nc; ++i) {
+                if (hist[i]) hist[count++] = hist[i];
+            }
+            std::sort(hist.begin(), hist.begin() + count);
+            i64 sum = 0, left = 0;
+            for (i64 i = 0; i < count; ++i) {
+                sum += hist[i];
+                if (!left && sum > (n - 1) / 2) left = hist[i];
+                if (sum > n / 2) {
+                    med = 0.5 * static_cast<double>(left + hist[i]);
+                    break;
+                }
+            }
+        }
+    }
+    return py::make_tuple(med, count, dense);
+}
+
+inline bool axis_connected(Buf<double> values, double room) {
+    const i64 n = values.size();
+    if (values.ndim() != 1) throw std::invalid_argument("axis must be 1D");
+    if (n < 2 || room <= 0.0) return true;
+    const double* v = values.data();
+    py::gil_scoped_release go;
+    const auto [a, b] = std::minmax_element(v, v + n);
+    const double span = *b - *a;
+    if (span <= room) return true;
+    if (!(span / room < static_cast<double>(n))) return false;
+    const i64 k = static_cast<i64>(span / room) + 1;
+    std::vector<double> low(static_cast<size_t>(k), std::numeric_limits<double>::infinity());
+    std::vector<double> high(static_cast<size_t>(k), -std::numeric_limits<double>::infinity());
+    for (i64 j = 0; j < n; ++j) {
+        const double r = (v[j] - *a) / room;
+        if (!(r >= 0.0 && r < static_cast<double>(k))) return false;
+        const i64 i = static_cast<i64>(r);
+        low[i] = std::min(low[i], v[j]);
+        high[i] = std::max(high[i], v[j]);
+    }
+    double prev = *a;
+    for (i64 i = 0; i < k; ++i) {
+        if (low[i] <= high[i]) {
+            if (low[i] - prev > room || high[i] - low[i] > room) return false;
+            prev = high[i];
+        }
+    }
+    return true;
+}
+
+// --- Bounding-box-pruned 2D/3D nearest-nucleus lookup (single & joint 2D+3D) ---
+struct BestHit {
+    double cost = std::numeric_limits<double>::infinity();
+    i32 answer = -1;
+    void offer(double d, i32 rank) {
+        if (d < cost || (d == cost && rank < answer)) {
+            cost = d;
+            answer = rank;
+        }
+    }
+    bool open(double bound) const { return answer < 0 || bound <= cost; }
+};
+
+struct BoxFrame {
+    float x0, x1, y0, y1, z0, z1;
+    i32 start, end;
+    static double outside(double t, double lo, double hi) {
+        return t < lo ? lo - t : (t > hi ? t - hi : 0.0);
+    }
+};
+
+struct NucCatalog {
+    const float *x, *y, *z;
+    const i32* label;
+    const i64* start;
+    const i64 n, nx, ny;
+    const double side;
+    std::vector<i32> lookup;
+    std::vector<BoxFrame> blocks;
+    std::vector<i32> ids;
+
+    NucCatalog(const float* u, const float* v, const float* height, const i32* labs, const i64* first,
+               i64 size, i64 width, i64 rows, double unit)
+        : x(u), y(v), z(height), label(labs), start(first),
+          n(size), nx(width), ny(rows), side(unit), lookup(static_cast<size_t>(width * rows), -1) {}
+
+    void index(int nt) {
+        const i64 nc = nx * ny;
+        const size_t occupied = static_cast<size_t>(std::count_if(label, label + n, [](i32 q) { return q >= 0; }));
+        blocks.reserve(std::min<size_t>(occupied, static_cast<size_t>(nc)));
+        i64 count = 0;
+        for (i64 j = 0; j < nc; ++j) {
+            const i64 begin = count;
+            for (i64 t = start[j]; t < start[j + 1]; ++t) count += (label[t] >= 0);
+            if (count == begin) continue;
+            lookup[j] = static_cast<i32>(blocks.size());
+            blocks.push_back({0.f, 0.f, 0.f, 0.f, 0.f, 0.f, static_cast<i32>(begin), static_cast<i32>(count)});
+        }
+        ids.resize(static_cast<size_t>(count));
+        auto less = [&](i32 a, i32 b) {
+            if (x[a] != x[b]) return x[a] < x[b];
+            if (y[a] != y[b]) return y[a] < y[b];
+            if (z && z[a] != z[b]) return z[a] < z[b];
+            if (label[a] != label[b]) return label[a] < label[b];
+            return a < b;
+        };
+        auto same = [&](i32 a, i32 b) { return x[a] == x[b] && y[a] == y[b] && (!z || z[a] == z[b]); };
+        septum_mt::slices(nt, 0, nc, [&](i64 lo, i64 hi) {
+            for (i64 j = lo; j < hi; ++j) {
+                if (lookup[j] < 0) continue;
+                auto& box = blocks[lookup[j]];
+                i32 p = box.start;
+                if (p == box.end) continue;
+                for (i64 q = start[j]; q < start[j + 1]; ++q) {
+                    if (label[q] >= 0) ids[p++] = static_cast<i32>(q);
+                }
+                std::sort(ids.begin() + box.start, ids.begin() + box.end, less);
+                i32 k = box.start, t = ids[k];
+                box.x0 = x[t];
+                box.x1 = x[ids[p - 1]];
+                box.y0 = box.y1 = y[t];
+                box.z0 = box.z1 = z ? z[t] : 0.f;
+                for (i32 q = k; q < p;) {
+                    const i32 i = ids[q];
+                    i32 end = q + 1;
+                    while (end < p && same(ids[end], i)) ++end;
+                    ids[k++] = i;
+                    if (q + 1 < end) ids[k++] = ids[q + 1];
+                    box.y0 = std::min(box.y0, y[i]);
+                    box.y1 = std::max(box.y1, y[i]);
+                    if (z) {
+                        box.z0 = std::min(box.z0, z[i]);
+                        box.z1 = std::max(box.z1, z[i]);
+                    }
+                    q = end;
+                }
+                box.end = k;
+            }
+        });
+    }
+
+    template <bool planar, bool spatial>
+    std::pair<BestHit, BestHit> query(i32 i) const {
+        BestHit a, b;
+        if (ids.size() <= static_cast<size_t>(label[i] >= 0)) return {a, b};
+        const double px = x[i], py = y[i], zval = spatial ? z[i] : 0.0;
+        const i64 u = std::clamp<i64>(static_cast<i64>(px / side), 0, nx - 1);
+        const i64 v = std::clamp<i64>(static_cast<i64>(py / side), 0, ny - 1);
+        const i64 far = std::max(nx, ny);
+        for (i64 r = 0; r <= far; ++r) {
+            const double dist = static_cast<double>(r - 1) * side, lower = dist * dist;
+            const bool A = planar && (!r || a.open(lower));
+            const bool B = spatial && (!r || b.open(lower));
+            if (!A && !B) break;
+            auto look = [&](i64 row, i64 col) {
+                const i32 local = lookup[row * nx + col];
+                if (local < 0) return;
+                const auto& box = blocks[local];
+                const double dx = BoxFrame::outside(px, box.x0, box.x1);
+                const double dy = BoxFrame::outside(py, box.y0, box.y1);
+                const double dz = spatial ? BoxFrame::outside(zval, box.z0, box.z1) : 0.0;
+                const double lb = dx * dx + dy * dy;
+                if ((!A || lb > a.cost) && (!B || lb + dz * dz > b.cost)) return;
+                for (i32 j = box.start; j < box.end; ++j) {
+                    const i32 q = ids[j];
+                    if (q == i) continue;
+                    const double ex = static_cast<double>(x[q]) - px;
+                    const double ey = static_cast<double>(y[q]) - py;
+                    const double cost = ex * ex + ey * ey;
+                    if (A) a.offer(cost, label[q]);
+                    if (B) {
+                        const double ez = static_cast<double>(z[q]) - zval;
+                        b.offer(cost + ez * ez, label[q]);
+                    }
+                }
+            };
+            for (i64 yb = std::max<i64>(0, v - r); yb <= std::min(ny - 1, v + r); ++yb) {
+                if (yb == v - r || yb == v + r) {
+                    for (i64 xa = std::max<i64>(0, u - r); xa <= std::min(nx - 1, u + r); ++xa) look(yb, xa);
+                } else {
+                    if (u - r >= 0) look(yb, u - r);
+                    if (u + r < nx) look(yb, u + r);
+                }
+            }
+        }
+        return {a, b};
+    }
+};
+
+inline py::tuple nearest_visit(
+    Buf<float> X, Buf<float> Y, Buf<float> Z, Buf<i32> ids, Buf<bool> live,
+    Buf<i64> start, double side, i64 nx, i64 ny, bool other, int nt, bool joint, bool keep
+) {
+    const i64 n = X.size();
+    const bool has_z = (n > 0 && Z.size() == n);
+    if (X.ndim() != 1 || Y.ndim() != 1 || n != Y.size() || ids.size() != n || live.size() != n ||
+        (joint && !has_z) || !(side > 0.0) || n >= std::numeric_limits<i32>::max() ||
+        start.ndim() != 1 || nx <= 0 || ny <= 0 || nx > (std::numeric_limits<i64>::max() - 1) / ny ||
+        start.size() != nx * ny + 1 || start.data()[nx * ny] != n || start.data()[0] != 0 ||
+        !std::is_sorted(start.data(), start.data() + start.size())) {
+        throw std::invalid_argument("invalid nearest_visit support");
+    }
+    py::array_t<float> dist(static_cast<py::ssize_t>(keep ? n : 0)), flat(static_cast<py::ssize_t>(joint && keep ? n : 0));
+    py::array_t<i32> who(static_cast<py::ssize_t>(keep ? n : 0)), other_id(static_cast<py::ssize_t>(joint && keep ? n : 0));
+    float *d = dist.mutable_data(), *p = flat.mutable_data();
+    i32 *out = who.mutable_data(), *aux = other_id.mutable_data();
+    const i32* label = ids.data();
+    const bool* active = live.data();
+    std::atomic<i64> match2(0), match3(0);
+    {
+        py::gil_scoped_release go;
+        NucCatalog lib(X.data(), Y.data(), has_z ? Z.data() : nullptr, label, start.data(), n, nx, ny, side);
+        lib.index(nt);
+        constexpr i64 span = 4096;
+        septum_mt::dynamic_pool(nt, (n + span - 1) / span, [&](std::atomic<i64>& next) {
+            i64 h2 = 0, h3 = 0;
+            for (i64 a; (a = next.fetch_add(1) * span) < n;) {
+                for (i32 i = static_cast<i32>(a); i < std::min(n, a + span); ++i) {
+                    std::pair<BestHit, BestHit> result;
+                    if (label[i] >= 0 && !other) {
+                        result = {{0.0, label[i]}, {0.0, label[i]}};
+                    } else if (active[i]) {
+                        if (joint) result = lib.query<true, true>(i);
+                        else if (has_z) result = lib.query<false, true>(i);
+                        else result = lib.query<true, false>(i);
+                    }
+                    const auto& zhit = has_z ? result.second : result.first;
+                    if (keep) {
+                        d[i] = static_cast<float>(zhit.cost);
+                        out[i] = zhit.answer;
+                    }
+                    if (joint) {
+                        if (keep) {
+                            p[i] = static_cast<float>(result.first.cost);
+                            aux[i] = result.first.answer;
+                        }
+                        if (label[i] >= 0 && active[i]) {
+                            h2 += (result.first.answer == label[i]);
+                            h3 += (result.second.answer == label[i]);
+                        }
+                    }
+                }
+            }
+            match2.fetch_add(h2);
+            match3.fetch_add(h3);
+        });
+    }
+    if (joint) return py::make_tuple(dist, who, flat, other_id, match2.load(), match3.load());
+    return py::make_tuple(dist, who);
+}
+
+// --- Single-cover perimeter-exit tiled hill climb (replaces naive multi-pass climb) ---
+struct ClimbGeom {
+    i64 h, w, L, tile, ny, nx, hw, nt;
+    ClimbGeom(i64 y, i64 x, i64 levels, i64 width) : h(y), w(x), L(levels), tile(width) {
+        if (h <= 0 || w <= 0 || L <= 0 || tile <= 0 || L > std::numeric_limits<i64>::max() / w / h) {
+            throw std::invalid_argument("bad climb extent");
+        }
+        hw = h * w;
+        ny = 1 + (h - 1) / tile;
+        nx = 1 + (w - 1) / tile;
+        nt = nx * ny;
+        if (tile > std::numeric_limits<i32>::max() / L / tile) throw std::invalid_argument("bad climb tile");
+    }
+    i64 owner(i64 p) const {
+        if (p < 0 || p >= hw * L) throw std::invalid_argument("invalid starting vertex");
+        const i64 a = p % hw;
+        return ((a / w) / tile) * nx + (a % w) / tile;
+    }
+    i64 port(i64 p) const {
+        const i64 l = p / hw, r = (p % hw) / w, c = p % w;
+        const i64 i = r % tile, j = c % tile, base = (4 * l) * tile;
+        if (!i) return base + j;
+        if (i + 1 == tile || r + 1 == h) return base + tile + j;
+        if (!j) return base + 2 * tile + i;
+        if (j + 1 == tile || c + 1 == w) return base + 3 * tile + i;
+        throw std::logic_error("non-perimeter entry");
+    }
+};
+
+struct ClimbChart {
+    static constexpr i64 kUnset = std::numeric_limits<i64>::min();
+    const ClimbGeom& grid;
+    const double* s;
+    const double dz;
+    const i64 u, v, h, w, H, W, g;
+    i64* memo;
+    std::vector<i32>& path;
+
+    i64 trace(i64 p) const {
+        constexpr int dy[8] = {0, 0, 1, -1, 1, 1, -1, -1};
+        constexpr int dx[8] = {1, -1, 0, 0, 1, -1, 1, -1};
+        const i64 hw = grid.hw;
+        i64 l = p / hw, r = (p % hw) / grid.w, c = p % grid.w, answer;
+        path.clear();
+        for (;;) {
+            const i64 i = r - u, j = c - v;
+            if (i < 0 || i >= h || j < 0 || j >= w) {
+                answer = ~(l * hw + r * grid.w + c);
+                break;
+            }
+            const i32 node = static_cast<i32>((l * h + i) * w + j);
+            if (memo[node] != kUnset) {
+                answer = memo[node];
+                break;
+            }
+            path.push_back(node);
+            const double* y = s + ((l * H + i + g) * W + j + g);
+            double best = 0.0;
+            i64 a = r, b = c, k = l;
+            for (int d = 0; d < 8; ++d) {
+                const i64 rr = r + dy[d], cc = c + dx[d];
+                if (rr < 0 || rr >= grid.h || cc < 0 || cc >= grid.w) continue;
+                const double e = (y[dy[d] * W + dx[d]] - *y) * (d < 4 ? 1.0 : 0.7071067811865476);
+                if (e > best) {
+                    best = e;
+                    a = rr;
+                    b = cc;
+                }
+            }
+            for (int d = -1; d <= 1; d += 2) {
+                if (l + d < 0 || l + d >= grid.L) continue;
+                const double e = (y[d * H * W] - *y) / dz;
+                if (e > best) {
+                    best = e;
+                    a = r;
+                    b = c;
+                    k = l + d;
+                }
+            }
+            if (best <= 0.0) {
+                answer = l * hw + r * grid.w + c;
+                break;
+            }
+            r = a;
+            c = b;
+            l = k;
+        }
+        for (i32 q : path) memo[q] = answer;
+        return answer;
+    }
+
+    void border(std::vector<i64>& exits) const {
+        if (grid.nt == 1) return;
+        exits.assign(static_cast<size_t>(4 * grid.L * grid.tile), kUnset);
+        auto visit = [&](i64 p) { exits[grid.port(p)] = trace(p); };
+        for (i64 l = 0; l < grid.L; ++l) {
+            const i64 p = l * grid.hw + u * grid.w + v;
+            for (i64 j = 0; j < w; ++j) {
+                visit(p + j);
+                if (h > 1) visit(p + (h - 1) * grid.w + j);
+            }
+            for (i64 i = 1; i + 1 < h; ++i) {
+                visit(p + i * grid.w);
+                if (w > 1) visit(p + i * grid.w + w - 1);
+            }
+        }
+    }
+};
+
+template <class MolT, class KerT, class BlurFn>
+inline void climb_forest(
+    Buf<i64>& at_, Buf<i64>& extra_, int which,
+    const MolT& M, const KerT& K, BlurFn&& blur_fn,
+    double px, i64 h, i64 w, i64 L, double dz, i64 tile, int threads
+) {
+    ClimbGeom g(h, w, L, tile);
+    if (which < 0 || which > 2 || !(dz > 0.0) || !(px > 0.0) || at_.ndim() != 1 || extra_.ndim() != 1) {
+        throw std::invalid_argument("bad climb_forest arguments");
+    }
+    const i64 n = at_.size(), ne = extra_.size(), halo = K.m() + 1;
+    if (n > static_cast<i64>(std::numeric_limits<u32>::max()) - ne || halo > std::numeric_limits<i32>::max() / 2) {
+        throw std::invalid_argument("too many climb paths");
+    }
+    i64* a = at_.mutable_data();
+    i64* e = extra_.mutable_data();
+    if (ne && n && (reinterpret_cast<uintptr_t>(e) < reinterpret_cast<uintptr_t>(a + n)) &&
+        reinterpret_cast<uintptr_t>(e + ne) > reinterpret_cast<uintptr_t>(a)) {
+        throw std::invalid_argument("aliased climb buffers");
+    }
+    py::gil_scoped_release go;
+    const i64 total = n + ne;
+    if (total == 0) return;
+    auto ptr = [&](i64 i) -> i64& { return i < n ? a[i] : e[i - n]; };
+    std::vector<std::vector<i64>> exits(static_cast<size_t>(g.nt));
+    const i64 ns = septum_mt::effective_threads(threads, total / std::max<i64>(g.nt, 1));
+    if (g.nt > (std::numeric_limits<i64>::max() - 1) / ns) throw std::invalid_argument("too many tiles");
+    const i64 jobs = g.nt * ns;
+    std::vector<i64> groups(static_cast<size_t>(jobs + 1), 0);
+    std::vector<u32> perm(static_cast<size_t>(total));
+    const auto group = [&](bool scatter) {
+        septum_mt::slices(static_cast<int>(ns), 0, ns, [&](i64 lo, i64 hi) {
+            for (i64 l = lo; l < hi; ++l) {
+                const i64 first = l * total / ns, last = (l + 1) * total / ns;
+                for (i64 p = first; p < last; ++p) {
+                    i64& c = groups[g.owner(ptr(p)) * ns + l];
+                    if (scatter) perm[--c] = static_cast<u32>(p);
+                    else ++c;
+                }
+            }
+        });
+    };
+    group(false);
+    for (i64 j = 1; j <= jobs; ++j) groups[j] += groups[j - 1];
+    group(true);
+    septum_mt::dynamic_pool(threads, g.nt, [&](std::atomic<i64>& next) {
+        std::vector<i32> path;
+        std::vector<i64> ints, memo;
+        std::vector<double> A, T;
+        for (i64 t; (t = next.fetch_add(1)) < g.nt;) {
+            const i64 r = (t / g.nx) * tile, c = (t % g.nx) * tile;
+            const i64 hh = std::min(tile, h - r), ww = std::min(tile, w - c);
+            const i64 H = hh + 2 * halo, W = ww + 2 * halo;
+            if (H > std::numeric_limits<i64>::max() / L / W) throw std::invalid_argument("tile overflow");
+            ints.resize(static_cast<size_t>(H * W * L));
+            if (!M.fill(ints.data(), which, px, r - halo, c - halo, L, H, W)) continue;
+            A.resize(static_cast<size_t>(H * W * L));
+            T.resize(static_cast<size_t>(H * W));
+            blur_fn(ints.data(), A.data(), T.data(), K, L, H, W);
+            memo.assign(static_cast<size_t>(L * hh * ww), ClimbChart::kUnset);
+            ClimbChart map{g, A.data(), dz, r, c, hh, ww, H, W, halo, memo.data(), path};
+            map.border(exits[t]);
+            for (i64 j = groups[t * ns]; j < groups[(t + 1) * ns]; ++j) {
+                i64& p = ptr(perm[j]);
+                p = map.trace(p);
+            }
+        }
+    });
+    i64 ports = 0;
+    for (const auto& v : exits) ports += static_cast<i64>(v.size());
+    septum_mt::slices(threads, 0, total, [&](i64 lo, i64 hi) {
+        for (i64 j = lo; j < hi; ++j) {
+            i64& p = ptr(j);
+            if (p >= 0) continue;
+            i64 hops = 0;
+            do {
+                if (p == ClimbChart::kUnset || hops > ports) throw std::logic_error("circular seam chain");
+                ++hops;
+                const i64 q = ~p;
+                const auto& r = exits[g.owner(q)];
+                p = r.empty() ? q : r.at(g.port(q));
+            } while (p < 0);
+        }
+    });
+}
+
+}  // namespace accel

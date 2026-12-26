@@ -1,4 +1,4 @@
-# SEPTUM 0.15.0 — Mathematical Method & Architecture
+# SEPTUM 0.16.0 — Mathematical Method & Architecture
 
 **SEPTUM** assigns 2D or 3D subcellular spatial transcriptomics molecules (Xenium, CosMx, MERFISH/MERSCOPE, Stereo-seq, Visium HD) to cells with **zero tuning knobs**, running identically in both **stain-free** mode (from transcript coordinates and gene identities alone) and **prior-guided** mode (when nuclear or membrane masks are provided).
 
