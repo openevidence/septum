@@ -40,7 +40,6 @@ RATES = tuple(0.5 + 0.05 * q for q in range(1, 10))
 NAT = 1000         # integer fixed-point units per nat for exact max-flow
 FAR = 4096         # distance bins in eighths of a width, up to 512 widths
 POPULATION = 16    # fewer than sixteen equal bodies are no population of cells
-MAX_LAYERS = 256   # upper bound on 3D layer count keeping tile memory bounded
 _WEIGHT_SCALE = 256.0  # fixed-point sub-unit quantization for optional molecule weights
 
 
@@ -384,6 +383,13 @@ class _Field:
             px, h, w, L, k, kz, GRID * COARSE, RING * COARSE, 32, f.threads, BLOCK,
         )
 
+    def volume_tape(f, s: float, L: int, pool: int, projected: bool):
+        layer, px, h, w, k, kz = f.grid(s, COARSE, L)
+        return f.K.volume_sample(
+            f.X, f.Y, layer, f.half, f.Wq, f.start, f.side, f.nx, f.ny,
+            px, h, w, L, k, kz, GRID * COARSE, RING * COARSE, 32, f.threads, pool, projected,
+        )
+
     def depth_votes(f, s: float, L: int):
         layer, px, h, w, k, kz = f.grid(s, COARSE, L)
         return f.K.depth_votes(
@@ -486,8 +492,60 @@ def _tissue(K, up: np.ndarray, dn: np.ndarray, no: np.ndarray, seen: np.ndarray,
     return region, info
 
 
+
+class _VolumeMask:
+    """Sparse sorted-key (z, row, col) volumetric tissue mask (L=1 reduces to 2D)."""
+
+    def __init__(self, tape, active=None):
+        self.planes = int(tape.planes)
+        self.shape = (int(tape.height), int(tape.width))
+        self.keys = np.empty(0, dtype=np.int64) if active is None else np.asarray(tape.keys(), dtype=np.int64)[active]
+
+    def any(self) -> bool:
+        return bool(self.keys.size)
+
+    def lookup(self, plane: np.ndarray, row: np.ndarray, col: np.ndarray) -> np.ndarray:
+        if not self.keys.size:
+            return np.zeros(np.asarray(row).shape, dtype=np.bool_)
+        key = (np.asarray(plane, dtype=np.int64) * self.shape[0] + np.asarray(row, dtype=np.int64)) * self.shape[1] + np.asarray(col, dtype=np.int64)
+        at = np.searchsorted(self.keys, key)
+        return self.keys[np.minimum(at, self.keys.size - 1)] == key
+
+
+def _tissue_volume(tape, K, threads: int, summary: bool):
+    """Exact 6-face volumetric tissue detection over a sparse ordered VolumeTape."""
+    up_s, dn_s, no_s = tape.ledger()
+    M = int(up_s) + int(dn_s) + int(no_s)
+    need = 2.0 * math.log(max(M, 2))
+    info = dict(votes=M, rate=1.0 - int(no_s) / max(M, 1), need=float(need), log_e=0.0, rate_tissue=0.5)
+    if M == 0:
+        return (None if summary else _VolumeMask(tape)), info
+    price = int(round(math.log(MU) * NAT))
+    best = None
+    book = None if summary else K.VolumeReduced(tape, BLOCK)
+    pool = tape if summary else book.pooled
+    rates = [(math.log(2.0 * r) / SHARED, math.log(2.0 * (1.0 - r)) / SHARED) for r in RATES]
+    rows = pool.compete(price, rates, float(NAT), not summary, threads)
+    for r, (yes, nay), (features, colors, _obj) in zip(RATES, rates, rows):
+        m_c, n_c, outline = features.T
+        gain = 2.0 * yes * m_c + nay * n_c - math.log(MU) * outline - need
+        gain[0] = -1.0
+        score = float(gain[gain > 0.0].sum())
+        if score > info["log_e"]:
+            info.update(log_e=score, rate_tissue=r)
+            if not summary:
+                best = ((gain > 0.0)[colors], (yes, nay))
+    if summary:
+        return None, info
+    if best is None:
+        return _VolumeMask(tape), info
+    selected, rate = best
+    active, hits, _obj, _unary = book.refine(selected, rate, price, NAT)
+    info["accepted"] = float(int(hits) / max(M, 1))
+    return _VolumeMask(tape, active), info
+
 def _most(f: _Field, s: float) -> float:
-    return min((2.0 * math.pi) ** 1.5 * (s / f.gap) ** 2, float(f.planes), float(MAX_LAYERS))
+    return min((2.0 * math.pi) ** 1.5 * (s / f.gap) ** 2, float(f.planes))
 
 
 def _layers(f: _Field, s: float) -> int:
@@ -542,6 +600,18 @@ def _scan(f: _Field, deep: bool):
         w_px = int((f.Lx + px) / px) + 1
         if min(h, w_px) <= min_px_grid:
             return False
+        n_sites = ((h + GRID * COARSE - 1) // (GRID * COARSE)) * ((w_px + GRID * COARSE - 1) // (GRID * COARSE))
+        if hasattr(f.K, "volume_sample") and (L > 1 or n_sites > 4 * f.n):
+            tape_s = f.volume_tape(s, L, BLOCK, projected=True)
+            if tape_s.size == 0:
+                return False
+            top = float(tape_s.top)
+            eff_top = top / (_WEIGHT_SCALE if f.Wq.size else 1.0)
+            tot_w = float(f.w_f64.sum()) if f.w_f64 is not None else float(f.n)
+            if 4.0 * math.pi * (COARSE ** 2) * eff_top * (2.0 * math.sqrt(math.pi) if L > 1 else 1.0) > tot_w / POPULATION:
+                return False
+            seen[s] = _tissue_volume(tape_s, f.K, f.threads, summary=True)[1]["log_e"] / float(L)
+            return True
         U, D, N, some, top = f.votes_pooled(s, L)
         if not some.any():
             return False
@@ -691,9 +761,16 @@ def segment_field(
         info["t"] = round(time.time() - t0, 4)
         return cell, post, info
 
-    up, dn, no, seen, _ = f.votes(s, L)
-    tissue, ev = _tissue(K, up, dn, no, seen, threads=f.threads, save=True, pooled=False)
-    del up, dn, no, seen
+    _, _, h_g, w_g, _, _ = f.grid(s, COARSE, L)
+    n_sites = ((h_g + GRID * COARSE - 1) // (GRID * COARSE)) * ((w_g + GRID * COARSE - 1) // (GRID * COARSE))
+    if hasattr(K, "volume_sample") and (L > 1 or n_sites > 4 * f.n):
+        tape_f = f.volume_tape(s, L, 1, projected=(L == 1))
+        tissue, ev = _tissue_volume(tape_f, K, f.threads, summary=False)
+        del tape_f
+    else:
+        up, dn, no, seen, _ = f.votes(s, L)
+        tissue, ev = _tissue(K, up, dn, no, seen, threads=f.threads, save=True, pooled=False)
+        del up, dn, no, seen
     info["evidence"] = ev
     if not tissue.any():
         info["t"] = round(time.time() - t0, 4)
@@ -721,7 +798,15 @@ def segment_field(
     place = GRID * FINE
     row = (peak % hw) // w_px // place
     col = (peak % hw) % w_px // place
-    alive = tissue[np.minimum(row, tissue.shape[0] - 1), np.minimum(col, tissue.shape[1] - 1)]
+    if isinstance(tissue, _VolumeMask):
+        if L > 1:
+            lo_z = ((L - 1) // 2) % 2
+            plane = np.minimum((peak // hw + 1 - lo_z) // 2, (L - 1 - lo_z) // 2)
+        else:
+            plane = np.zeros_like(row)
+        alive = tissue.lookup(plane, np.minimum(row, tissue.shape[0] - 1), np.minimum(col, tissue.shape[1] - 1))
+    else:
+        alive = tissue[np.minimum(row, tissue.shape[0] - 1), np.minimum(col, tissue.shape[1] - 1)]
     far = np.full(f.n, -1, dtype=np.int16)
 
     cell_sub = np.zeros(f.n, dtype=np.int64)

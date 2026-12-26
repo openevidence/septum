@@ -9,7 +9,7 @@ from ._blas_guard import single_thread_blas
 from .result import SegmentationResult, _cell_polygons_geojson
 from .solver import segment_field
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 __all__ = [
     "__version__",
     "SegmentationResult",

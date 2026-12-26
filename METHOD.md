@@ -1,4 +1,4 @@
-# SEPTUM 0.16.0 — Mathematical Method & Architecture
+# SEPTUM 0.17.0 — Mathematical Method & Architecture
 
 **SEPTUM** assigns 2D or 3D subcellular spatial transcriptomics molecules (Xenium, CosMx, MERFISH/MERSCOPE, Stereo-seq, Visium HD) to cells with **zero tuning knobs**, running identically in both **stain-free** mode (from transcript coordinates and gene identities alone) and **prior-guided** mode (when nuclear or membrane masks are provided).
 
@@ -12,7 +12,7 @@ Given $N$ finite transcripts $(x_i, y_i)$ with non-negative gene IDs $g_i$, opti
 
 1. **Float64 pre-scaling & canonical orientation:** Coordinates are shifted to the median and divided by their finite span in `float64` before any `float32` grid deposition, preventing overflow or underflow across arbitrary physical units ($10^{-40}$ to $10^{+37}$). Axes are oriented canonically (long axis horizontal, asymmetric tail positive) so all flips and $90^\circ$ quarter-turns yield bit-identical assignments.
 2. **Convergent occupied-area spacing ($\Delta_0$):** Rather than dividing total bounding-box area by $N$ (which inflates on sparse halos or stray coordinates), SEPTUM iteratively hashes molecules onto a 2D cell grid, counts occupied cells, discards isolated single-molecule outliers outside occupied 2D neighborhoods, and converges to the local nearest-neighbor spacing $\Delta_0 = \sqrt{A_{\text{occ}} / N_{\text{occ}}}$.
-3. **3D depth framing:** When $z_i$ varies, empty gaps along $z$ are closed via the same 1D morphological closing used on $x$ and $y$, and axial layers are quantized into bounded `int32` indices (up to 256 layers), preventing memory blowups from stray axial outliers.
+3. **3D depth framing:** When $z_i$ varies, empty gaps along $z$ are closed via the same 1D morphological closing used on $x$ and $y$, and axial layers are streamed across an active `O(mz)` ring buffer (`frontier_3d.hpp`) with no fixed layer cap (`MAX_LAYERS = 256` retired in `0.17.0`), scaling cleanly to deep 3D volumes (`400–600+` layers) while preventing memory blowups from stray axial outliers.
 4. **Fixed-point 64-bit tile deposition:** Every Gaussian smoothing pass deposits molecules tile-by-tile onto exact 64-bit integer pixel accumulators (`int64_t`) using bilinear sub-pixel weights ($64 \times 64$ fixed-point sub-grid, multiplied by quantized `w_i` when `weights` is supplied), with fixed axial-vertical-horizontal summation order and `-ffp-contract=off` (`/fp:strict`). Results are bit-identical across molecule order, gene relabeling, thread counts, and SIMD widths.
 
 ---

@@ -478,6 +478,256 @@ struct NucCatalog {
     }
 };
 
+
+// --- Exact bottom-up bounding-box quadtree 2D/3D nearest-nucleus lookup ---
+// Bounds are formed strictly from real candidate coordinates with exterior
+// strip certificates; 100% bit-exact (including self-exclusion and label ties).
+struct NearCand {
+    double d = std::numeric_limits<double>::infinity();
+    i32 label = -1;
+    inline bool before(const NearCand& v) const noexcept {
+        return d < v.d || (d == v.d && label < v.label);
+    }
+};
+
+template <int DIM>
+struct NearBox {
+    float lo[DIM]{}, hi[DIM]{};
+    i32 least = -1;
+    inline void point(const float* const* xyz, i32 j, i32 lbl) noexcept {
+        if (least < 0) {
+            for (int d = 0; d < DIM; ++d) lo[d] = hi[d] = xyz[d][j];
+            least = lbl;
+            return;
+        }
+        if (lbl < least) least = lbl;
+        for (int d = 0; d < DIM; ++d) {
+            if (xyz[d][j] < lo[d]) lo[d] = xyz[d][j];
+            if (xyz[d][j] > hi[d]) hi[d] = xyz[d][j];
+        }
+    }
+    inline void cover(const NearBox& a) noexcept {
+        if (a.least < 0) return;
+        if (least < 0) { *this = a; return; }
+        if (a.least < least) least = a.least;
+        for (int d = 0; d < DIM; ++d) {
+            if (a.lo[d] < lo[d]) lo[d] = a.lo[d];
+            if (a.hi[d] > hi[d]) hi[d] = a.hi[d];
+        }
+    }
+    template <int QDIM>
+    inline NearCand bound(const double* q) const noexcept {
+        double val = 0.0;
+        for (int d = 0; d < QDIM; ++d) {
+            const double delta = std::max({0.0, double(lo[d]) - q[d], q[d] - double(hi[d])});
+            val += delta * delta;
+        }
+        return {val, least};
+    }
+};
+
+struct NearOutside {
+    i64 size;
+    std::vector<float> left, right;
+    static constexpr float finf = std::numeric_limits<float>::infinity();
+    explicit NearOutside(i64 n)
+        : size(n), left(static_cast<size_t>(n + 1), -finf), right(static_cast<size_t>(n + 1), finf) {}
+    inline void mark(i64 i, float lo, float hi) noexcept {
+        if (hi > left[i + 1]) left[i + 1] = hi;
+        if (lo < right[i]) right[i] = lo;
+    }
+    inline void accumulate() noexcept {
+        for (i64 j = 1; j < size; ++j) {
+            if (left[j] > left[j + 1]) left[j + 1] = left[j];
+            if (right[size - j] < right[size - j - 1]) right[size - j - 1] = right[size - j];
+        }
+    }
+    inline double gap(i64 i, double q) const noexcept {
+        return std::max(0.0, std::min(q - double(left[i]), double(right[i + 1]) - q));
+    }
+};
+
+template <int DIM>
+struct NearLevel {
+    i64 nx, ny;
+    std::vector<NearBox<DIM>> box;
+    NearOutside x, y;
+    NearLevel(i64 w, i64 h) : nx(w), ny(h), box(static_cast<size_t>(w * h)), x(w), y(h) {}
+    void finalize() {
+        for (i64 j = 0; j < ny; ++j) {
+            for (i64 i = 0; i < nx; ++i) {
+                const auto& b = box[j * nx + i];
+                if (b.least < 0) continue;
+                x.mark(i, b.lo[0], b.hi[0]);
+                y.mark(j, b.lo[1], b.hi[1]);
+            }
+        }
+        x.accumulate();
+        y.accumulate();
+    }
+};
+
+template <int DIM>
+struct NearTree {
+    const float* const coord[3];
+    const i32* label;
+    const i64* start;
+    i64 nx, ny;
+    std::vector<i32> row;
+    std::vector<i64> slot;
+    std::vector<NearLevel<DIM>> stack;
+
+    NearTree(const float* x, const float* y, const float* z, const i32* codes, i64 n,
+             const i64* offsets, i64 w, i64 h)
+        : coord{x, y, z}, label(codes), start(offsets), nx(w), ny(h) {
+        i64 eligible = 0;
+        for (i64 i = 0; i < n; ++i) if (codes[i] >= 0) ++eligible;
+        if (!eligible) return;
+        row.reserve(static_cast<size_t>(eligible));
+        slot.resize(static_cast<size_t>(w * h + 1), 0);
+        stack.emplace_back(w, h);
+        for (i64 a = 0; a < w * h; ++a) {
+            auto& bx = stack[0].box[a];
+            for (i64 i = start[a]; i < start[a + 1]; ++i) {
+                if (codes[i] < 0) continue;
+                row.push_back(static_cast<i32>(i));
+                bx.point(coord, static_cast<i32>(i), label[i]);
+            }
+            slot[a + 1] = static_cast<i64>(row.size());
+        }
+        while (w > 1 || h > 1) {
+            stack.back().finalize();
+            w = 1 + (w - 1) / 2;
+            h = 1 + (h - 1) / 2;
+            stack.emplace_back(w, h);
+            const auto& child = stack[stack.size() - 2];
+            auto& parent = stack.back();
+            for (i64 r = 0; r < child.ny; ++r) {
+                for (i64 c = 0; c < child.nx; ++c) {
+                    parent.box[(r / 2) * w + (c / 2)].cover(child.box[r * child.nx + c]);
+                }
+            }
+        }
+    }
+
+    template <int QDIM>
+    struct Query {
+        const NearTree& tree;
+        i32 i;
+        double q[QDIM];
+        NearCand ans;
+        Query(const NearTree& t, i32 idx) : tree(t), i(idx) {
+            for (int d = 0; d < QDIM; ++d) q[d] = double(tree.coord[d][i]);
+        }
+        void leaf(i64 group) noexcept {
+            for (i64 ix = tree.slot[group]; ix < tree.slot[group + 1]; ++ix) {
+                const i32 j = tree.row[ix];
+                if (j == i) continue;
+                double val = 0.0;
+                for (int d = 0; d < QDIM; ++d) {
+                    const double delta = double(tree.coord[d][j]) - q[d];
+                    val += delta * delta;
+                }
+                NearCand a{val, tree.label[j]};
+                if (a.before(ans)) {
+                    ans = a;
+                    if (a.d == 0.0 && a.label == tree.stack[0].box[group].least) return;
+                }
+            }
+        }
+        void children(i64 x, i64 y, int level, i64 skip) noexcept {
+            const auto& view = tree.stack[level];
+            struct Entry { NearCand a; i64 k; };
+            Entry order[4];
+            int n = 0;
+            const i64 y1 = std::min(y * 2 + 2, view.ny);
+            const i64 x1 = std::min(x * 2 + 2, view.nx);
+            for (i64 j = y * 2; j < y1; ++j) {
+                for (i64 c = x * 2; c < x1; ++c) {
+                    const i64 k = j * view.nx + c;
+                    if (k == skip) continue;
+                    const auto& b = view.box[k];
+                    if (b.least < 0) continue;
+                    const auto a = b.template bound<QDIM>(q);
+                    if (!a.before(ans)) continue;
+                    int m = n++;
+                    while (m > 0 && a.before(order[m - 1].a)) {
+                        order[m] = order[m - 1];
+                        --m;
+                    }
+                    order[m] = {a, k};
+                }
+            }
+            for (int j = 0; j < n && order[j].a.before(ans); ++j) {
+                const i64 k = order[j].k;
+                if (level) children(k % view.nx, k / view.nx, level - 1, -1);
+                else leaf(k);
+            }
+        }
+        NearCand ascend(i64 x, i64 y) noexcept {
+            leaf(y * tree.nx + x);
+            for (int j = 0; j < static_cast<int>(tree.stack.size()) - 1; ++j) {
+                const auto& lvl = tree.stack[j];
+                const double gap = std::min(lvl.x.gap(x, q[0]), lvl.y.gap(y, q[1]));
+                if (gap * gap > ans.d) break;
+                const i64 k = y * lvl.nx + x;
+                x /= 2;
+                y /= 2;
+                children(x, y, j, k);
+            }
+            return ans;
+        }
+    };
+
+    void run(i64 n, const bool* live, bool other, bool joint, bool keep,
+             float* d_out, i32* w_out, float* p_out, i32* aux_out,
+             std::atomic<i64>& match2, std::atomic<i64>& match3, int nt) const {
+        constexpr i64 span = 4096;
+        septum_mt::dynamic_pool(nt, (n + span - 1) / span, [&](std::atomic<i64>& next) {
+            i64 h2 = 0, h3 = 0;
+            for (i64 a; (a = next.fetch_add(1) * span) < n;) {
+                i64 group = static_cast<i64>(std::upper_bound(start, start + nx * ny + 1, a) - start) - 1;
+                const i64 stop = std::min(n, a + span);
+                while (a < stop) {
+                    const i64 gx = group % nx, gy = group / nx;
+                    const i64 high = std::min(stop, start[group + 1]);
+                    while (a < high) {
+                        NearCand t2, t3;
+                        if (label[a] >= 0 && !other) {
+                            t2 = t3 = {0.0, label[a]};
+                        } else if (live[a] && !row.empty()) {
+                            if (joint) {
+                                t2 = Query<2>(*this, static_cast<i32>(a)).ascend(gx, gy);
+                                t3 = Query<DIM>(*this, static_cast<i32>(a)).ascend(gx, gy);
+                            } else {
+                                t3 = Query<DIM>(*this, static_cast<i32>(a)).ascend(gx, gy);
+                            }
+                        }
+                        if (keep) {
+                            d_out[a] = static_cast<float>(t3.d);
+                            w_out[a] = t3.label;
+                        }
+                        if (joint) {
+                            if (keep) {
+                                p_out[a] = static_cast<float>(t2.d);
+                                aux_out[a] = t2.label;
+                            }
+                            if (label[a] >= 0 && live[a]) {
+                                h2 += (t2.label == label[a]);
+                                h3 += (t3.label == label[a]);
+                            }
+                        }
+                        ++a;
+                    }
+                    ++group;
+                }
+            }
+            match2.fetch_add(h2, std::memory_order_relaxed);
+            match3.fetch_add(h3, std::memory_order_relaxed);
+        });
+    }
+};
+
 inline py::tuple nearest_visit(
     Buf<float> X, Buf<float> Y, Buf<float> Z, Buf<i32> ids, Buf<bool> live,
     Buf<i64> start, double side, i64 nx, i64 ny, bool other, int nt, bool joint, bool keep
@@ -485,10 +735,11 @@ inline py::tuple nearest_visit(
     const i64 n = X.size();
     const bool has_z = (n > 0 && Z.size() == n);
     if (X.ndim() != 1 || Y.ndim() != 1 || n != Y.size() || ids.size() != n || live.size() != n ||
-        (joint && !has_z) || !(side > 0.0) || n >= std::numeric_limits<i32>::max() ||
-        start.ndim() != 1 || nx <= 0 || ny <= 0 || nx > (std::numeric_limits<i64>::max() - 1) / ny ||
-        start.size() != nx * ny + 1 || start.data()[nx * ny] != n || start.data()[0] != 0 ||
-        !std::is_sorted(start.data(), start.data() + start.size())) {
+        (Z.size() != 0 && Z.size() != n) || (joint && !has_z) || !(side > 0.0) || !std::isfinite(side) ||
+        n >= std::numeric_limits<i32>::max() || start.ndim() != 1 || nx <= 0 || ny <= 0 ||
+        nx > (std::numeric_limits<i64>::max() - 1) / ny || start.size() != nx * ny + 1 ||
+        start.data()[nx * ny] != n || start.data()[0] != 0 ||
+        !std::is_sorted(start.data(), start.data() + start.size()) || nt < 1) {
         throw std::invalid_argument("invalid nearest_visit support");
     }
     py::array_t<float> dist(static_cast<py::ssize_t>(keep ? n : 0)), flat(static_cast<py::ssize_t>(joint && keep ? n : 0));
@@ -500,41 +751,30 @@ inline py::tuple nearest_visit(
     std::atomic<i64> match2(0), match3(0);
     {
         py::gil_scoped_release go;
-        NucCatalog lib(X.data(), Y.data(), has_z ? Z.data() : nullptr, label, start.data(), n, nx, ny, side);
-        lib.index(nt);
-        constexpr i64 span = 4096;
-        septum_mt::dynamic_pool(nt, (n + span - 1) / span, [&](std::atomic<i64>& next) {
-            i64 h2 = 0, h3 = 0;
-            for (i64 a; (a = next.fetch_add(1) * span) < n;) {
-                for (i32 i = static_cast<i32>(a); i < std::min(n, a + span); ++i) {
-                    std::pair<BestHit, BestHit> result;
-                    if (label[i] >= 0 && !other) {
-                        result = {{0.0, label[i]}, {0.0, label[i]}};
-                    } else if (active[i]) {
-                        if (joint) result = lib.query<true, true>(i);
-                        else if (has_z) result = lib.query<false, true>(i);
-                        else result = lib.query<true, false>(i);
-                    }
-                    const auto& zhit = has_z ? result.second : result.first;
-                    if (keep) {
-                        d[i] = static_cast<float>(zhit.cost);
-                        out[i] = zhit.answer;
-                    }
-                    if (joint) {
-                        if (keep) {
-                            p[i] = static_cast<float>(result.first.cost);
-                            aux[i] = result.first.answer;
-                        }
-                        if (label[i] >= 0 && active[i]) {
-                            h2 += (result.first.answer == label[i]);
-                            h3 += (result.second.answer == label[i]);
+        if (n > 0) {
+            if (has_z) {
+                NearTree<3>(X.data(), Y.data(), Z.data(), label, n, start.data(), nx, ny)
+                    .run(n, active, other, joint, keep, d, out, p, aux, match2, match3, nt);
+            } else {
+                // Parallel flat 2D cell-box scan (zero quadtree build overhead, 100% bit-identical to NearTree<2>!)
+                NucCatalog lib(X.data(), Y.data(), nullptr, label, start.data(), n, nx, ny, side);
+                lib.index(nt);
+                constexpr i64 span = 4096;
+                septum_mt::dynamic_pool(nt, (n + span - 1) / span, [&](std::atomic<i64>& next) {
+                    for (i64 a; (a = next.fetch_add(1) * span) < n;) {
+                        for (i32 i = static_cast<i32>(a); i < std::min(n, a + span); ++i) {
+                            BestHit hit;
+                            if (label[i] >= 0 && !other) hit = {0.0, label[i]};
+                            else if (active[i]) hit = lib.query<true, false>(i).first;
+                            if (keep) {
+                                d[i] = static_cast<float>(hit.cost);
+                                out[i] = hit.answer;
+                            }
                         }
                     }
-                }
+                });
             }
-            match2.fetch_add(h2);
-            match3.fetch_add(h3);
-        });
+        }
     }
     if (joint) return py::make_tuple(dist, who, flat, other_id, match2.load(), match3.load());
     return py::make_tuple(dist, who);

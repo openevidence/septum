@@ -1,4 +1,4 @@
-# C3 Adversarial Constant-Cliff Audit — SEPTUM 0.15.0
+# C3 Adversarial Constant-Cliff Audit — SEPTUM 0.17.0
 
 Version 0.15.0 replaces the legacy multi-stage iterative solver (`24` core open empirical cliffs + `5` stain-registration cliffs = `29` total in `0.13.0`) with the unified C++20 spatial-field core (`src/septum/_core.cpp`, `src/septum/solver.py`, pure-NumPy twin `src/septum/reference.py`), cutting open empirical cliffs from **29 to 9** (**4** core solver cliffs + **5** preserved `stainmap.py` cliffs).
 
@@ -27,7 +27,7 @@ Base `0.15.0` scores: CosMx L12 FOV 1 SF `fg_ARI` = 0.6012, Xenium healthy kidne
 ## 2. Infrastructure, Numerical Guard, and Export Constants (`INFRA / NUMERICAL`)
 
 - `NAT = 1000`, `PART = 64` (`_core.cpp`), `_WEIGHT_SCALE = 256.0`: fixed-point integer quantization for exact max-flow, subpixel deposition, and optional weights.
-- `FAR = 4096`, `MAX_LAYERS = 256`, tile sizes `32 / 64 / 256`: memory-bounding infrastructure caps.
+- `FAR = 4096`, tile sizes `32` / `64` / `256` (`solver.py`, `frontier_3d.hpp`, `vote_packets.hpp`, `passage.hpp`): cache-tiled streaming infrastructure constants (retired `MAX_LAYERS = 256` in `0.17.0` via active-plane `O(mz)` ring-buffer streaming).
 - `5.0 * sig` Gaussian kernel truncation (`solver.py`), `16` iterations & `0.95..1.05` convergence band in `_spacing_and_dense_mask`, `5 / 95` robust inter-percentile span initialization, `32` minimum-molecule early return, dimensionless `std_perp <= std_para / n` collinearity guard (zero magic constants), `0.6 * f.gap` downward scan floor, `256.0` sparse-halo empty-space closing threshold, and `0.35` Shapely concave-hull ratio (`result.py`, visualization export only).
 
 ## 3. Preserved Open Empirical Cliffs in `stainmap.py` (Unchanged from `0.12.0` / `0.13.0`)
@@ -42,4 +42,4 @@ Five open empirical cliffs remain in `src/septum/stainmap.py` (`locate_stain` / 
 | `_even` local-mean blur width (`SIDE`, lines 228–229) | `16` (`1 sq`) | **OPEN CLIFF #8** | Local mean/variance smoothing width (`1` voting square); doubling (`2 sq`) can drop weak-pancreas turned recall (`0.0%` false moves). |
 | `_MAX_FIRST_SCAN` (`_first_places`, lines 59, 505) | `16` | **OPEN CLIFF #9** | Candidate tiles scanned per scale in descending `says` order; halving to `8` misses `64x` random-nuclei noise seeds, while removing it slows hopeless whole slides `5–10x`. |
 
-**Total open empirical cliffs in SEPTUM 0.15.0: 9** (4 core solver + 5 stain-registration; down from 29 in 0.13.0).
+**Total open empirical cliffs in SEPTUM 0.17.0: 9** (4 core solver + 5 stain-registration; down from 29 in 0.13.0).

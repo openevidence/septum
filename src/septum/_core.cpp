@@ -19,6 +19,8 @@
 #include "dual_cut.hpp"
 #include "vote_packets.hpp"
 #include "field_accel.hpp"
+#include "frontier_3d.hpp"
+#include "volume_cut.hpp"
 
 #if defined(__x86_64__) && defined(__GLIBC__) && defined(__GNUC__) && !defined(__clang__)
 #define SEPTUM_WIDE __attribute__((target_clones("arch=x86-64-v4", "arch=x86-64-v3", "default")))
@@ -160,10 +162,6 @@ Molecules molecules(
 
 Kernel kernel(const In<double>& k, const In<double>& kz) {
     return {std::vector<double>(k.data(), k.data() + k.size()), std::vector<double>(kz.data(), kz.data() + kz.size())};
-}
-
-inline int sign2(double c, double p, double q) {
-    return (c > p && c > q) ? 1 : ((c < p && c < q) ? -1 : 0);
 }
 
 }  // namespace
@@ -358,100 +356,6 @@ static void by_place(
 #include "passage.hpp"
 
 // Split-gene bump/dip voting along depth (z) relative to the global axial profile.
-static py::tuple depth_votes(
-    In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
-    double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
-    In<double> k, In<double> kz, i64 step, i64 rad, i64 tile, int threads
-) {
-    const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
-    const Kernel K = kernel(k, kz);
-    const i64 py_ = (h + step - 1) / step, qx = (w + step - 1) / step;
-    const i64 m = K.m(), ty = (py_ + tile - 1) / tile, tx = (qx + tile - 1) / tile;
-    const i64 o = step / 2, mz = K.mz();
-    i64 sum[4] = {0, 0, 0, 0};
-    {
-        py::gil_scoped_release go;
-        std::vector<double> raw(2 * L, 0.0), prof(2 * L);
-        for (i64 i = 0; i < M.n; ++i) {
-            if (M.half[i] > 1) throw std::invalid_argument("gene rail must be 0 or 1");
-            raw[M.half[i] * L + M.Zl[i]] += M.has_w ? static_cast<double>(M.Wq[i]) : 1.0;
-        }
-        auto smooth = [&](const double* a, double* out) {
-            for (i64 l = 0; l < L; ++l) {
-                double v = K.kz[0] * a[l];
-                for (i64 q = 1; q <= std::min(mz, L); ++q)
-                    v += K.kz[q] * ((l >= q ? a[l - q] : 0.0) + (l + q < L ? a[l + q] : 0.0));
-                out[l] = v;
-            }
-        };
-        smooth(raw.data(), prof.data());
-        smooth(raw.data() + L, prof.data() + L);
-        std::vector<i64> out(4 * ty * tx, 0);
-        septum_mt::dynamic_pool(threads, ty * tx, [&](std::atomic<i64>& next) {
-            const i64 most = tile * step + 2 * m;
-            std::vector<i64> C(L * most * most);
-            std::vector<double> D(2 * tile * tile * L), row(most), A(2 * L);
-            for (i64 t; (t = next.fetch_add(1)) < ty * tx;) {
-                const i64 i0 = (t / tx) * tile, j0 = (t % tx) * tile;
-                const i64 i1 = std::min(i0 + tile, py_), j1 = std::min(j0 + tile, qx);
-                const i64 r0 = i0 * step - m, c0 = j0 * step - m;
-                const i64 H = (i1 - i0) * step + 2 * m, W = (j1 - j0) * step + 2 * m;
-                i64 found = 0;
-                std::fill(D.begin(), D.end(), 0.0);
-                for (int g = 0; g < 2; ++g) {
-                    const i64 n_tile = M.fill(C.data(), g, px, r0, c0, L, H, W);
-                    found += n_tile;
-                    if (n_tile == 0) continue;
-                    for (i64 l = 0; l < L; ++l)
-                        for (i64 i = i0; i < i1; ++i) {
-                            const i64 r = i * step + o - r0;
-                            if (r + m >= H) continue;
-                            const i64* c = C.data() + (l * H + r) * W;
-                            for (i64 q = 0; q < W; ++q) row[q] = K.k[0] * static_cast<double>(c[q]);
-                            for (i64 a = 1; a <= m; ++a)
-                                for (i64 q = 0; q < W; ++q)
-                                    row[q] += K.k[a] * static_cast<double>(c[q - a * W] + c[q + a * W]);
-                            for (i64 j = j0; j < j1; ++j) {
-                                const i64 b = j * step + o - c0;
-                                if (b + m >= W) continue;
-                                double v = K.k[0] * row[b];
-                                for (i64 a = 1; a <= m; ++a) v += K.k[a] * (row[b - a] + row[b + a]);
-                                D[((g * tile + i - i0) * tile + j - j0) * L + l] = v;
-                            }
-                        }
-                }
-                if (found == 0) continue;
-                for (i64 i = i0; i < i1; ++i)
-                    for (i64 j = j0; j < j1; ++j) {
-                        if (i * step + o >= h || j * step + o >= w) continue;
-                        smooth(D.data() + ((i - i0) * tile + j - j0) * L, A.data());
-                        smooth(D.data() + ((tile + i - i0) * tile + j - j0) * L, A.data() + L);
-                        i64 nu = 0, nd = 0, nn = 0;
-                        for (i64 l = rad + ((((L - 1) / 2 - rad) % 2) + 2) % 2; l < L - rad; l += 2) {
-                            int v[2];
-                            for (int g = 0; g < 2; ++g) {
-                                const double *a = A.data() + g * L, *p = prof.data() + g * L;
-                                const double c = a[l], u = a[l - rad], d = a[l + rad];
-                                const double cu = c * p[l - rad] - u * p[l], cd = c * p[l + rad] - d * p[l];
-                                v[g] = (c > u && c > d && cu > 0.0 && cd > 0.0) ? 1 :
-                                       ((c < u && c < d && cu < 0.0 && cd < 0.0) ? -1 : 0);
-                            }
-                            if (v[0] * v[1] == -1) ++nn;
-                            else if (v[0] == 1 && v[1] == 1) ++nu;
-                            else if (v[0] == -1 && v[1] == -1) ++nd;
-                        }
-                        out[4 * t] += nu;
-                        out[4 * t + 1] += nd;
-                        out[4 * t + 2] += nn;
-                        out[4 * t + 3] += 2 * std::min(nu, nd);
-                    }
-            }
-        });
-        for (size_t i = 0; i < out.size(); ++i) sum[i % 4] += out[i];
-    }
-    return py::make_tuple(sum[0], sum[1], sum[2], sum[3]);
-}
-
 template <class T>
 static py::array_t<i32> pool(In<T> P, i64 b) {
     const i64 h = P.shape(0), w = P.shape(1), hb = (h + b - 1) / b, wb = (w + b - 1) / b;
@@ -532,7 +436,7 @@ PYBIND11_MODULE(_core, m) {
     m.def("rate_spectrum", &dual::rate_spectrum,
           nc("up"), nc("dn"), nc("no"), nc("keep"), py::arg("beta"),
           py::arg("rates"), py::arg("scale"), py::arg("save"), py::arg("threads"));
-    m.def("depth_votes", &depth_votes, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
+    m.def("depth_votes", &frontier3d::depth_votes_stream, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
           nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"));
     m.def("deal", &deal, nc("gene"), nc("Wq"), nc("start"), py::arg("nx"), py::arg("ny"), nc("order"));
@@ -547,6 +451,10 @@ PYBIND11_MODULE(_core, m) {
     m.def("climb", [](In<i64> at_, int which, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
                       double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
                       In<double> k, In<double> kz, double dz, i64 tile, i64 /*room*/, int threads) {
+              if (L > 1) {
+                  frontier3d::climb_stream(at_, which, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, threads);
+                  return;
+              }
               const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
               const Kernel K = kernel(k, kz);
               In<i64> empty_extra(static_cast<py::ssize_t>(0));
@@ -557,6 +465,10 @@ PYBIND11_MODULE(_core, m) {
     m.def("climb_pair", [](In<i64> at_, In<i64> extra_, int which, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
                            double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
                            In<double> k, In<double> kz, double dz, i64 tile, int threads) {
+              if (L > 1) {
+                  frontier3d::climb_pair_stream(at_, extra_, which, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, threads);
+                  return;
+              }
               const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
               const Kernel K = kernel(k, kz);
               accel::climb_forest(at_, extra_, which, M, K, blur, px, h, w, L, dz, tile, threads);
@@ -578,5 +490,26 @@ PYBIND11_MODULE(_core, m) {
     m.def("first_unique_xy", &accel::first_unique_xy, nc("X"), nc("Y"));
     m.def("fast_occupancy_xy", &accel::fast_occupancy_xy, nc("X"), nc("Y"), py::arg("side"), py::arg("tags"), py::arg("threads"));
     m.def("axis_connected", &accel::axis_connected, nc("values"), py::arg("room"));
+    py::class_<volcut::Tape, volcut::Surface>(m, "VolumeTape")
+        .def_readonly("planes", &volcut::Tape::z)
+        .def_readonly("height", &volcut::Tape::h)
+        .def_readonly("width", &volcut::Tape::w)
+        .def_readonly("top", &volcut::Tape::top)
+        .def_property_readonly("size", &volcut::Tape::size)
+        .def("ledger", &volcut::Tape::ledger)
+        .def("keys", [](const volcut::Tape& x) { return volcut::to_array(x.key); })
+        .def("events", [](const volcut::Tape& x) {
+            return py::make_tuple(volcut::to_array(x.up), volcut::to_array(x.dn), volcut::to_array(x.no));
+        })
+        .def("cut", &volcut::cut)
+        .def("compete", &volcut::compete);
+    py::class_<volcut::Reduced>(m, "VolumeReduced")
+        .def(py::init<volcut::Surface, volcut::I>())
+        .def_readonly("pooled", &volcut::Reduced::pooled)
+        .def("refine", &volcut::refine);
+    m.def("volume_sample", &volcut::sample, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
+          py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
+          nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"),
+          py::arg("pool"), py::arg("projected"));
     m.def("distinct", &distinct, nc("at"));
 }

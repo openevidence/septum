@@ -59,6 +59,7 @@ def test_cli_exit_codes_and_outputs(tmp_path: Path):
     assert (out_dir / "summary.json").is_file()
     assert (out_dir / "cell_polygons.geojson").is_file()
     summary = json.loads((out_dir / "summary.json").read_text())
-    assert summary["version"] == "0.16.0"
+    import septum
+    assert summary["version"] == septum.__version__
     assert summary["n_transcripts"] == len(x)
     assert summary["n_cells"] >= 3

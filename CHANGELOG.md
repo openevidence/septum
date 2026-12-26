@@ -2,6 +2,16 @@
 
 All notable changes to SEPTUM are documented here.
 
+## 0.17.0 (2026-12-26)
+
+### Native 3D volumetric tissue detection, active-plane `O(mz)` streaming, uncapped 3D layers, and hierarchical 3D nearest search
+- **Native 3D `(z, r, c)` volumetric 6-face tissue mask (`src/septum/volume_cut.hpp`):** Replaces the 2D projected tissue mask on 3D volumes with an exact sparse ordered 3D lattice, 6-face signed-imbalance push-relabel with `6b + 1` forcing bound and exact 128-bit primal/dual verification, `2x2x2` pooling, and `3x3x3` fine refinement (`L = 1` reduces bit-identically to 2D). Eliminates **2,969 pure-noise cells down to 0** (`80,000 -> 0` assigned noise transcripts) on 40 µm-separated vertical occlusion overlays while running **1.34x faster (0.94 to 0.70 s)** with **5.08x lower RAM (394.4 to 77.7 MB)**.
+- **Active-plane `O(mz)` ring-buffer streaming & removal of `MAX_LAYERS = 256` (`src/septum/frontier_3d.hpp`):** Streams 3D `depth_votes`, 3D `climb`/`climb_pair`, and 3D sampling across a rolling buffer of `min(L, 2*mz + 1)` planes instead of full `L x H x W` slabs, removing the arbitrary `MAX_LAYERS = 256` cap (`0` new empirical constants; open cliffs remain 9: 4 core + 5 stain). Lifts 5x5x64 tall 3D stack (640k tx) stain-free 1:1 F1 from 0.0005 (collapsed 2D) to **0.9957 (430 active layers)** at **175.0 MB RAM (-26.9%)**, and scales deep 3D guided (`5x5x64`) to **633 active layers at 183.4 MB RAM (-26.7%)**.
+- **Exact hierarchical bounding-box quadtree 3D nearest-nucleus search (`src/septum/field_accel.hpp`):** Uses exact coordinate-bounded bottom-up boxes with exterior column/row strip certificates for 3D nearest/nearest_joint queries while retaining parallel flat 2D cell-box indexing for zero-overhead 2D prior runs.
+- **Derived memory-ratio sparse 2D layout (`n_sites > 4 * n`):** Automatically selects sparse bit-exact `VolumeTape` on sparse empty-glass plates (**2.09x faster** `0.37 -> 0.18 s`, **2.34x lower RAM** `142.6 -> 61.0 MB` on 30k diagonal band; **1.14x–1.33x faster & 6%–37% lower RAM** on Xenium stain-free ROIs) while keeping dense 3M–4M CosMx stain-free 1.01x–1.02x faster at 0.0% RAM delta.
+- **100% bit-exact 2D parity & zero false calls across all 2D & 3D nulls:** Identical `cell_id`, `posterior`, and non-timing diagnostics vs. 0.16.0 across all 12 Open-6 runs with zero SciPy loaded on `segment()`, 0 false calls on all 5 official null classes + 0/54 full-density blurred real tissues + 0/18 fake-prior blurred tissues + 0 on 3D uniform (40k/400k) and 3D 3x depth ramps + 1.0000 3D row-shuffle ARI.
+- **Honest tradeoffs vs. 0.16.0:** Solving uncapped 430- and 633-layer 3D stacks takes more wall time than 0.16.0's capped 1- and 224-layer runs (`0.72 -> 2.58 s` SF; `1.30 -> 2.87 s` guided) while cutting peak RAM by 26%–27%; dense CosMx prior runs show tiny `+0.01–0.05 s` (`0.98x–0.99x`) runtime variance with `0.0%` RAM change.
+
 ## 0.16.0 (2026-12-26)
 
 ### Bit-exact CPU engine acceleration, zero-SciPy `segment()`, and tiled 3D `passes()`
