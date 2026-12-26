@@ -54,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prior-col", default=None)
     ap.add_argument("--no-prior", action="store_true", help="Ignore any prior nuclear column and run stain-free.")
     ap.add_argument("--weight-col", default=None)
-    ap.add_argument("--backend", choices=["auto", "cpu", "cuda", "reference"], default="auto")
+    ap.add_argument("--backend", choices=["auto", "cpu", "reference"], default="auto")
     ap.add_argument("-t", "--threads", type=int, default=1)
     ap.add_argument("--anndata", action="store_true", help="Write cells.h5ad AnnData count matrix.")
     ap.add_argument("--polygons", action="store_true", help="Write cell_polygons.geojson.")

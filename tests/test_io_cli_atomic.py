@@ -13,7 +13,7 @@ from conftest import make_two_type_fixture
 
 
 def test_count_matrix_and_geojson_atomic_and_symlink_refusal(tmp_path: Path):
-    x, y, g, pr, _, G = make_two_type_fixture(seed=55, n_cells=6, tx_per_cell=60, G=16)
+    x, y, g, pr, _, G = make_two_type_fixture(seed=55, n_cells=25, tx_per_cell=60, G=16)
     gnames = [f"G{i}" for i in range(G)]
     r = septum.segment(x, y, g, prior_cell_id=pr, gene_names=gnames, compute_polygons=True, backend="cpu")
     X, uc = r.to_count_matrix(g, n_genes=G)
@@ -45,7 +45,7 @@ def test_cli_exit_codes_and_outputs(tmp_path: Path):
     # Valid CSV -> exit 0 (if pyarrow & pandas available)
     pytest.importorskip("pandas")
     pytest.importorskip("pyarrow")
-    x, y, g, pr, _, G = make_two_type_fixture(seed=56, n_cells=4, tx_per_cell=50, G=12)
+    x, y, g, pr, _, G = make_two_type_fixture(seed=56, n_cells=25, tx_per_cell=50, G=12)
     csv_p = tmp_path / "tx.csv"
     lines = ["x,y,gene,prior_cell_id"]
     for xi, yi, gi, pi in zip(x, y, g, pr):
@@ -59,6 +59,6 @@ def test_cli_exit_codes_and_outputs(tmp_path: Path):
     assert (out_dir / "summary.json").is_file()
     assert (out_dir / "cell_polygons.geojson").is_file()
     summary = json.loads((out_dir / "summary.json").read_text())
-    assert summary["version"] == "0.13.0"
+    assert summary["version"] == "0.15.0"
     assert summary["n_transcripts"] == len(x)
     assert summary["n_cells"] >= 3

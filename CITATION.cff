@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use SEPTUM, please cite it as below."
 title: "SEPTUM: Zero-tuning spatial transcript-to-cell segmentation"
 type: software
-version: "0.13.0"
+version: "0.15.0"
 date-released: "2026-12-25"
 license: Apache-2.0
 repository-code: "https://github.com/openevidence/septum"

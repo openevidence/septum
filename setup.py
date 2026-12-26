@@ -44,9 +44,6 @@ _EXT_SPECS = (
         "src/septum/_core.cpp",
         [
             "src/septum/team.hpp",
-            "src/septum/retained.hpp",
-            "src/septum/round_graph.hpp",
-            "src/septum/rows.hpp",
         ],
     ),
     (

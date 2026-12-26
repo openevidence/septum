@@ -116,13 +116,13 @@ def test_segment_enforces_single_blas_thread_in_worker_after_main(monkeypatch):
     septum.segment(x, y, g, prior_cell_id=pr, backend="cpu", n_threads=2)
 
     observed: list[list[tuple[str, int]]] = []
-    orig_single = septum._segment_single
+    orig_single = septum.segment_field
 
     def _spy(*args, **kwargs):
         observed.append(_blas_guard.current_blas_threads())
         return orig_single(*args, **kwargs)
 
-    monkeypatch.setattr(septum, "_segment_single", _spy)
+    monkeypatch.setattr(septum, "segment_field", _spy)
     before = _blas_guard.current_blas_threads()
     with ThreadPoolExecutor(max_workers=2) as pool:
         f1 = pool.submit(septum.segment, x, y, g, prior_cell_id=pr, backend="cpu", n_threads=2)
@@ -292,47 +292,6 @@ def test_uint64_overflow_raises_accurate_value_error():
     pr_over = np.array([0, 1, np.uint64(2**63 + 7)], dtype=np.uint64)
     with pytest.raises(ValueError, match="signed int64"):
         septum.segment(x, y, g_ok, prior_cell_id=pr_over)
-
-
-def test_round_graph_small_cells_readonly_distances_and_sparse_csr_validation():
-    from septum import _core
-
-    n = 12
-    pts = np.column_stack([np.linspace(0.0, 11.0, n), np.zeros(n)]).astype(np.float64)
-    nn = np.tile(np.arange(4, dtype=np.int32), (n, 1))
-    dist = np.abs(pts[:, 0:1] - pts[nn, 0]).astype(np.float64)
-    dist_copy = dist.copy()
-    ws = np.ones(n, dtype=np.float64)
-    pr = np.zeros(n, dtype=np.int32)
-    gs = (np.arange(n, dtype=np.int32) % 4)
-    # 1. Small tile with cells=2 < candidates=6 must succeed AND leave caller dist untouched by default
-    rg = _core.RoundGraph(pts, nn, dist, ws, pr, gs, 2.0, 6, 2, 4, 2)
-    assert np.array_equal(dist, dist_copy), "RoundGraph mutated caller distances without consume_distances=True"
-    assert rg.adjacent(2).shape == (n, 2)
-
-    # 2. Unsorted CSR indices on !dense path (cells > n * k_cand / genes) must raise!
-    # Choose cells=100, genes=10, n=12, k=4 -> cells=100 > 12*4/10=4 -> forces !dense CSR lookup path!
-    rg_sp = _core.RoundGraph(pts, nn, dist, ws, pr, np.arange(n, dtype=np.int32) % 10, 2.0, 4, 100, 10, 1)
-    cand = np.zeros((n, 4), dtype=np.int32)
-    pprev = np.zeros((n, 4), dtype=np.float64)
-    indptr = np.zeros(101, dtype=np.int32)
-    indptr[1:] = 2
-    # Deliberately unsorted indices [3, 1] for cell 0
-    bad_indices = np.array([3, 1], dtype=np.int32)
-    bad_data = np.array([1.0, 1.0], dtype=np.float64)
-    z100 = np.ones(100, dtype=np.float64)
-    g10 = (np.arange(n, dtype=np.int32) % 10)
-    with pytest.raises(ValueError, match="not canonical CSR"):
-        rg_sp.logits(
-            pts, g10, ws, pr, np.ones(n), cand, np.zeros((n, 4)), pprev,
-            np.zeros((n, 4)), np.zeros(n), False, np.ones(100, dtype=bool),
-            np.zeros((100, 2)), np.tile(np.eye(2), (100, 1, 1)), np.zeros(100), 0.0,
-            indptr, bad_indices, bad_data, z100, z100, z100, z100,
-            np.ones((100, 1)), np.full((1, 10), 0.1), np.ones(10), np.ones(10), np.full(10, 0.1),
-            10.0, True, z100, z100, z100, z100,
-            0.0, 0.0, 0.0, np.ones(n), 1.0, np.zeros(n), 0.0, np.full(10, 0.1), np.ones(10),
-            1.0, 1.0, 1,
-        )
 
 
 def test_locate_stain_docstring_and_zero_lingering_threads():

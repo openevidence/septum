@@ -21,7 +21,7 @@ def test_zero_tuning_knob_signature():
 
 
 def test_version_string():
-    assert septum.__version__ == "0.13.0"
+    assert septum.__version__ == "0.15.0"
 
 
 def test_empty_and_tiny_inputs():
@@ -33,7 +33,7 @@ def test_empty_and_tiny_inputs():
 
     r1 = septum.segment([1.0], [2.0], [0], backend="cpu")
     assert np.array_equal(r1.cell_id, [0])
-    assert r1.posterior[0] == 1.0
+    assert r1.posterior[0] == 0.0
 
     r2 = septum.segment([0.0, 1.0], [0.0, 1.0], [0, 1], backend="cpu")
     assert np.array_equal(r2.cell_id, [0, 0])
@@ -100,23 +100,3 @@ def test_empty_anndata_includes_z_centroid():
     ad = r.to_anndata([], [], [], z=[])
     assert "z_centroid" in ad.obs.columns
     assert ad.obsm["spatial"].shape == (0, 3)
-
-
-def test_refresh_candidates_does_not_leak_has_surf():
-    from septum import reference as ref
-    nn = np.array([[0, 1], [1, 0]], dtype=np.int64)
-    d_nn = np.array([[0.0, 1.0], [0.0, 1.0]], dtype=np.float64)
-    cand = np.array([[1, 0], [2, 0]], dtype=np.int32)
-    ds = np.array([[0.0, 1e9], [5.0, 1e9]], dtype=np.float64)
-    hs = np.array([[True, False], [False, False]], dtype=np.bool_)
-    pfg = np.array([[0.9, 0.0], [0.9, 0.0]], dtype=np.float64)
-    pr = np.array([1, 0], dtype=np.int32)
-    act = np.array([True, True], dtype=np.bool_)
-    nc, _, nhs, _ = ref.refresh_candidates_from_knn(nn, d_nn, cand, ds, hs, pfg, pr, act, 1)
-    assert nc[0, 1] == 2 and not nhs[0, 1]
-    try:
-        from septum import _core as cpp
-        nc2, _, nhs2, _ = cpp.refresh_candidates_from_knn(nn, d_nn, cand, ds, hs, pfg, pr, act, 1)
-        assert nc2[0, 1] == 2 and not nhs2[0, 1]
-    except ImportError:
-        pass

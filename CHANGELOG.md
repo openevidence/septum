@@ -2,6 +2,33 @@
 
 All notable changes to SEPTUM are documented here.
 
+## 0.15.0 (2026-12-26)
+
+### Architecture rebuild: split-gene contour voting, exact max-flow tissue detection, and steepest-ascent density hills
+- **Unified C++20 spatial-field core (`src/septum/_core.cpp`, `src/septum/solver.py`, pure-NumPy twin `src/septum/reference.py`):** Replaces the legacy 11,800-line multi-stage solver (-5,818 net LOC in `src/`) with tile-streamed 64-bit integer deposition, co-occurrence-balanced split-gene contour-tangential voting (`deal` / `by_place` / `vote_map`), exact push-relabel s-t maximum flow (`region_cut`, using the 2D square-lattice self-avoiding-walk connective constant `mu = 2.63815853`), standing-apart hill-pass validation (`passes`), and steepest-ascent hill climbing (`climb`), cutting open empirical cliff constants from **29 to 9** (4 core solver including `RING = 3`, plus 5 preserved stain-registration constants).
+- **Major stain-free & prior-guided accuracy gains (live paired full Open-6, 10.61M transcripts):**
+  - Stain-free 6-dataset mean 1:1 cytoplasm F1 jumps from 0.3378 to **0.4353 (+9.75 pp)**, beating blind Baysor 0.9.0 (0.3796 / 0.3943), with CosMx lung 6 rising 4.35x (0.0743 to 0.3235), CosMx lung 12 rising 2.12x (0.1964 to 0.4171), CosMx lung 9 rising +9.25 pp (0.3020 to 0.3945), mean stain-free foreground ARI jumping 11.2x (0.0454 to 0.5070), and median stain-free IoU rising +5.82 pp (0.3225 to 0.3807).
+  - Prior-guided 6-dataset mean 1:1 cytoplasm F1 rises +2.94 pp (0.6862 to 0.7155, median 0.6650 to 0.6711), led by Xenium kidney cancer (0.7910 to 0.9353, +14.43 pp) and Xenium healthy kidney (0.6773 to 0.7349, +5.76 pp), with mean prior foreground ARI rising 3.0x (0.1049 to 0.3117) and mean both-assigned ARI rising +0.36 pp (0.9037 to 0.9073).
+- **4.8x–12.2x faster CPU segmentation & up to 74.2% lower peak RAM (8 threads, 3x paired AB/BA, fresh OS subprocesses):**
+  - 3.27M CosMx lung 12 stain-free: 93.60 to 8.05 s (**11.63x faster**), peak RSS 1048.1 to 935.2 MB (-10.8%).
+  - 2.99M CosMx lung 9 stain-free: 78.38 to 6.44 s (**12.17x faster**), peak RSS 1178.4 to 870.3 MB (-26.1%).
+  - 4.03M CosMx lung 6 stain-free: 64.96 to 9.45 s (**6.87x faster**), peak RSS 1378.0 to 1118.1 MB (-18.9%).
+  - 3.27M CosMx lung 12 prior: 38.14 to 7.96 s (**4.79x faster**), peak RSS 1131.4 to 932.2 MB (-17.6%).
+  - 1.15M CosMx lung 12 FOV 1 prior: 12.87 to 2.63 s (**4.89x faster**), peak RSS 1739.3 to 448.8 MB (-74.2%).
+  - Xenium lung cancer SF / prior: 4.70 to 0.47 s (**9.91x**) / 2.67 to 0.41 s (**6.55x**); Xenium healthy kidney SF / prior: 1.70 to 0.24 s (**7.22x**) / 1.45 to 0.20 s (**7.33x**).
+  - Full 10.61M-transcript Open-6 evaluation wall time drops from 518.85 s to 202.65 s (**2.56x** end-to-end).
+- **Deep/large cells, exclusive small panels (1–16 genes), and full numerical hardening:**
+  - Rescues deep (1,500–3,000 tx/cell) and large (R = 25 µm) cells in 2D and 3D via standing-apart hill-pass validation (`passes`) and exclusive low-plex panels (down to 1 gene, including spatially segregated single-marker compartments with ambient leakage) via cross-fitted co-occurrence gene dealing + cross-half self-dominated promotion + duplicate-preserving spatial splitting (`deal` / `by_place`).
+  - Hardened with 64-bit integer tile accumulators (ASan + UBSan clean on 550k co-localized pileup, 2.1M-node `region_cut` graph, and cross-cut `by_place`), `float64` pre-scaling across 1e-40..1e+37, convergent 2D occupied-area spacing immune to 1e16 stray coordinates and 2.5 cm sparse ambient halos around 200 µm tissue cores, 3D axial closing (`MAX_LAYERS = 256`, immune to z = 80,000 outliers), narrow-strip termination (4000 x 20 µm) and outlier-closed zero-constant 2D collinearity rejection (`std_perp <= std_para / n`), strictly monotone guided nuclear posteriors (`posterior == 1.0` inside live nuclei), dead-nucleus pre-masking, exact dimensionless pixel posterior scaling, and full Visium HD `weights` support.
+- **All 5 null classes at zero false calls:** 0/5 official Open-6 nulls, 0/8,000,000 across 5 seeds of 1.6M uniform Poisson, 0/54 full-density blurred real tissues (15/30/60 µm, zero subsampling; down from 1/54 in 0.13.0) and 0/18 full-density blurred real tissues with fake nuclear priors, 0 on 3x depth ramps (SF & fake prior), 1.0 shuffle ARI, 0.0 5-seed flip rate, and 0 `libomp`/`libgomp` links on Linux and macOS.
+- **Preserved modules:** Blind 2D stain registration (`locate_stain` / `relabel_stain` in `stainmap.py` and `_stain.cpp`), `team.hpp`, `_blas_guard.py`, `io.py`, `result.py`, and `cli.py` remain intact (`backend="cuda"` is removed in 0.15.0 because the rebuilt CPU engine segments 3.3M transcripts in ~8 s on 8 CPU cores).
+
+### Honest tradeoffs vs. 0.13.0
+- Because stain-free mode assigns nearly all transcripts inside accepted tissue (99.3%–100.0% vs. 12.2%–92.7% in 0.13.0) rather than leaving ambiguous cells unassigned, stain-free control-probe unassigned fraction drops (0.6388 to 0.0034, prior 0.3416 to 0.1849) and raw stain-free mean MECR rises (0.0583 to 0.0958, prior median 0.0655 to 0.0768, prior hybrid 0.3583 to 0.4068).
+- Individual per-dataset dips: Xenium kidney cancer stain-free F1 (0.5814 to 0.5747, -0.67 pp), CosMx lung 6 prior F1 (0.7087 to 0.6874, -2.13 pp), Xenium lung cancer prior F1 (0.6425 to 0.6302, -1.23 pp), and prior 1:m median F1 (0.6775 to 0.6714, -0.61 pp).
+- Non-cellular cell-sized patterns with sharp empty space or high contrast (80 µm isolated noise islands separated by empty space, and 50/70 µm 20:1 sharp density checkerboards) are called as cells by the standing-apart hill-pass rule.
+- Tiny synthetic fixtures with fewer than 16 cells (`POPULATION = 16`) return 0 cells by design.
+
 ## 0.13.0 (2026-12-25)
 
 ### Performance, host memory, portability, and concurrency

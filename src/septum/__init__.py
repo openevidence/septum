@@ -8,11 +8,10 @@ import numpy as np
 from ._blas_guard import single_thread_blas
 from .io import load_transcripts
 from .result import SegmentationResult, _cell_polygons_geojson
-from .solver import _VALID_BACKENDS, _segment_single
+from .solver import segment_field
 from .stainmap import locate_stain, relabel_stain
-from .tiling import TILE_TRIGGER_N, segment_tiled
 
-__version__ = "0.13.0"
+__version__ = "0.15.0"
 __all__ = [
     "__version__",
     "SegmentationResult",
@@ -21,6 +20,8 @@ __all__ = [
     "relabel_stain",
     "segment",
 ]
+
+_VALID_BACKENDS = {"auto", "cpu", "reference"}
 
 
 def segment(
@@ -45,7 +46,7 @@ def segment(
         1D non-negative integer array of gene indices, shape ``(N,)``.
     z:
         Optional 1D finite float array of axial coordinates, shape ``(N,)``.
-        When omitted or constant, inference runs in 2D.
+        Depth is activated automatically when cells stack vertically across z.
     prior_cell_id:
         Optional 1D non-negative integer array of nuclear or stain prior labels
         (``0`` = unassigned, ``> 0`` = prior cell ID). When omitted or all zeros,
@@ -54,104 +55,81 @@ def segment(
         Optional 1D strictly positive float array of per-entry counts/weights
         (e.g., UMI counts for 2-micron binned Visium HD).
     backend:
-        Execution backend selector: ``"auto"``, ``"cpu"``, ``"cuda"``, or
-        ``"reference"``.
+        Execution backend selector: ``"auto"``, ``"cpu"``, or ``"reference"``.
     n_threads:
         Number of CPU worker threads (``>= 1``). CPU results are bit-identical
-        across thread counts on the same machine and BLAS setting.
+        across thread counts.
     gene_names:
-        Optional metadata labels attached to :class:`SegmentationResult`.
+        Optional sequence of gene names indexed by ``gene_id`` for AnnData export.
     compute_polygons:
-        When ``True``, build 2D GeoJSON boundary polygons for each segmented cell.
-
-    Returns
-    -------
-    SegmentationResult
-        Contains ``cell_id`` (``int64[N]``, ``0`` = background), ``posterior``
-        (``float64[N]`` in ``[0, 1]``), ``diagnostics``, and optional ``polygons``.
+        If True, compute deterministic 2D GeoJSON cell boundary polygons.
     """
     if backend not in _VALID_BACKENDS:
-        raise ValueError(f"Unsupported backend '{backend}'; choose from {_VALID_BACKENDS}.")
+        raise ValueError(f"Unsupported backend {backend!r}; expected one of {sorted(_VALID_BACKENDS)}")
     if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or int(n_threads) < 1:
-        raise ValueError("n_threads must be a positive integer.")
+        raise ValueError(f"n_threads must be a positive integer, got {n_threads!r}")
 
     x_arr = np.asarray(x, dtype=np.float64)
     y_arr = np.asarray(y, dtype=np.float64)
-    g_raw = np.asarray(gene_id)
-    if x_arr.ndim != 1 or y_arr.ndim != 1 or g_raw.ndim != 1:
-        raise ValueError("x, y, and gene_id must be 1D arrays.")
-    n = x_arr.shape[0]
-    if y_arr.shape[0] != n or g_raw.shape[0] != n:
-        raise ValueError("x, y, and gene_id must have identical lengths.")
+    if x_arr.ndim != 1 or y_arr.ndim != 1 or x_arr.shape != y_arr.shape:
+        raise ValueError("x and y must be 1D arrays of equal length.")
     if not (np.all(np.isfinite(x_arr)) and np.all(np.isfinite(y_arr))):
         raise ValueError("x and y must contain only finite values.")
-    tiled = n > TILE_TRIGGER_N and backend != "reference"
-    if n > 0:
-        if not np.issubdtype(g_raw.dtype, np.integer):
-            raise ValueError("gene_id must have an integer dtype.")
+    n = int(x_arr.size)
+
+    g_raw = np.asarray(gene_id)
+    if g_raw.ndim != 1 or g_raw.shape != (n,):
+        raise ValueError("gene_id must be a 1D array of the same length as x.")
+    if n == 0:
+        g_arr = np.empty(0, dtype=np.int64)
+    else:
+        if g_raw.dtype.kind not in ("i", "u"):
+            raise ValueError("gene_id must be an integer array.")
+        if g_raw.dtype.kind == "u" and int(g_raw.max()) > np.iinfo(np.int64).max:
+            raise ValueError("gene_id values must fit in signed int64.")
         if int(g_raw.min()) < 0:
             raise ValueError("gene_id must be non-negative.")
-        if int(g_raw.max()) > np.iinfo(np.int64).max:
-            raise ValueError("gene_id values must fit in signed int64.")
-        g_arr = g_raw if tiled else g_raw.astype(np.int64, copy=False)
-    else:
-        g_arr = np.empty(0, dtype=np.int64)
+        g_arr = g_raw.astype(np.int64, copy=False)
 
+    z_arr = None
     if z is not None:
         z_arr = np.asarray(z, dtype=np.float64)
-        if z_arr.ndim != 1 or z_arr.shape[0] != n:
-            raise ValueError("z must be a 1D array matching the length of x.")
-        if not np.all(np.isfinite(z_arr)):
-            raise ValueError("z must contain only finite values.")
-    else:
-        z_arr = None
+        if z_arr.ndim != 1 or z_arr.shape != (n,) or not np.all(np.isfinite(z_arr)):
+            raise ValueError("z must be a 1D finite float array of the same length as x.")
 
+    pr_arr = None
     if prior_cell_id is not None:
         pr_raw = np.asarray(prior_cell_id)
-        if pr_raw.ndim != 1 or pr_raw.shape[0] != n:
-            raise ValueError("prior_cell_id must be a 1D array matching the length of x.")
-        if n > 0:
-            if not np.issubdtype(pr_raw.dtype, np.integer):
-                raise ValueError("prior_cell_id must have an integer dtype.")
+        if pr_raw.ndim != 1 or pr_raw.shape != (n,):
+            raise ValueError("prior_cell_id must be a 1D array of the same length as x.")
+        if n == 0:
+            pr_arr = np.empty(0, dtype=np.int64)
+        else:
+            if pr_raw.dtype.kind not in ("i", "u"):
+                raise ValueError("prior_cell_id must be a non-negative integer array.")
+            if pr_raw.dtype.kind == "u" and int(pr_raw.max()) > np.iinfo(np.int64).max:
+                raise ValueError("prior_cell_id values must fit in signed int64.")
             if int(pr_raw.min()) < 0:
                 raise ValueError("prior_cell_id must be non-negative.")
-            if int(pr_raw.max()) > np.iinfo(np.int64).max:
-                raise ValueError("prior_cell_id values must fit in signed int64.")
             pr_arr = pr_raw.astype(np.int64, copy=False)
-        else:
-            pr_arr = np.empty(0, dtype=np.int64)
-    else:
-        pr_arr = None
 
+    w_arr = None
     if weights is not None:
         w_arr = np.asarray(weights, dtype=np.float64)
-        if w_arr.ndim != 1 or w_arr.shape[0] != n:
-            raise ValueError("weights must be a 1D array matching the length of x.")
-        if not np.all(np.isfinite(w_arr)):
-            raise ValueError("weights must contain only finite values.")
-        if np.any(w_arr <= 0.0):
-            raise ValueError("weights must be strictly positive.")
-    else:
-        # Materialize weights per tile on large runs rather than allocating N float64s up front.
-        w_arr = np.broadcast_to(np.float64(1.0), (n,)) if tiled else np.ones(n, dtype=np.float64)
+        if w_arr.ndim != 1 or w_arr.shape != (n,) or not np.all(np.isfinite(w_arr)) or (n > 0 and float(w_arr.min()) <= 0.0):
+            raise ValueError("weights must be a 1D strictly positive finite array.")
 
-    if gene_names is not None:
-        gnames_tup = tuple(str(g) for g in gene_names)
-        if n > 0 and int(g_arr.max()) >= len(gnames_tup):
-            raise ValueError("gene_id contains an index >= len(gene_names).")
-    else:
-        gnames_tup = None
+    gnames_tup = tuple(str(s) for s in gene_names) if gene_names is not None else None
+    if gnames_tup is not None and n > 0 and int(g_arr.max()) >= len(gnames_tup):
+        raise ValueError("gene_id contains an index >= len(gene_names).")
 
-    nt = int(n_threads)
     with single_thread_blas():
         if n == 0:
             cid = np.empty(0, dtype=np.int64)
             post = np.empty(0, dtype=np.float64)
-            diag = {"n_tx": 0, "n_cells": 0, "backend": backend, "converged": True, "nan_count": 0}
-        elif tiled:
-            cid, post, diag = segment_tiled(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, backend, nt)
+            diag = {"n_tx": 0, "n_cells": 0, "dim": 2, "backend": ("reference" if backend == "reference" else "cpu"), "converged": True, "nan_count": 0}
         else:
-            cid, post, diag = _segment_single(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, backend, nt)
+            cid, post, diag = segment_field(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, int(n_threads), backend=backend)
 
     polys = _cell_polygons_geojson(x_arr, y_arr, cid) if compute_polygons else None
     return SegmentationResult(
