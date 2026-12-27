@@ -79,7 +79,8 @@ def test_v0150_c1_single_z_80000_outlier_no_bad_alloc():
     x, y, g, yt, _ = _make_cells(8, 8, spacing=18.0, sigma=2.5, m_tx=100, seed=5)
     z = rng.uniform(0.0, 20.0, x.size)
     z[-1] = 80_000.0
-    r = septum.segment(x, y, g, z=z, n_threads=4)
+    with pytest.warns(UserWarning, match="falling back to 2D"):
+        r = septum.segment(x, y, g, z=z, n_threads=4)
     assert float(adjusted_rand_score(yt, r.cell_id)) > 0.85
 
 

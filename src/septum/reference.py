@@ -476,6 +476,50 @@ def climb(at, which, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz
         at[i] = l * hw + r * w + c
 
 
+def climb_rims(at, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, threads):
+    """Climb, and tell the density under every molecule and, hill by hill, how many molecules stand where the next pixel
+    leads to another top, and the density there summed over them."""
+    m = int(k.size) - 1
+    C, _ = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, 2, px, -m, -m, L, h + 2 * m, w + 2 * m)
+    S = _blur(C, k, kz)[:, m:m + h, m:m + w].reshape(-1)
+    level = S[at].astype(np.float32)
+    top = np.arange(L * h * w, dtype=np.int64)
+    climb(top, 2, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, 0, threads)
+    here = np.zeros(top.size, dtype=np.int64)
+    np.add.at(here, at, Wq if Wq.size == X.size else 1)
+    at[:] = top[at]
+    p = np.nonzero(here)[0]
+    lay, row, col = p // (h * w), (p % (h * w)) // w, p % w
+    out = []
+    for ok, step in ((col > 0, -1), (col + 1 < w, 1), (row > 0, -w), (row + 1 < h, w), (lay > 0, -h * w), (lay + 1 < L, h * w)):
+        a = p[ok]
+        a = a[top[a] != top[a + step]]
+        out.append((top[a], here[a].astype(np.float64), here[a] * 0.5 * (S[a] + S[a + step])))
+    return level, *(np.concatenate(v) for v in zip(*out))
+
+
+def next_nearest(X, Y, Z, nuc, live, besides, start, nx, ny, threads):
+    """The nearest nucleus besides a given one, and the squared distance to it."""
+    from scipy.spatial import cKDTree
+
+    n = int(X.size)
+    d2 = np.full(n, np.inf, dtype=np.float32)
+    who = np.full(n, -1, dtype=np.int32)
+    pts = np.column_stack([X, Y, Z] if Z.size == n else [X, Y]).astype(np.float64)
+    best = np.full(n, np.inf)
+    for q in np.unique(nuc[nuc >= 0]):
+        ask = np.nonzero(live & (besides >= 0) & (besides != q))[0]
+        if ask.size:
+            own = pts[nuc == q]
+            d = ((pts[ask] - own[cKDTree(own).query(pts[ask])[1]]) ** 2).sum(1)
+            new = d < best[ask]
+            best[ask[new]] = d[new]
+            who[ask[new]] = q
+    seen = who >= 0
+    d2[seen] = best[seen].astype(np.float32)
+    return d2, who
+
+
 def nearest(X, Y, Z, nuc, live, start, side, nx, ny, other, threads):
     from scipy.spatial import cKDTree
 
@@ -715,3 +759,7 @@ def label_2d(mask):
                 if cc + 1 < w and m[cr, cc + 1] and lbl[cr, cc + 1] == 0:
                     lbl[cr, cc + 1] = cnt; q.append((cr, cc + 1))
     return lbl, cnt
+
+
+def trim_heap():
+    return None

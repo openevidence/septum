@@ -467,6 +467,18 @@ PYBIND11_MODULE(_core, m) {
           }, nc("at"), py::arg("which"), nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
           nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("room"), py::arg("threads"));
+    m.def("climb_rims", [](In<i64> at_, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
+                           double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
+                           In<double> k, In<double> kz, double dz, i64 tile, int threads) {
+              const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
+              if (k.size() < 1 || kz.size() < 1) throw std::invalid_argument("empty climb_rims kernel");
+              const Kernel K = kernel(k, kz);
+              return accel::climb_rims(at_, M, K, blur, px, h, w, L, dz, tile, threads);
+          }, nc("at"), nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
+          py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
+          nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("threads"));
+    m.def("next_nearest", &accel::next_nearest, nc("X"), nc("Y"), nc("Z"), nc("nuc"), nc("live"), nc("besides"),
+          nc("start"), py::arg("nx"), py::arg("ny"), py::arg("threads"));
     m.def("climb_pair", [](In<i64> at_, In<i64> extra_, int which, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
                            double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
                            In<double> k, In<double> kz, double dz, i64 tile, int threads) {
@@ -496,6 +508,7 @@ PYBIND11_MODULE(_core, m) {
     m.def("fast_occupancy_xy", &accel::fast_occupancy_xy, nc("X"), nc("Y"), py::arg("side"), py::arg("tags"), py::arg("threads"));
     m.def("axis_connected", &accel::axis_connected, nc("values"), py::arg("room"));
     m.def("nuclear_bridge_half", &accel::nuclear_bridge_half, nc("cx"), nc("cy"), nc("cz"), nc("rms"), py::arg("threads"));
+    m.def("trim_heap", &accel::trim_heap);
     m.def("label_2d", &accel::label_2d, nc("mask"));
     py::class_<volcut::Tape, volcut::Surface>(m, "VolumeTape", py::module_local())
         .def_readonly("planes", &volcut::Tape::z)

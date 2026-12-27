@@ -39,7 +39,8 @@ def test_3d_axial_scale_and_reflection_invariance_prior_and_sf():
 def test_constant_non_dyadic_z_matches_2d_exactly():
     x, y, g, pr, _, _ = make_two_type_fixture(seed=19, n_cells=25, tx_per_cell=70)
     r2d = septum.segment(x, y, g, prior_cell_id=pr, n_threads=2)
-    rcz = septum.segment(x, y, g, z=np.full_like(x, 3.1415926535), prior_cell_id=pr, n_threads=2)
+    with pytest.warns(UserWarning, match="falling back to 2D"):
+        rcz = septum.segment(x, y, g, z=np.full_like(x, 3.1415926535), prior_cell_id=pr, n_threads=2)
     assert np.array_equal(r2d.cell_id, rcz.cell_id)
     assert np.array_equal(r2d.posterior, rcz.posterior)
     assert rcz.diagnostics["dim"] == 2

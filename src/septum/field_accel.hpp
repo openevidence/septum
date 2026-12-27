@@ -10,10 +10,14 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -493,14 +497,15 @@ struct NearCand {
 template <int DIM>
 struct NearBox {
     float lo[DIM]{}, hi[DIM]{};
-    i32 least = -1;
+    i32 least = -1, most = -1;
     inline void point(const float* const* xyz, i32 j, i32 lbl) noexcept {
         if (least < 0) {
             for (int d = 0; d < DIM; ++d) lo[d] = hi[d] = xyz[d][j];
-            least = lbl;
+            least = most = lbl;
             return;
         }
         if (lbl < least) least = lbl;
+        if (lbl > most) most = lbl;
         for (int d = 0; d < DIM; ++d) {
             if (xyz[d][j] < lo[d]) lo[d] = xyz[d][j];
             if (xyz[d][j] > hi[d]) hi[d] = xyz[d][j];
@@ -510,6 +515,7 @@ struct NearBox {
         if (a.least < 0) return;
         if (least < 0) { *this = a; return; }
         if (a.least < least) least = a.least;
+        if (a.most > most) most = a.most;
         for (int d = 0; d < DIM; ++d) {
             if (a.lo[d] < lo[d]) lo[d] = a.lo[d];
             if (a.hi[d] > hi[d]) hi[d] = a.hi[d];
@@ -613,16 +619,16 @@ struct NearTree {
     template <int QDIM>
     struct Query {
         const NearTree& tree;
-        i32 i;
+        i32 i, avoid;
         double q[QDIM];
         NearCand ans;
-        Query(const NearTree& t, i32 idx) : tree(t), i(idx) {
+        Query(const NearTree& t, i32 idx, i32 besides = -1) : tree(t), i(idx), avoid(besides) {
             for (int d = 0; d < QDIM; ++d) q[d] = double(tree.coord[d][i]);
         }
         void leaf(i64 group) noexcept {
             for (i64 ix = tree.slot[group]; ix < tree.slot[group + 1]; ++ix) {
                 const i32 j = tree.row[ix];
-                if (j == i) continue;
+                if (j == i || tree.label[j] == avoid) continue;
                 double val = 0.0;
                 for (int d = 0; d < QDIM; ++d) {
                     const double delta = double(tree.coord[d][j]) - q[d];
@@ -647,7 +653,7 @@ struct NearTree {
                     const i64 k = j * view.nx + c;
                     if (k == skip) continue;
                     const auto& b = view.box[k];
-                    if (b.least < 0) continue;
+                    if (b.least < 0 || (b.least == avoid && b.most == avoid)) continue;
                     const auto a = b.template bound<QDIM>(q);
                     if (!a.before(ans)) continue;
                     int m = n++;
@@ -726,6 +732,25 @@ struct NearTree {
             match3.fetch_add(h3, std::memory_order_relaxed);
         });
     }
+
+    // The nearest nucleus besides besides[a], for every live molecule that has one.
+    void next(i64 n, const bool* live, const i32* besides, float* d_out, i32* w_out, int nt) const {
+        constexpr i64 span = 4096;
+        septum_mt::dynamic_pool(nt, (n + span - 1) / span, [&](std::atomic<i64>& next) {
+            for (i64 a; (a = next.fetch_add(1) * span) < n;) {
+                i64 group = static_cast<i64>(std::upper_bound(start, start + nx * ny + 1, a) - start) - 1;
+                for (const i64 stop = std::min(n, a + span); a < stop; ++a) {
+                    while (a >= start[group + 1]) ++group;
+                    NearCand hit;
+                    if (live[a] && besides[a] >= 0 && !row.empty()) {
+                        hit = Query<DIM>(*this, static_cast<i32>(a), besides[a]).ascend(group % nx, group / nx);
+                    }
+                    d_out[a] = static_cast<float>(hit.d);
+                    w_out[a] = hit.label;
+                }
+            }
+        });
+    }
 };
 
 inline py::tuple nearest_visit(
@@ -777,6 +802,34 @@ inline py::tuple nearest_visit(
         }
     }
     if (joint) return py::make_tuple(dist, who, flat, other_id, match2.load(), match3.load());
+    return py::make_tuple(dist, who);
+}
+
+inline py::tuple next_nearest(
+    Buf<float> X, Buf<float> Y, Buf<float> Z, Buf<i32> ids, Buf<bool> live, Buf<i32> besides,
+    Buf<i64> start, i64 nx, i64 ny, int nt
+) {
+    const i64 n = X.size();
+    if (X.ndim() != 1 || Y.size() != n || (Z.size() != 0 && Z.size() != n) || ids.size() != n || live.size() != n ||
+        besides.size() != n || n >= std::numeric_limits<i32>::max() || nx <= 0 || ny <= 0 ||
+        nx > (std::numeric_limits<i64>::max() - 1) / ny || start.size() != nx * ny + 1 || start.data()[0] != 0 ||
+        start.data()[nx * ny] != n || !std::is_sorted(start.data(), start.data() + start.size()) || nt < 1) {
+        throw std::invalid_argument("invalid next_nearest support");
+    }
+    py::array_t<float> dist(static_cast<py::ssize_t>(n));
+    py::array_t<i32> who(static_cast<py::ssize_t>(n));
+    float* d = dist.mutable_data();
+    i32* out = who.mutable_data();
+    {
+        py::gil_scoped_release go;
+        if (n && Z.size() == n) {
+            NearTree<3>(X.data(), Y.data(), Z.data(), ids.data(), n, start.data(), nx, ny)
+                .next(n, live.data(), besides.data(), d, out, nt);
+        } else if (n) {
+            NearTree<2>(X.data(), Y.data(), nullptr, ids.data(), n, start.data(), nx, ny)
+                .next(n, live.data(), besides.data(), d, out, nt);
+        }
+    }
     return py::make_tuple(dist, who);
 }
 
@@ -871,6 +924,12 @@ struct ClimbChart {
         return answer;
     }
 
+    // Density at a pixel of this tile or next to it.
+    double height(i64 p) const {
+        const i64 l = p / grid.hw, i = (p % grid.hw) / grid.w - u, j = p % grid.w - v;
+        return s[(l * H + i + g) * W + j + g];
+    }
+
     void border(std::vector<i64>& exits) const {
         if (grid.nt == 1) return;
         exits.assign(static_cast<size_t>(4 * grid.L * grid.tile), kUnset);
@@ -889,11 +948,21 @@ struct ClimbChart {
     }
 };
 
-template <class MolT, class KerT, class BlurFn>
+// A climb that only asks where the molecules arrive.
+struct Unseen {
+    struct Eye {
+        void start(i64, i64, const ClimbChart&) {}
+        void leave(i64, const ClimbChart&) {}
+    };
+    Eye open(i64) { return {}; }
+    template <class Resolve> void close(Resolve&&) {}
+};
+
+template <class MolT, class KerT, class BlurFn, class Witness = Unseen>
 inline void climb_forest(
     Buf<i64>& at_, Buf<i64>& extra_, int which,
     const MolT& M, const KerT& K, BlurFn&& blur_fn,
-    double px, i64 h, i64 w, i64 L, double dz, i64 tile, int threads
+    double px, i64 h, i64 w, i64 L, double dz, i64 tile, int threads, Witness&& see = Witness{}
 ) {
     ClimbGeom g(h, w, L, tile);
     if (which < 0 || which > 2 || !(dz > 0.0) || !(px > 0.0) || at_.ndim() != 1 || extra_.ndim() != 1) {
@@ -934,9 +1003,19 @@ inline void climb_forest(
     group(false);
     for (i64 j = 1; j <= jobs; ++j) groups[j] += groups[j - 1];
     group(true);
-    septum_mt::dynamic_pool(threads, g.nt, [&](std::atomic<i64>& next) {
+    const auto eye = see.open(g.nt);
+    const i64 max_hw = std::min(tile, h) + 2 * halo;
+    const i64 max_ww = std::min(tile, w) + 2 * halo;
+    const i64 tile_bytes = (L > 1 && max_hw <= (1LL << 30) / std::max<i64>(max_ww, 1))
+        ? (max_hw * max_ww * L * static_cast<i64>(sizeof(double) + sizeof(i64)))
+        : 0;
+    const int climb_crew = (tile_bytes > 0)
+        ? std::max<int>(1, std::min<int>(threads, static_cast<int>((64LL << 20) / std::max<i64>(tile_bytes, 1))))
+        : threads;
+    septum_mt::dynamic_pool(climb_crew, g.nt, [&](std::atomic<i64>& next) {
+        auto look = eye;
         std::vector<i32> path;
-        std::vector<i64> ints, memo;
+        std::vector<i64> ints;
         std::vector<double> A, T;
         for (i64 t; (t = next.fetch_add(1)) < g.nt;) {
             const i64 r = (t / g.nx) * tile, c = (t % g.nx) * tile;
@@ -948,31 +1027,139 @@ inline void climb_forest(
             A.resize(static_cast<size_t>(H * W * L));
             T.resize(static_cast<size_t>(H * W));
             blur_fn(ints.data(), A.data(), T.data(), K, L, H, W);
-            memo.assign(static_cast<size_t>(L * hh * ww), ClimbChart::kUnset);
-            ClimbChart map{g, A.data(), dz, r, c, hh, ww, H, W, halo, memo.data(), path};
+            // ints is dead after blur_fn: reuse its buffer directly as ClimbChart::memo (zero extra L*hh*ww*8B per thread!).
+            ints.assign(static_cast<size_t>(L * hh * ww), ClimbChart::kUnset);
+            ClimbChart map{g, A.data(), dz, r, c, hh, ww, H, W, halo, ints.data(), path};
             map.border(exits[t]);
             for (i64 j = groups[t * ns]; j < groups[(t + 1) * ns]; ++j) {
                 i64& p = ptr(perm[j]);
+                look.start(perm[j], p, map);
                 p = map.trace(p);
             }
+            look.leave(t, map);
         }
     });
     i64 ports = 0;
     for (const auto& v : exits) ports += static_cast<i64>(v.size());
-    septum_mt::slices(threads, 0, total, [&](i64 lo, i64 hi) {
-        for (i64 j = lo; j < hi; ++j) {
-            i64& p = ptr(j);
-            if (p >= 0) continue;
-            i64 hops = 0;
-            do {
-                if (p == ClimbChart::kUnset || hops > ports) throw std::logic_error("circular seam chain");
-                ++hops;
-                const i64 q = ~p;
-                const auto& r = exits[g.owner(q)];
-                p = r.empty() ? q : r.at(g.port(q));
-            } while (p < 0);
+    const auto resolve = [&](i64 p) {
+        for (i64 hops = 0; p < 0; ++hops) {
+            if (p == ClimbChart::kUnset || hops > ports) throw std::logic_error("circular seam chain");
+            const i64 q = ~p;
+            const auto& r = exits[g.owner(q)];
+            p = r.empty() ? q : r.at(g.port(q));
         }
+        return p;
+    };
+    septum_mt::slices(threads, 0, total, [&](i64 lo, i64 hi) {
+        for (i64 j = lo; j < hi; ++j) ptr(j) = resolve(ptr(j));
     });
+    see.close(resolve);
+}
+
+// What the molecules see on the way: the density where they are, and the borders of their hill.  A molecule stands at a
+// border where the next pixel leads to another top.
+struct Rims {
+    static constexpr i64 kAnother = std::numeric_limits<i64>::max();
+    struct Rim {
+        i64 hill, across;
+        double seen, level;
+    };
+    struct Pair {
+        size_t operator()(const std::pair<i64, i64>& v) const {
+            const u64 x = static_cast<u64>(v.first) * 0x9E3779B97F4A7C15ULL ^ static_cast<u64>(v.second);
+            return static_cast<size_t>(x * 0xD6E8FEB86659FD93ULL >> 17);
+        }
+    };
+    float* level;
+    const i64* weight;
+    std::vector<std::vector<Rim>> found;
+
+    struct Eye {
+        Rims* all;
+        std::vector<i64> here;
+        bool used = false;
+
+        void start(i64 j, i64 p, const ClimbChart& map) {
+            if (!used) here.assign(static_cast<size_t>(map.grid.L * map.h * map.w), 0);
+            used = true;
+            all->level[j] = static_cast<float>(map.height(p));
+            const i64 l = p / map.grid.hw, r = (p % map.grid.hw) / map.grid.w - map.u, c = p % map.grid.w - map.v;
+            here[static_cast<size_t>((l * map.h + r) * map.w + c)] += all->weight ? all->weight[j] : 1;
+        }
+        void leave(i64 t, const ClimbChart& map) {
+            if (!used) return;
+            used = false;
+            const ClimbGeom& g = map.grid;
+            std::vector<Rim>& out = all->found[static_cast<size_t>(t)];
+            std::unordered_map<std::pair<i64, i64>, size_t, Pair> index;
+            for (i64 v = 0; v < static_cast<i64>(here.size()); ++v) {
+                if (!here[static_cast<size_t>(v)]) continue;
+                const double m = static_cast<double>(here[static_cast<size_t>(v)]);
+                const i64 l = v / (map.h * map.w), r = map.u + (v / map.w) % map.h, c = map.v + v % map.w;
+                const i64 p = l * g.hw + r * g.w + c, a = map.trace(p);
+                const auto meet = [&](i64 q) {
+                    const i64 b = map.trace(q);
+                    if (a == b) return;
+                    // Two tops known by now are two hills; paths that leave the tile may still meet.
+                    const std::pair<i64, i64> key(a, a < 0 || b < 0 ? b : kAnother);
+                    const auto hit = index.try_emplace(key, out.size());
+                    if (hit.second) out.push_back({key.first, key.second, 0.0, 0.0});
+                    Rim& rim = out[hit.first->second];
+                    rim.seen += m;
+                    rim.level += m * 0.5 * (map.height(p) + map.height(q));
+                };
+                if (c > 0) meet(p - 1);
+                if (c + 1 < g.w) meet(p + 1);
+                if (r > 0) meet(p - g.w);
+                if (r + 1 < g.h) meet(p + g.w);
+                if (l > 0) meet(p - g.hw);
+                if (l + 1 < g.L) meet(p + g.hw);
+            }
+        }
+    };
+    Eye open(i64 n) {
+        found.resize(static_cast<size_t>(n));
+        return Eye{this, {}};
+    }
+    template <class Resolve> void close(Resolve&& resolve) {
+        for (auto& tile : found) {
+            size_t kept = 0;
+            for (Rim e : tile) {
+                e.hill = resolve(e.hill);
+                if (e.across != kAnother && resolve(e.across) == e.hill) continue;
+                tile[kept++] = e;
+            }
+            tile.resize(kept);
+        }
+    }
+};
+
+template <class MolT, class KerT, class BlurFn>
+inline py::tuple climb_rims(
+    Buf<i64>& at, const MolT& M, const KerT& K, BlurFn&& blur_fn,
+    double px, i64 h, i64 w, i64 L, double dz, i64 tile, int threads
+) {
+    if (at.size() != M.n || h < 1 || w < 1 || L < 1 || tile < 1 || threads < 1 || !(px > 0.0) || !(dz > 0.0)) {
+        throw std::invalid_argument("invalid climb_rims arguments");
+    }
+    py::array_t<float> level(at.size());
+    std::fill_n(level.mutable_data(), at.size(), 0.0f);
+    Buf<i64> none(static_cast<py::ssize_t>(0));
+    Rims see{level.mutable_data(), M.has_w ? M.Wq : nullptr, {}};
+    climb_forest(at, none, 2, M, K, blur_fn, px, h, w, L, dz, tile, threads, see);
+    py::ssize_t m = 0;
+    for (const auto& v : see.found) m += static_cast<py::ssize_t>(v.size());
+    py::array_t<i64> hill(m);
+    py::array_t<double> seen(m), total(m);
+    i64* ph = hill.mutable_data();
+    double *ps = seen.mutable_data(), *pt = total.mutable_data();
+    for (const auto& v : see.found)
+        for (const auto& e : v) {
+            *ph++ = e.hill;
+            *ps++ = e.seen;
+            *pt++ = e.level;
+        }
+    return py::make_tuple(level, hill, seen, total);
 }
 
 inline double nuclear_bridge_half(
@@ -1106,4 +1293,10 @@ inline py::tuple label_2d(py::array_t<bool, py::array::c_style | py::array::forc
     return py::make_tuple(out, count);
 }
 
+
+inline void trim_heap() {
+#ifdef __GLIBC__
+    (void)malloc_trim(0);
+#endif
+}
 }  // namespace accel
