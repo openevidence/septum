@@ -191,7 +191,10 @@ inline py::tuple vote_map_impl(
     py::array_t<bool> seen_({static_cast<py::ssize_t>(reps_y), static_cast<py::ssize_t>(reps_x)});
     Count *up = up_.mutable_data(), *dn = dn_.mutable_data(), *no = no_.mutable_data();
     bool* seen = seen_.mutable_data();
-    double highest = 0.0;
+    // Contrast (difference over sum, squared) of the votes' own stencil.  The two gene halves share no counting noise,
+    // so the product of what each of them sees is right on average, however few or many molecules there are.
+    // Summed block by block and then over the blocks, so that no tiling can change it.
+    double highest = 0.0, contrast = 0.0;
     {
         py::gil_scoped_release go;
         std::fill(up, up + reps_y * reps_x, 0);
@@ -208,6 +211,7 @@ inline py::tuple vote_map_impl(
             rx[q] = static_cast<i64>(std::rint(rad * cs[q]));
         }
         std::vector<double> top(static_cast<size_t>(ty * tx), 0.0);
+        std::vector<double> rise(static_cast<size_t>(reps_y * reps_x), 0.0), level(static_cast<size_t>(reps_y * reps_x), 0.0);
         septum_mt::dynamic_pool(threads, ty * tx, [&](std::atomic<i64>& next) {
             const i64 most = tile * step + 2 * g;
             std::vector<i64> C;
@@ -255,6 +259,9 @@ inline py::tuple vote_map_impl(
                             if (!(gr + dy >= 0 && gr + dy < h && gc + dx >= 0 && gc + dx < w &&
                                   gr - dy >= 0 && gr - dy < h && gc - dx >= 0 && gc - dx < w)) continue;
                             const i64 d = 2 * (dy * W + dx);
+                            const double ea = 0.5 * (a[d] + a[-d]), eb = 0.5 * (b[d] + b[-d]);
+                            rise[at] += (ca - ea) * (cb - eb);
+                            level[at] += (ca + ea) * (cb + eb);
                             const int va = sign2(ca, a[d], a[-d]);
                             const int vb = sign2(cb, b[d], b[-d]);
                             if (va * vb == -1) ++no[at];
@@ -267,8 +274,12 @@ inline py::tuple vote_map_impl(
             }
         });
         for (double v : top) highest = std::max(highest, v / static_cast<double>(Molecules::PART * Molecules::PART));
+        double rises = 0.0, levels = 0.0;
+        for (double v : rise) rises += v;
+        for (double v : level) levels += v;
+        contrast = levels > 0.0 ? rises / levels : 0.0;
     }
-    return py::make_tuple(up_, dn_, no_, seen_, highest);
+    return py::make_tuple(up_, dn_, no_, seen_, highest, contrast);
 }
 
 }  // namespace packets

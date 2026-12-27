@@ -975,4 +975,135 @@ inline void climb_forest(
     });
 }
 
+inline double nuclear_bridge_half(
+    py::array_t<double, py::array::c_style | py::array::forcecast> cx_arr,
+    py::array_t<double, py::array::c_style | py::array::forcecast> cy_arr,
+    py::array_t<double, py::array::c_style | py::array::forcecast> cz_arr,
+    py::array_t<double, py::array::c_style | py::array::forcecast> rms_arr,
+    int threads
+) {
+    const py::ssize_t mp = cx_arr.size();
+    if (cy_arr.size() != mp || rms_arr.size() != mp || (cz_arr.size() != 0 && cz_arr.size() != mp) || threads < 1)
+        throw std::invalid_argument("invalid nuclear_bridge_half arguments");
+    const std::size_t m = static_cast<std::size_t>(mp);
+    if (m < 2) return 0.0;
+    const double* cx = cx_arr.data();
+    const double* cy = cy_arr.data();
+    const double* cz = cz_arr.size() == mp ? cz_arr.data() : nullptr;
+    const double* rms = rms_arr.data();
+    const bool has_z = (cz != nullptr);
+
+    double xlo = cx[0], xhi = cx[0], ylo = cy[0], yhi = cy[0];
+    double zlo = has_z ? cz[0] : 0.0, zhi = zlo;
+    for (std::size_t i = 1; i < m; ++i) {
+        if (cx[i] < xlo) xlo = cx[i];
+        if (cx[i] > xhi) xhi = cx[i];
+        if (cy[i] < ylo) ylo = cy[i];
+        if (cy[i] > yhi) yhi = cy[i];
+        if (has_z) {
+            if (cz[i] < zlo) zlo = cz[i];
+            if (cz[i] > zhi) zhi = cz[i];
+        }
+    }
+    const double sx = xhi - xlo, sy = yhi - ylo, sz = has_z ? (zhi - zlo) : -1.0;
+    const double* primary = (sx >= sy && sx >= sz) ? cx : ((sy >= sz) ? cy : cz);
+
+    std::vector<std::size_t> ord(m);
+    for (std::size_t i = 0; i < m; ++i) ord[i] = i;
+    std::sort(ord.begin(), ord.end(), [&](std::size_t a, std::size_t b) {
+        return primary[a] < primary[b];
+    });
+
+    std::vector<double> px(m), py_v(m), pz(has_z ? m : 0), pr(m), pkey(m);
+    for (std::size_t p = 0; p < m; ++p) {
+        const std::size_t i = ord[p];
+        px[p] = cx[i];
+        py_v[p] = cy[i];
+        if (has_z) pz[p] = cz[i];
+        pr[p] = rms[i];
+        pkey[p] = primary[i];
+    }
+
+    std::vector<double> delta(m, 0.0);
+    {
+        py::gil_scoped_release nogil;
+        septum_mt::slices(threads, 0, static_cast<int64_t>(m), [&](int64_t lo_i, int64_t hi_i) {
+            for (std::size_t p = static_cast<std::size_t>(lo_i); p < static_cast<std::size_t>(hi_i); ++p) {
+                const double x0 = px[p], y0 = py_v[p], z0 = has_z ? pz[p] : 0.0;
+                const double k0 = pkey[p];
+                double best_d2 = std::numeric_limits<double>::infinity();
+                double best_r = std::numeric_limits<double>::infinity();
+                auto consider = [&](std::size_t q) {
+                    const double dx = px[q] - x0;
+                    const double dy = py_v[q] - y0;
+                    double d2 = dx * dx + dy * dy;
+                    if (has_z) {
+                        const double dz = pz[q] - z0;
+                        d2 += dz * dz;
+                    }
+                    if (d2 < best_d2 || (d2 == best_d2 && pr[q] < best_r)) {
+                        best_d2 = d2;
+                        best_r = pr[q];
+                    }
+                };
+                for (std::size_t q = p + 1; q < m; ++q) {
+                    const double dk = pkey[q] - k0;
+                    if (dk * dk > best_d2) break;
+                    consider(q);
+                }
+                for (std::size_t q = p; q-- > 0; ) {
+                    const double dk = k0 - pkey[q];
+                    if (dk * dk > best_d2) break;
+                    consider(q);
+                }
+                const double gap = std::sqrt(best_d2) - pr[p] - best_r;
+                delta[p] = gap > 0.0 ? gap : 0.0;
+            }
+        });
+    }
+    const std::size_t mid = m / 2;
+    std::nth_element(delta.begin(), delta.begin() + static_cast<std::ptrdiff_t>(mid), delta.end());
+    double med = delta[mid];
+    if ((m & 1U) == 0U) {
+        const double lo_v = *std::max_element(delta.begin(), delta.begin() + static_cast<std::ptrdiff_t>(mid));
+        med = 0.5 * (lo_v + med);
+    }
+    return 0.5 * med;
+}
+
+// Exact zero-SciPy 4-connected component labeling on a 2D boolean grid.
+inline py::tuple label_2d(py::array_t<bool, py::array::c_style | py::array::forcecast> mask_arr) {
+    if (mask_arr.ndim() != 2) throw std::invalid_argument("label_2d: expected 2D mask");
+    const py::ssize_t h = mask_arr.shape(0), w = mask_arr.shape(1);
+    py::array_t<i32> out({h, w});
+    const bool* m = mask_arr.data();
+    i32* lbl = out.mutable_data();
+    std::fill(lbl, lbl + h * w, 0);
+    i32 count = 0;
+    std::vector<py::ssize_t> q;
+    q.reserve(256);
+    {
+        py::gil_scoped_release go;
+        for (py::ssize_t r = 0; r < h; ++r) {
+            for (py::ssize_t c = 0; c < w; ++c) {
+                const py::ssize_t idx = r * w + c;
+                if (!m[idx] || lbl[idx] != 0) continue;
+                ++count;
+                lbl[idx] = count;
+                q.clear();
+                q.push_back(idx);
+                for (std::size_t head = 0; head < q.size(); ++head) {
+                    const py::ssize_t cur = q[head];
+                    const py::ssize_t cr = cur / w, cc = cur % w;
+                    if (cr > 0 && m[cur - w] && lbl[cur - w] == 0) { lbl[cur - w] = count; q.push_back(cur - w); }
+                    if (cr + 1 < h && m[cur + w] && lbl[cur + w] == 0) { lbl[cur + w] = count; q.push_back(cur + w); }
+                    if (cc > 0 && m[cur - 1] && lbl[cur - 1] == 0) { lbl[cur - 1] = count; q.push_back(cur - 1); }
+                    if (cc + 1 < w && m[cur + 1] && lbl[cur + 1] == 0) { lbl[cur + 1] = count; q.push_back(cur + 1); }
+                }
+            }
+        }
+    }
+    return py::make_tuple(out, count);
+}
+
 }  // namespace accel

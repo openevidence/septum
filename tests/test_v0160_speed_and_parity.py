@@ -81,8 +81,8 @@ def test_v0160_vote_map_pooled_and_climb_pair_exact_parity():
     w_px = int(np.floor(float(x.max()) / px)) + 1
     k = _kernel(2.0)
     kz = _kernel(1.0)
-    u_c, d_c, n_c, s_c, t_c = _core.vote_map_pooled(xs_s, ys_s, zs_s, hs_s, wq, st, side, nx, ny, px, h_px, w_px, 1, k, kz, 2, 3, 32, 2, 2)
-    u_r, d_r, n_r, s_r, t_r = ref.vote_map_pooled(xs_s, ys_s, zs_s, hs_s, wq, st, side, nx, ny, px, h_px, w_px, 1, k, kz, 2, 3, 32, 2, 2)
+    u_c, d_c, n_c, s_c, t_c, c_c = _core.vote_map_pooled(xs_s, ys_s, zs_s, hs_s, wq, st, side, nx, ny, px, h_px, w_px, 1, k, kz, 2, 3, 32, 2, 2)
+    u_r, d_r, n_r, s_r, t_r, c_r = ref.vote_map_pooled(xs_s, ys_s, zs_s, hs_s, wq, st, side, nx, ny, px, h_px, w_px, 1, k, kz, 2, 3, 32, 2, 2)
     np.testing.assert_array_equal(u_c, u_r)
     np.testing.assert_array_equal(d_c, d_r)
     np.testing.assert_array_equal(n_c, n_r)

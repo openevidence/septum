@@ -50,7 +50,7 @@ struct Totals {
 
 struct Tape {
     L h, w, z;
-    double top = 0.0;
+    double top = 0.0, contrast = 0.0;
     std::vector<L> key, up, dn, no;
     L gross = 0;
 
@@ -554,6 +554,8 @@ inline Surface sample(
         const L bands = std::min({groups, ceildiv(nt, std::max<L>(1, tiles)),
                                   layers / frontier3d::diameter(layers, K.mz())});
         bins.resize(static_cast<size_t>(tiles * bands));
+        // Contrast is summed by tile and layer, so that it cannot depend on the number of workers.
+        std::vector<double> lifts(static_cast<size_t>(tiles * samples), 0.0), bulks(lifts.size(), 0.0);
         for (L i = tiles; i < tiles * bands; ++i) bins[i].id = bins[i % tiles].id;
         auto boundary = [&](L j) {
             if (j == bands) return samples;
@@ -582,6 +584,7 @@ inline Surface sample(
                 double big = 0.0;
                 for (L l = bottom; l <= top; l += 2) {
                     columns.sample(l, work.image.data());
+                    double lift = 0.0, bulk = 0.0;
                     for (L i = i0; i < i1; ++i) {
                         for (L j = j0; j < j1; ++j) {
                             const L gr = i * step + o, gc = j * step + o;
@@ -607,6 +610,9 @@ inline Surface sample(
                             if (!(gr + dy >= 0 && gr + dy < h && gc + dx >= 0 && gc + dx < w &&
                                   gr - dy >= 0 && gr - dy < h && gc - dx >= 0 && gc - dx < w)) continue;
                             const L d = 2 * (dy * W + dx);
+                            const double ea = 0.5 * (a[d] + a[-d]), eb = 0.5 * (b[d] + b[-d]);
+                            lift += (ca - ea) * (cb - eb);
+                            bulk += (ca + ea) * (cb + eb);
                             const int va = sign2(ca, a[d], a[-d]);
                             const int vb = sign2(cb, b[d], b[-d]);
                             if (va * vb == -1) ++marks[at].no;
@@ -614,6 +620,8 @@ inline Surface sample(
                             else if (va == -1 && vb == -1) ++marks[at].dn;
                         }
                     }
+                    lifts[(bi % tiles) * samples + (l - l0) / 2] = lift;
+                    bulks[(bi % tiles) * samples + (l - l0) / 2] = bulk;
                     if (!projected && (((l / 2) + 1) % pool == 0 || l + 2 >= layers)) {
                         const L level = (l / 2) / pool;
                         for (L r = 0; r < hp; ++r) {
@@ -639,6 +647,9 @@ inline Surface sample(
             }
         });
         merge_packets(bins, *frame, projected);
+        double lift = 0.0, bulk = 0.0;
+        for (size_t i = 0; i < lifts.size(); ++i) { lift += lifts[i]; bulk += bulks[i]; }
+        frame->contrast = bulk > 0.0 ? lift / bulk : 0.0;
     }
     return frame;
 }

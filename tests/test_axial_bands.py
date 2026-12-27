@@ -27,7 +27,7 @@ def test_projected_and_native_votes(levels, pool):
     start, order = _core.cell_sort(x, y, side, nx, ny)
     args = (x[order], y[order], z[order], half[order], weight[order], start, side, nx, ny,
             1.0, h, w, levels, _kernel(1.25), _kernel(1.0), 2, 3)
-    up, down, disagree, seen, top = reference.vote_map(*args, 32, 1)
+    up, down, disagree, seen, top, _ = reference.vote_map(*args, 32, 1)
     row, col = np.nonzero(seen)
     width = (seen.shape[1] + pool - 1) // pool
     keys, index = np.unique((row // pool) * width + col // pool, return_inverse=True)

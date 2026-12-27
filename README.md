@@ -2,55 +2,66 @@
 
 **SEPTUM** is a zero-tuning-knob spatial transcript-to-cell segmentation engine for 2D and 3D subcellular spatial transcriptomics (Xenium, CosMx SMI, MERFISH/MERSCOPE, Stereo-seq, and 2 µm binned Visium HD).
 
-Version 0.20.0 adds a **100% bit-exact rolling-frontier and sparse axial C++20 engine** plus last-use NumPy array lifetimes (`0` new constants; open empirical constants remain **9**: 4 core solver plus 5 preserved stain-registration constants; full audit in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)). Across 160k–640k-molecule 3D volumes (`L = 302–623` layers), 0.20.0 cuts peak `VmHWM` memory by **-51.7% to -60.9%** (`370.7` to **145.0 MiB** on tall 3D stain-free, `375.1` to **154.8 MiB** on deep 3D guided, `148.5` to **71.7 MiB** on 3D vertical occlusion — lower than 0.18.0!) and speeds up 3D wall time by **1.67x to 1.76x** (`4.75` to **2.70 s** and `4.13` to **2.38 s**). On 3M–4M-transcript 2D CosMx slides, peak `VmHWM` drops by **-114.7 to -232.4 MiB (-23.8% to -32.3%)** at equal or faster wall time, while preserving **100% bit-exact** outputs across all 12 Open-6 arms, all 6 cleared CC BY 4.0 `S-BIAD3825` MERSCOPE regions, all 3D stacks, and **0 false calls** across every null class and optical-burst control.
+Version 0.21.0 adds **two-phase stain-free nuclear-gene weighting with linear contrast-times-evidence scale selection (`E(w) * C(w)`)**, a bit-exact `O(mz)` z-brick streaming 3D EM kernel (`two_phases.hpp`, tile-size and thread-count invariant with overflow-free 128-bit accumulation for weighted data), multi-width standing-apart rescue for deep hollow cells, and two zero-constant guided rescues (`P2_patch_logK` 2D pooled patch-vote rescue and `B2_bridge_rms` nuclear-surface bridge reach) with **0 new empirical cliff constants** (open empirical constants remain **9**: 4 core solver plus 5 preserved stain-registration constants; full audit in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)).
 
-## What's new in 0.20.0
+Across **Open-6** (10.61M transcripts), stain-free 1:1 cytoplasm F1 rises on **6 of 6 tissues** (+3.18 pp mean, 0.4348 to **0.4666**; fg ARI +5.72 pp, 0.5044 to **0.5616**; median IoU 0.3799 to **0.4329**), while prior-guided accuracy stays 6/6 bit-exact (**0.7151**). On **S-BIAD3825 MERSCOPE** (24.3M transcripts, 6 regions), stain-free F1 rises +1.71 pp (0.6268 to **0.6439**, **4 of 4 held-out regions positive**, +3.62 pp held-out mean) and guided F1 improves on 7C (0.8722 to **0.8806**). On development cohorts, stain-free F1 climbs +24.63 pp on 20 U-2 OS fields (0.4393 to **0.6856**), +15.94 pp on 3 Xenium Prime 5K Mouse Brain tiles (0.2437 to **0.4031**; 0.247 to 0.399 across all 33 dev tiles), and +3.09 pp on MERFISH Mouse Ileum (0.2462 to **0.2771**). Confirmed blind on the untouched 120.5M-molecule Xenium Prime 5K FFPE human ovarian cancer section (89 tiles, 407,124 cells), frozen 0.21.0 lifts stain-free F1 from 0.439 to **0.456** (**85 of 89 tiles won**, fg ARI 0.537 to **0.571**) while holding all-nuclei guided accuracy steady (0.728 to **0.728**, fg ARI 0.654 to **0.656**), with **0 false calls** across all 5 null classes, 40 µm smoothed tissues, and fake-nuclei noise boxes.
 
-- **Rolling-frontier 3D hill-pass contraction (`passage.hpp`):** Contracts strictly ascending `z`-paths plane by plane across bounded depth bands whenever volume depth exceeds the derived working-set crossover (`rolling_depth`), keeping 2D and short stacks on the original dense planar extractor (`769x783` uniform lattice `120.45` to `120.33 MiB`, `0.118` to `0.117 s`).
-- **Sparse axial `Columns` sampler and z-slab `depth_votes_stream` (`frontier_3d.hpp`, `volume_cut.hpp`):** Convolves only occupied raw axial sites in exact original tap order (`center`, then `z - j` and `z + j`) across complete axial vote groups and parallelizes narrow 3D `depth_votes` across `z`-slabs with a shared `O(N)` `ZIndex`, speeding up 3D stacks **1.67x–1.76x** with bit-identical IEEE-754 results.
-- **Last-use NumPy array lifetimes (`solver.py`):** Drops intermediate normalized coordinate and index buffers immediately after last use and writes output arrays directly when no outlier trim occurs, cutting peak `VmHWM` by **-114.7 to -232.4 MiB** across 3M–4M CosMx runs and **-2.1 to -10.9 MiB** across Xenium ROIs.
-- **Honest tradeoffs vs. 0.19.0:** Zero accuracy, null, or `segment()` wall/RAM regressions across all 13 Open-6 `segment()` arms, all 4 3D/sparse arms, and all 6 MERSCOPE regions (`100%` bit-exact). Minor measurement-noise ticks appear only on untouched `locate_stain` (`cosmx_lung6` FOV 1 wall `3.45` to `3.49 s` [`+1.1%`]; `cosmx_lung12` FOV 1 RSS `373.6` to `373.9 MiB` [`+0.08%`]) and the 16.8M-voxel `deep3d_16m` kernel microbenchmark (`0.1075` to `0.1080 s`, `104.04` to `104.26 MiB`, exact output match).
+## What's new in 0.21.0
 
-## 3D Volumetric & 2D Sparse Speed/RAM Benchmarks (0.19.0 vs. 0.20.0, 8 threads, n = 3 AB/BA)
+- **Two-phase stain-free nuclear-gene weighting & linear `E(w) * C(w)` scale selection (`two_phases.hpp`, `solver.py`):** Estimates per-gene inner-versus-outer cell enrichment via a deterministic bit-exact EM pass over discovered hills (streamed across bounded `O(mz)` 3D z-bricks matching `reference.py` bit-for-bit across all tile sizes and thread counts) and walks stain-free scale uphill by `E(w) * C(w)` from the evidence peak.
+- **Multi-width standing-apart rescue (`solver.py`):** Evaluates `_apart()` across candidate widths between the evidence peak and the chosen scale, recovering very deep hollow cells (10,000+ transcripts/cell) from 0 to complete segmentation while preserving 0 false calls on all 54 smoothed tissues, all 6 smoothed 40 µm MERSCOPE/Ileum controls, and all optical-burst nulls.
+- **Zero-constant guided nuclear rescues (`field_accel.hpp`, `solver.py`):** Rescues unconfirmed lower-density 2D nuclear patches via connected-component `BLOCK = 2` (2x2-pooled) split-gene votes (`gain > 2 log(max(K, 2))`, zero SciPy, identical across dense and sparse 2D `volume_sample`) while admitting 0/200 fake nuclei on 40 µm and touching uniform noise boxes, and floors guided reach at the nuclear-surface midpoint `0.5 * median(max(0, d_nn - r_rms_i - r_rms_j))` inside live tissue `T*` (lifting MERSCOPE 7C guided F1 from 0.8722 to 0.8806 and packed multi-foci tissues by +7.9 to +27.1 pp).
+- **Honest tradeoffs & open limitations vs. 0.20.0:** (1) On half-depth MERFISH Mouse Ileum, stain-free F1 dips from 0.2219 to 0.1584 (full-depth rises 0.2462 to 0.2771), and on MERSCOPE 7M stain-free dips from 0.6593 to 0.6116 while the other 5 regions rise (+0.56 to +9.80 pp). (2) On 2 of 33 half-lost-nuclei Mouse Brain dev tiles, the nuclear bridge widens reach slightly (-0.043, -0.032). (3) The second stain-free EM pass adds +24% to +78% Open-6 stain-free wall time (+26% on tall 3D stain-free; still ~100x faster than ProSeg/Baysor) and +20% to +27% stain-free 2D CosMx RAM / +53.4 MiB on tall 3D stain-free (144.6 to 198.0 MiB, still -47% below 0.19.0's 370.7 MiB), while guided mode stays within +2% to +5% wall on Open-6 and -0.06 s faster on deep 3D guided (2.35 to 2.29 s). (4) Open limitation targeted next: in guided mode on shallow ovarian tiles (37 of 89) and Mouse Brain, coarse hills widen across adjacent cells at low transcript density (`r = 0.89`), so fixed circles (5 µm on ovarian 0.750 vs. 0.728; 3 µm on Mouse Brain 0.743 vs. 0.725) still edge out SEPTUM there.
 
-| Workload (8 threads, n = 3 AB/BA, 100% bit-exact) | v0.19.0 Wall (s) | v0.20.0 Wall (s) | Speedup | v0.19.0 RSS (MiB) | v0.20.0 RSS (MiB) | RSS Delta |
+## Extended Real-Tissue & Blind Confirmation Summary (0.20.0 vs. 0.21.0)
+
+| Cohort | Evaluation | v0.20.0 SF F1 | v0.21.0 SF F1 | v0.20.0 Prior F1 | v0.21.0 Prior F1 |
+|---|---|---:|---:|---:|---:|
+| Xenium Prime 5K FFPE Human Ovarian Cancer (120.5M tx, 89 tiles) | Blind confirmation | 0.439 | **0.456** (85/89 won) | 0.728 | **0.728** |
+| Xenium Prime 5K Mouse Brain (3 dev tiles, 3D z) | Dev (paired Spot) | 0.2437 | **0.4031** (+15.94 pp) | 0.7470 | **0.7470** |
+| MERFISH U-2 OS (20 dev fields) | Dev (paired Spot) | 0.4393 | **0.6856** (+24.63 pp) | 0.7950 | **0.7956** |
+| MERFISH Mouse Ileum (820k tx, full depth) | Dev (paired Spot) | 0.2462 | **0.2771** (+3.09 pp) | 0.2730 | **0.2730** |
+
+## 3D Volumetric & 2D Sparse Speed/RAM Benchmarks (0.20.0 vs. 0.21.0, 8 threads, n = 3 AB/BA)
+
+| Workload (8 threads, n = 3 AB/BA) | v0.20.0 Wall (s) | v0.21.0 Wall (s) | Delta | v0.20.0 RSS (MiB) | v0.21.0 RSS (MiB) | RSS Delta |
 |---|---:|---:|---:|---:|---:|---:|
-| Tall 3D 5x5x64 SF (640k tx, 604 layers) | 4.75 | 2.70 | 1.76x | 370.7 | 145.0 | -225.7 MiB |
-| Deep 3D 5x5x64 Guided (640k tx, 623 layers) | 4.13 | 2.38 | 1.74x | 375.1 | 154.8 | -220.3 MiB |
-| 3D Vertical Occlusion 40 µm SF (160k tx, 302 layers) | 0.87 | 0.52 | 1.67x | 148.5 | 71.7 | -76.8 MiB |
-| Sparse Empty-Glass 2D Diagonal (30k tx) | 0.22 | 0.21 | 1.04x | 61.1 | 59.8 | -1.3 MiB |
+| Tall 3D 5x5x64 SF (640k tx, 608 layers) | 2.69 | 3.38 | +0.69 s | 144.6 | 198.0 | +53.4 MiB |
+| Deep 3D 5x5x64 Guided (640k tx, 623 layers) | 2.35 | 2.29 | -0.06 s | 153.5 | 161.7 | +8.2 MiB |
+| 3D Vertical Occlusion 40 µm SF (160k tx, 294 layers) | 0.52 | 0.82 | +0.30 s | 72.1 | 134.5 | +62.5 MiB |
+| Sparse Empty-Glass 2D Diagonal (30k tx) | 0.21 | 0.26 | +0.05 s | 60.4 | 72.4 | +12.0 MiB |
 
-## Separated-Cell MERSCOPE Benchmarks (`S-BIAD3825`, `0.19.0` vs. `0.20.0`, 100% bit-exact, strict free-cytoplasm `cyto_F1_1to1`)
+## Separated-Cell MERSCOPE Benchmarks (`S-BIAD3825`, 0.20.0 vs. 0.21.0, strict free-cytoplasm `cyto_F1_1to1`)
 
-| Region (CC BY 4.0 `S-BIAD3825`, 24.3M tx) | v0.19.0 SF F1 | v0.20.0 SF F1 | v0.19.0 Prior F1 | v0.20.0 Prior F1 | v0.19.0 Prior fg ARI | v0.20.0 Prior fg ARI |
+| Region (CC BY 4.0 `S-BIAD3825`, 24.3M tx) | v0.20.0 SF F1 | v0.21.0 SF F1 | v0.20.0 Prior F1 | v0.21.0 Prior F1 | v0.20.0 Prior fg ARI | v0.21.0 Prior fg ARI |
 |---|---:|---:|---:|---:|---:|---:|
-| MERSCOPE 7M (dev) | 0.6593 | 0.6593 | 0.9073 | 0.9073 | 0.9357 | 0.9357 |
-| MERSCOPE 14M (dev) | 0.6852 | 0.6852 | 0.8980 | 0.8980 | 0.9361 | 0.9361 |
-| MERSCOPE 7C (held-out) | 0.4930 | 0.4930 | 0.8722 | 0.8722 | 0.0487 | 0.0487 |
-| MERSCOPE 7H (held-out) | 0.5875 | 0.5875 | 0.9053 | 0.9053 | 0.5698 | 0.5698 |
-| MERSCOPE 14C (held-out) | 0.6291 | 0.6291 | 0.8967 | 0.8967 | 0.9160 | 0.9160 |
-| MERSCOPE 14H (held-out) | 0.7067 | 0.7067 | 0.9097 | 0.9097 | 0.9491 | 0.9491 |
-| **6-Region Mean** | **0.6268** | **0.6268** | **0.8982** | **0.8982** | **0.7259** | **0.7259** |
+| MERSCOPE 7M (dev) | 0.6593 | 0.6116 | 0.9073 | 0.9073 | 0.9357 | 0.9357 |
+| MERSCOPE 14M (dev) | 0.6852 | 0.6908 | 0.8980 | 0.8980 | 0.9361 | 0.9361 |
+| MERSCOPE 7C (held-out) | 0.4930 | 0.5910 | 0.8722 | 0.8806 | 0.0487 | 0.0655 |
+| MERSCOPE 7H (held-out) | 0.5875 | 0.6169 | 0.9053 | 0.9053 | 0.5698 | 0.5698 |
+| MERSCOPE 14C (held-out) | 0.6291 | 0.6347 | 0.8967 | 0.8967 | 0.9160 | 0.9160 |
+| MERSCOPE 14H (held-out) | 0.7067 | 0.7186 | 0.9097 | 0.9097 | 0.9491 | 0.9491 |
+| **6-Region Mean** | **0.6268** | **0.6439** | **0.8982** | **0.8996** | **0.7259** | **0.7287** |
 
-## Open-6 Paired Benchmarks (0.19.0 vs. 0.20.0, 10.61M transcripts, live 8-thread CPU, 12/12 bit-exact)
+## Open-6 Paired Benchmarks (0.20.0 vs. 0.21.0, 10.61M transcripts, live 8-thread CPU)
 
 Note: `fg ARI` and `ba ARI` are computed over all foreground transcripts (`ref > 0`).
 
-### Stain-free accuracy (0.19.0 vs. 0.20.0, 6/6 bit-exact)
+### Stain-free accuracy (0.20.0 vs. 0.21.0, 6/6 positive)
 
-| Dataset | v0.19.0 SF F1 | v0.20.0 SF F1 | v0.19.0 SF fg ARI | v0.20.0 SF fg ARI | v0.20.0 SF ba ARI | v0.20.0 SF IoU | v0.20.0 SF MECR |
+| Dataset | v0.20.0 SF F1 | v0.21.0 SF F1 | v0.20.0 SF fg ARI | v0.21.0 SF fg ARI | v0.21.0 SF ba ARI | v0.21.0 SF IoU | v0.21.0 SF MECR |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| CosMx lung 12 (3.27M) | 0.4171 | 0.4171 | 0.6229 | 0.6229 | 0.6229 | 0.5187 | 0.1282 |
-| CosMx lung 6 (4.03M) | 0.3235 | 0.3235 | 0.3966 | 0.3966 | 0.4454 | 0.3620 | 0.0566 |
-| CosMx lung 9 (2.99M) | 0.3945 | 0.3945 | 0.4688 | 0.4688 | 0.5009 | 0.3978 | 0.0779 |
-| Xenium kidney cancer | 0.5720 | 0.5720 | 0.5357 | 0.5357 | 0.5357 | 0.3614 | 0.1320 |
-| Xenium kidney healthy | 0.5067 | 0.5067 | 0.5403 | 0.5403 | 0.5403 | 0.4545 | 0.0508 |
-| Xenium lung cancer | 0.3951 | 0.3951 | 0.4618 | 0.4618 | 0.4618 | 0.2556 | 0.1315 |
-| **Mean / Median** | **0.4348** | **0.4348** | **0.5044** | **0.5044** | **0.5178** | **0.3799** | **0.0962** |
+| CosMx lung 12 (3.27M) | 0.4171 | 0.4466 | 0.6229 | 0.6567 | 0.6567 | 0.5324 | 0.1415 |
+| CosMx lung 6 (4.03M) | 0.3235 | 0.4122 | 0.3966 | 0.5887 | 0.5896 | 0.4592 | 0.0674 |
+| CosMx lung 9 (2.99M) | 0.3945 | 0.3990 | 0.4688 | 0.5048 | 0.5048 | 0.4066 | 0.0759 |
+| Xenium kidney cancer | 0.5720 | 0.6173 | 0.5357 | 0.5891 | 0.5894 | 0.5540 | 0.0964 |
+| Xenium kidney healthy | 0.5067 | 0.5157 | 0.5403 | 0.5412 | 0.5412 | 0.3747 | 0.0682 |
+| Xenium lung cancer | 0.3951 | 0.4089 | 0.4618 | 0.4889 | 0.4889 | 0.2795 | 0.1224 |
+| **Mean / Median** | **0.4348** | **0.4666** | **0.5044** | **0.5616** | **0.5618** | **0.4329** | **0.0953** |
 
-### Prior-guided accuracy (0.19.0 vs. 0.20.0, 6/6 bit-exact)
+### Prior-guided accuracy (0.20.0 vs. 0.21.0, 6/6 bit-exact)
 
-| Dataset | v0.19.0 Prior F1 | v0.20.0 Prior F1 | v0.19.0 Prior fg ARI | v0.20.0 Prior fg ARI | v0.20.0 Prior ba ARI | v0.20.0 Prior IoU | v0.20.0 Prior MECR |
+| Dataset | v0.20.0 Prior F1 | v0.21.0 Prior F1 | v0.20.0 Prior fg ARI | v0.21.0 Prior fg ARI | v0.21.0 Prior ba ARI | v0.21.0 Prior IoU | v0.21.0 Prior MECR |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | CosMx lung 12 (3.27M) | 0.6548 | 0.6548 | 0.0566 | 0.0566 | 0.9003 | 0.8000 | 0.1364 |
 | CosMx lung 6 (4.03M) | 0.6874 | 0.6874 | 0.1690 | 0.1690 | 0.9274 | 0.8243 | 0.0649 |
@@ -60,26 +71,26 @@ Note: `fg ARI` and `ba ARI` are computed over all foreground transcripts (`ref >
 | Xenium lung cancer | 0.6302 | 0.6302 | 0.7717 | 0.7717 | 0.8005 | 0.7123 | 0.0809 |
 | **Mean / Median** | **0.7151** | **0.7151** | **0.3173** | **0.3173** | **0.9073** | **0.8117** | **0.0766** |
 
-### CPU speed and host RAM benchmarks (0.19.0 vs. 0.20.0, 8 threads, 3x paired AB/BA)
+### CPU speed and host RAM benchmarks (0.20.0 vs. 0.21.0, 8 threads, 3x paired AB/BA)
 
-| Workload (8 threads, n = 3 AB/BA) | v0.19.0 Wall (s) | v0.20.0 Wall (s) | Delta | v0.19.0 RSS (MiB) | v0.20.0 RSS (MiB) | RSS Delta |
+| Workload (8 threads, n = 3 AB/BA) | v0.20.0 Wall (s) | v0.21.0 Wall (s) | Delta | v0.20.0 RSS (MiB) | v0.21.0 RSS (MiB) | RSS Delta |
 |---|---:|---:|---:|---:|---:|---:|
-| CosMx lung 12 (3.27M) SF | 2.82 | 2.81 | -0.00 s | 523.9 | 399.3 | -124.6 MiB |
-| CosMx lung 12 (3.27M) Prior | 2.96 | 2.95 | -0.01 s | 584.4 | 411.3 | -173.2 MiB |
-| CosMx lung 6 (4.03M) SF | 3.32 | 3.28 | -0.04 s | 622.8 | 438.7 | -184.1 MiB |
-| CosMx lung 6 (4.03M) Prior | 3.58 | 3.54 | -0.04 s | 718.6 | 486.2 | -232.4 MiB |
-| CosMx lung 9 (2.99M) SF | 2.06 | 2.05 | -0.01 s | 456.7 | 342.0 | -114.7 MiB |
-| CosMx lung 9 (2.99M) Prior | 2.22 | 2.20 | -0.02 s | 511.0 | 353.1 | -157.8 MiB |
-| CosMx lung 12 FOV 1 (1.15M) Prior | 0.97 | 0.96 | -0.01 s | 233.8 | 172.2 | -61.6 MiB |
-| Xenium lung cancer SF | 0.21 | 0.21 | +0.00 s | 91.9 | 81.8 | -10.1 MiB |
-| Xenium lung cancer Prior | 0.20 | 0.20 | -0.01 s | 89.5 | 78.5 | -10.9 MiB |
-| Xenium healthy kidney SF | 0.13 | 0.13 | -0.00 s | 70.8 | 67.0 | -3.8 MiB |
-| Xenium healthy kidney Prior | 0.12 | 0.12 | -0.00 s | 71.6 | 68.0 | -3.6 MiB |
-| Xenium kidney cancer SF | 0.16 | 0.17 | +0.00 s | 61.8 | 59.7 | -2.1 MiB |
-| Xenium kidney cancer Prior | 0.15 | 0.15 | +0.00 s | 63.4 | 60.0 | -3.3 MiB |
-| Stain registration CosMx lung 12 FOV 1 | 6.40 | 6.45 | +0.05 s | 373.6 | 373.9 | +0.3 MiB |
+| CosMx lung 12 (3.27M) SF | 2.84 | 3.63 | +0.79 s | 392.1 | 472.1 | +80.0 MiB |
+| CosMx lung 12 (3.27M) Prior | 2.98 | 3.06 | +0.08 s | 411.7 | 445.6 | +33.8 MiB |
+| CosMx lung 6 (4.03M) SF | 3.29 | 4.08 | +0.78 s | 440.0 | 558.6 | +118.7 MiB |
+| CosMx lung 6 (4.03M) Prior | 3.52 | 3.61 | +0.09 s | 486.3 | 502.6 | +16.3 MiB |
+| CosMx lung 9 (2.99M) SF | 2.04 | 2.82 | +0.79 s | 335.9 | 413.4 | +77.5 MiB |
+| CosMx lung 9 (2.99M) Prior | 2.19 | 2.28 | +0.09 s | 353.4 | 368.2 | +14.8 MiB |
+| CosMx lung 12 FOV 1 (1.15M) Prior | 0.97 | 1.00 | +0.03 s | 172.1 | 184.5 | +12.5 MiB |
+| Xenium lung cancer SF | 0.21 | 0.34 | +0.13 s | 81.8 | 84.6 | +2.8 MiB |
+| Xenium lung cancer Prior | 0.20 | 0.21 | +0.01 s | 78.5 | 81.1 | +2.7 MiB |
+| Xenium healthy kidney SF | 0.13 | 0.24 | +0.10 s | 66.6 | 69.4 | +2.8 MiB |
+| Xenium healthy kidney Prior | 0.12 | 0.12 | +0.00 s | 67.5 | 68.9 | +1.5 MiB |
+| Xenium kidney cancer SF | 0.16 | 0.23 | +0.07 s | 60.4 | 67.9 | +7.5 MiB |
+| Xenium kidney cancer Prior | 0.15 | 0.15 | +0.00 s | 59.8 | 60.9 | +1.1 MiB |
+| Stain registration CosMx lung 12 FOV 1 | 6.39 | 6.38 | -0.01 s | 373.9 | 374.1 | +0.1 MiB |
 
-*Visual accuracy and null overview below compares v0.13.0 against v0.15.0 (v0.16.0–v0.18.0 match v0.15.0 bit-for-bit on Open-6 while adding CPU speedups, RAM reductions, the uncapped 3D volumetric engine, and sub-micron optical-burst rejection; v0.19.0–v0.20.0 keep 5/6 Open-6 tissues bit-exact while adding the separated-cell MERSCOPE valley-margin scale compensation and the bit-exact 2D/3D speed and memory engine tabulated above):*
+*Visual accuracy and null overview below compares v0.13.0 against v0.15.0 (v0.16.0–v0.18.0 match v0.15.0 bit-for-bit on Open-6 while adding CPU speedups, RAM reductions, the uncapped 3D volumetric engine, and sub-micron optical-burst rejection; v0.19.0–v0.21.0 add separated-cell MERSCOPE valley-margin scale compensation, the bit-exact 2D/3D rolling-frontier memory engine, and two-phase stain-free nuclear-gene weighting plus guided satellite/bridge reach tabulated above):*
 
 ![SEPTUM v0.15.0 benchmark overview](figures/plate_v0150_benchmark_overview.png)
 

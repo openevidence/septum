@@ -246,7 +246,7 @@ def passes(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, unit
     return int(v.size), low, (total * total / squares if squares > 0.0 else 0.0)
 
 
-def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads):
+def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, block=1):
     py_ = (h + step - 1) // step
     qx = (w + step - 1) // step
     m = int(k.size) - 1
@@ -267,10 +267,11 @@ def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, 
     C0, n0 = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, 0, px, r0, c0, L, H, W)
     C1, n1 = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, 1, px, r0, c0, L, H, W)
     if n0 + n1 == 0:
-        return up, dn, no, seen, 0.0
+        return up, dn, no, seen, 0.0, 0.0
     A = _blur(C0, k, kz)
     B = _blur(C1, k, kz)
     highest = 0.0
+    sites = []                                                        # layer, row, column, rise and level of every place
     for i in range(py_):
         gr = i * step + o
         if gr >= h:
@@ -302,6 +303,8 @@ def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, 
                     continue
                 ap, am = float(A[l, ar + dy, ac + dx]), float(A[l, ar - dy, ac - dx])
                 bp, bm = float(B[l, ar + dy, ac + dx]), float(B[l, ar - dy, ac - dx])
+                ea, eb = 0.5 * (ap + am), 0.5 * (bp + bm)
+                sites.append((l, i, j, (ca - ea) * (cb - eb), (ca + ea) * (cb + eb)))
                 va = 1 if (ca > ap and ca > am) else (-1 if (ca < ap and ca < am) else 0)
                 vb = 1 if (cb > bp and cb > bm) else (-1 if (cb < bp and cb < bm) else 0)
                 if va * vb == -1:
@@ -310,7 +313,16 @@ def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, 
                     up[i, j] += 1
                 elif va == -1 and vb == -1:
                     dn[i, j] += 1
-    return up, dn, no, seen, highest / float(PART * PART)
+    rise, level = {}, {}                                              # summed block by block, then over the blocks, as in C++
+    for l, i, j, r, v in sorted(sites, key=lambda q: q[:3]):
+        at = (i // block, j // block)
+        rise[at] = rise.get(at, 0.0) + r
+        level[at] = level.get(at, 0.0) + v
+    rises = levels = 0.0
+    for at in sorted(rise):
+        rises += rise[at]
+        levels += level[at]
+    return up, dn, no, seen, highest / float(PART * PART), (rises / levels if levels > 0.0 else 0.0)
 
 
 def depth_votes(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads):
@@ -502,8 +514,8 @@ def distinct(at: np.ndarray):
 
 
 def vote_map_pooled(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, pool_b):
-    up, dn, no, seen, top = vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads)
-    return pool(up, pool_b), pool(dn, pool_b), pool(no, pool_b), (pool(seen, pool_b) > 0), top
+    up, dn, no, seen, top, contrast = vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, pool_b)
+    return pool(up, pool_b), pool(dn, pool_b), pool(no, pool_b), (pool(seen, pool_b) > 0), top, contrast
 
 
 def rate_bound(up, dn, no, keep, perimeter, rates, need, units_nats, arc_cost, threads):
@@ -534,3 +546,172 @@ def rate_spectrum(up, dn, no, keep, beta, rates, scale, save, threads):
         triples[0] = 0.0
         out.append((triples, piece.astype(np.int32) if save else np.zeros((0, keep.shape[1]), dtype=np.int32)))
     return out
+
+
+def two_phases(X, Y, Zl, half, Wq, gene, hill, start, side, nx, ny, px, h, w, L, k, kz, genes, hills, window, grain, tight, most, tile, threads):
+    """Log of how much more often every gene is met inside a cell than its own hills let expect (see ``two_phases.hpp``)."""
+    n = int(X.size)
+    weighted = Wq.size == n
+    mass = Wq.astype(np.int64) if weighted else np.ones(n, dtype=np.int64)
+    one = 4096.0 if weighted else 1048576.0
+    own = float(k[0]) * float(k[0]) * float(kz[0])
+    on = np.nonzero(hill >= 0)[0]
+    m = mass[on]
+    G = gene[on].astype(np.int64)
+    key = 2 * hill[on].astype(np.int64) + half[on]
+    keys, g = 2 * hills, int(k.size)
+    exp = np.frompyfunc(lambda v: math.exp(min(v, 700.0)), 1, 1)
+
+    def fixed(v, scale):                                              # rounded, halves away from zero
+        v = np.asarray(v, dtype=np.float64)
+        return np.trunc(v * scale + np.where(v < 0.0, -0.5, 0.5)).astype(np.int64)
+
+    def total(at, v, size):
+        t = np.zeros(size, dtype=np.int64)
+        np.add.at(t, at, v)
+        return t
+
+    def around(load, load_unit):
+        A = np.stack([_blur(_fill(X, Y, Zl, half, load, start, side, nx, ny, q, px, -g, -g, L, h + 2 * g, w + 2 * g)[0], k, kz) for q in (0, 1)])
+        y, x = Y[on].astype(np.float64) / px, X[on].astype(np.float64) / px
+        iy, ix = np.floor(y).astype(np.int64), np.floor(x).astype(np.int64)
+        v, u = y - iy, x - ix
+        q, l, r, c = 1 - half[on].astype(np.int64), (Zl[on].astype(np.int64) if L > 1 else np.zeros(on.size, dtype=np.int64)), iy + g, ix + g
+        unit = 1.0 / (float(PART * PART) * load_unit)
+        return unit * ((1.0 - v) * ((1.0 - u) * A[q, l, r, c] + u * A[q, l, r, c + 1]) + v * ((1.0 - u) * A[q, l, r + 1, c] + u * A[q, l, r + 1, c + 1]))
+
+    load = np.zeros(n, dtype=np.int64)
+    load[on] = m
+    near = around(load, grain).astype(np.float32).astype(np.float64)
+    count, area, of_gene = total(key, m, keys), total(key, m * fixed(1.0 / (near + own), one), keys), total(G, m, genes)
+    everything = max(float(of_gene.sum()), 1.0)
+    flat = np.where(area > 0, count.astype(np.float64) * one / np.maximum(area, 1), 0.0)
+    share = flat[key] / (near + own)
+
+    order = np.lexsort((near, key))
+    first = np.r_[0, np.cumsum(np.bincount(key, minlength=keys))]
+    size_, at = np.diff(first), first[:-1]
+    held = size_ > 0
+    ranked = near[order]
+    middle = np.zeros(keys)
+    middle[held] = 0.5 * (ranked[(at + (size_ - 1) // 2)[held]] + ranked[(at + size_ // 2)[held]])
+    S = np.where(near > middle[key], 1.0, np.where(near < middle[key], 0.0, 0.5))
+
+    def fit(S):
+        s = m * fixed(S, one)
+        mean = np.where(count > 0, total(key, s, keys).astype(np.float64) / (np.maximum(count, 1).astype(np.float64) * one), 0.0)
+        inside, expected = total(G, s, genes), total(G, m * fixed(mean[key], one), genes)
+        a, b, c = float(s.sum()) / one, float((m * fixed(S * share, one)).sum()) / one, float((m * fixed(share, one)).sum()) / one
+        u, few = 1.0 / (one * grain), 0.5
+        lean, noise, middle_ = np.zeros(genes), np.zeros(genes), 0.0
+        for q in range(genes):
+            c_, i, e = float(of_gene[q]) / grain, float(inside[q]) * u, float(expected[q]) * u
+            lean[q] = math.log((i + few) / (e + few)) - math.log((c_ - i + few) / (c_ - e + few))
+            noise[q] = 1.0 / max(i, few) + 1.0 / max(c_ - i, few)
+            middle_ += float(of_gene[q]) / everything * lean[q]
+        lean = np.rint((lean - middle_) * 1048576.0) / 1048576.0
+        tiny = 1.0 / one
+        return (lean, noise, math.log(max(a, tiny) / max(b, tiny)), math.log(max(float(of_gene.sum()) - a, tiny) / max(c - b, tiny)),
+                min(max(b / max(c, tiny), tiny), 1.0 - tiny))
+
+    lean, noise, r1, r0, nu = fit(S)
+    rounds = 0
+    while True:
+        old = lean
+        load[on] = m * fixed(lean, one)[G]
+        mean = np.where(count > 0, total(key, load[on], keys).astype(np.float64) / (np.maximum(count, 1).astype(np.float64) * one), 0.0)
+        odds, step, rise = math.log(nu / (1.0 - nu)), r1 - r0, math.exp(r1) - math.exp(r0)
+        v = around(load, one * grain)
+        S = (1.0 / (1.0 + exp(-(odds + window * (v - near * mean[key ^ 1] + near * step - flat[key] * rise))).astype(np.float64))).astype(np.float32).astype(np.float64)
+        lean, noise, r1, r0, nu = fit(S)
+        rounds += 1
+        moved = size = 0.0
+        for q in range(genes):
+            c = float(of_gene[q]) / everything
+            moved += c * (lean[q] - old[q]) * (lean[q] - old[q])
+            size += c * (lean[q] * lean[q] + noise[q])
+        if moved <= tight * tight * size or rounds >= most:
+            break
+    spread = size = 0.0
+    for q in range(genes):
+        spread += float(of_gene[q]) / everything * (lean[q] * lean[q] - noise[q])
+    if spread > 0.0:                                                  # the spread is one more number to tell: is it worth its price?
+        seen = of_gene > 0
+        f, z2 = spread / noise[seen], lean[seen] * lean[seen] / noise[seen]
+        if float(sum(0.5 * (a * b / (1.0 + b) - math.log1p(b)) for a, b in zip(z2, f))) <= 0.5 * math.log(max(int(seen.sum()), 1)):
+            spread = 0.0
+    lean = np.rint(lean * spread / (spread + noise) * 1048576.0) / 1048576.0 if spread > 0.0 else np.zeros(genes)
+    for q in range(genes):
+        size += float(of_gene[q]) / everything * lean[q] * lean[q]
+    return lean, rounds, r1 - r0, nu, math.sqrt(size)
+
+
+def nuclear_bridge_half(cx, cy, cz, rms, threads=1):
+    cx = np.asarray(cx, dtype=np.float64)
+    cy = np.asarray(cy, dtype=np.float64)
+    rms = np.asarray(rms, dtype=np.float64)
+    m = int(cx.size)
+    if m < 2:
+        return 0.0
+    has_z = (cz is not None and int(np.asarray(cz).size) == m)
+    cz_a = np.asarray(cz, dtype=np.float64) if has_z else None
+    sx = float(cx.max() - cx.min())
+    sy = float(cy.max() - cy.min())
+    sz = float(cz_a.max() - cz_a.min()) if has_z else -1.0
+    primary = cx if (sx >= sy and sx >= sz) else (cy if sy >= sz else cz_a)
+    ord_i = np.argsort(primary, kind="mergesort")
+    px = cx[ord_i]; py = cy[ord_i]; pr = rms[ord_i]; pk = primary[ord_i]
+    pz = cz_a[ord_i] if has_z else None
+    delta = np.empty(m, dtype=np.float64)
+    for p in range(m):
+        x0, y0, k0 = float(px[p]), float(py[p]), float(pk[p])
+        z0 = float(pz[p]) if has_z else 0.0
+        best_d2 = float("inf")
+        best_r = float("inf")
+        for q in range(p + 1, m):
+            dk = float(pk[q]) - k0
+            if dk * dk > best_d2:
+                break
+            dx = float(px[q]) - x0; dy = float(py[q]) - y0
+            d2 = dx * dx + dy * dy + ((float(pz[q]) - z0) ** 2 if has_z else 0.0)
+            rq = float(pr[q])
+            if d2 < best_d2 or (d2 == best_d2 and rq < best_r):
+                best_d2, best_r = d2, rq
+        for q in range(p - 1, -1, -1):
+            dk = k0 - float(pk[q])
+            if dk * dk > best_d2:
+                break
+            dx = float(px[q]) - x0; dy = float(py[q]) - y0
+            d2 = dx * dx + dy * dy + ((float(pz[q]) - z0) ** 2 if has_z else 0.0)
+            rq = float(pr[q])
+            if d2 < best_d2 or (d2 == best_d2 and rq < best_r):
+                best_d2, best_r = d2, rq
+        gap = math.sqrt(best_d2) - float(pr[p]) - best_r
+        delta[p] = gap if gap > 0.0 else 0.0
+    return 0.5 * float(np.median(delta))
+
+
+def label_2d(mask):
+    m = np.asarray(mask, dtype=np.bool_)
+    h, w = m.shape
+    lbl = np.zeros((h, w), dtype=np.int32)
+    cnt = 0
+    for r in range(h):
+        for c in range(w):
+            if not m[r, c] or lbl[r, c] != 0:
+                continue
+            cnt += 1
+            lbl[r, c] = cnt
+            q = [(r, c)]
+            head = 0
+            while head < len(q):
+                cr, cc = q[head]; head += 1
+                if cr > 0 and m[cr - 1, cc] and lbl[cr - 1, cc] == 0:
+                    lbl[cr - 1, cc] = cnt; q.append((cr - 1, cc))
+                if cr + 1 < h and m[cr + 1, cc] and lbl[cr + 1, cc] == 0:
+                    lbl[cr + 1, cc] = cnt; q.append((cr + 1, cc))
+                if cc > 0 and m[cr, cc - 1] and lbl[cr, cc - 1] == 0:
+                    lbl[cr, cc - 1] = cnt; q.append((cr, cc - 1))
+                if cc + 1 < w and m[cr, cc + 1] and lbl[cr, cc + 1] == 0:
+                    lbl[cr, cc + 1] = cnt; q.append((cr, cc + 1))
+    return lbl, cnt

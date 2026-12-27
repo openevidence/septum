@@ -21,6 +21,7 @@
 #include "field_accel.hpp"
 #include "frontier_3d.hpp"
 #include "volume_cut.hpp"
+#include "two_phases.hpp"
 
 #if defined(__x86_64__) && defined(__GLIBC__) && defined(__GNUC__) && !defined(__clang__)
 #define SEPTUM_WIDE __attribute__((target_clones("arch=x86-64-v4", "arch=x86-64-v3", "default")))
@@ -430,6 +431,10 @@ PYBIND11_MODULE(_core, m) {
           nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
           nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"), py::arg("pool"));
+    m.def("two_phases", &phases::two_phases,
+          nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("gene"), nc("hill"), nc("start"),
+          py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
+          nc("k"), nc("kz"), py::arg("genes"), py::arg("hills"), py::arg("window"), py::arg("grain"), py::arg("tight"), py::arg("most"), py::arg("tile"), py::arg("threads"));
     m.def("rate_bound", &dual::rate_bound,
           nc("up"), nc("dn"), nc("no"), nc("keep"), py::arg("perimeter"),
           py::arg("rates"), py::arg("need"), py::arg("units_nats"), py::arg("arc_cost"), py::arg("threads"));
@@ -490,11 +495,14 @@ PYBIND11_MODULE(_core, m) {
     m.def("first_unique_xy", &accel::first_unique_xy, nc("X"), nc("Y"));
     m.def("fast_occupancy_xy", &accel::fast_occupancy_xy, nc("X"), nc("Y"), py::arg("side"), py::arg("tags"), py::arg("threads"));
     m.def("axis_connected", &accel::axis_connected, nc("values"), py::arg("room"));
-    py::class_<volcut::Tape, volcut::Surface>(m, "VolumeTape")
+    m.def("nuclear_bridge_half", &accel::nuclear_bridge_half, nc("cx"), nc("cy"), nc("cz"), nc("rms"), py::arg("threads"));
+    m.def("label_2d", &accel::label_2d, nc("mask"));
+    py::class_<volcut::Tape, volcut::Surface>(m, "VolumeTape", py::module_local())
         .def_readonly("planes", &volcut::Tape::z)
         .def_readonly("height", &volcut::Tape::h)
         .def_readonly("width", &volcut::Tape::w)
         .def_readonly("top", &volcut::Tape::top)
+        .def_readonly("contrast", &volcut::Tape::contrast)
         .def_property_readonly("size", &volcut::Tape::size)
         .def("ledger", &volcut::Tape::ledger)
         .def("keys", [](const volcut::Tape& x) { return volcut::to_array(x.key); })
@@ -503,7 +511,7 @@ PYBIND11_MODULE(_core, m) {
         })
         .def("cut", &volcut::cut)
         .def("compete", &volcut::compete);
-    py::class_<volcut::Reduced>(m, "VolumeReduced")
+    py::class_<volcut::Reduced>(m, "VolumeReduced", py::module_local())
         .def(py::init<volcut::Surface, volcut::I>())
         .def_readonly("pooled", &volcut::Reduced::pooled)
         .def("refine", &volcut::refine);

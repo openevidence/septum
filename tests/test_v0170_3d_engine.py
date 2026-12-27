@@ -23,7 +23,7 @@ def test_v0170_volume_cut_l1_matches_2d_dual_cut_bit_exact():
 
     f = sol._Field(x, y, None, sol._codes(g), None, None, 2, _core)
     s = 4.0
-    up, dn, no, seen, _ = f.votes(s, 1)
+    up, dn, no, seen, _, _ = f.votes(s, 1)
     mask_2d, ev_2d = sol._tissue(_core, up, dn, no, seen, threads=2, save=True, pooled=False)
 
     tape = f.volume_tape(s, 1, 1, projected=False)
