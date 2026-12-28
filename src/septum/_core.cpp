@@ -221,15 +221,18 @@ static py::array_t<u8> deal(In<i32> gene_, In<i64> Wq, In<i64> start_, i64 nx, i
         cut = (nx >= 2) ? std::clamp<i64>(cut, 1, nx - 1) : 0;
         std::vector<double> total(G, 0.0);
         for (i64 i = 0; i < n; ++i) total[gene[i]] += wq ? static_cast<double>(wq[i]) : 1.0;
-        std::vector<u8> side(2 * G, 0);
-        for (int part = 0; part < 2; ++part) {
-            const i64 a0 = part ? cut : 0, a1 = part ? nx : cut, wide = a1 - a0;
-            // Molecules of every gene in the order of their squares.
+        auto run_region = [&](i64 a0, i64 a1, i64 b0, i64 b1, u8* out_side) {
+            const i64 wide = a1 - a0, tall = b1 - b0;
+            if (wide <= 0 || tall <= 0) {
+                std::fill_n(out_side, G, u8(3));
+                return;
+            }
             std::vector<i64> first(G + 1, 0);
             auto each = [&](auto&& f) {
-                for (i64 b = 0; b < ny; ++b)
+                for (i64 b = b0; b < b1; ++b)
                     for (i64 a = a0; a < a1; ++a)
-                        for (i64 i = start[b * nx + a]; i < start[b * nx + a + 1]; ++i) f(i, b * wide + a - a0);
+                        for (i64 i = start[b * nx + a]; i < start[b * nx + a + 1]; ++i)
+                            f(i, (b - b0) * wide + (a - a0));
             };
             each([&](i64 i, i64) { ++first[gene[i] + 1]; });
             for (i64 g = 0; g < G; ++g) first[g + 1] += first[g];
@@ -243,12 +246,15 @@ static py::array_t<u8> deal(In<i32> gene_, In<i64> Wq, In<i64> start_, i64 nx, i
                     if (wq) mass[t] = static_cast<double>(wq[i]);
                 });
             }
-            // Per square: what was dealt to each half so far, and all there is.
-            std::vector<double> in(3 * ny * wide, 0.0);
+            std::vector<double> in(3 * tall * wide, 0.0);
             for (i64 t = 0; t < first[G]; ++t) in[3 * square[t] + 2] += wq ? mass[t] : 1.0;
             double held[2] = {0.0, 0.0};
             for (i64 q = 0; q < G; ++q) {
                 const i64 g = order[q];
+                if (first[g] == first[g + 1]) {
+                    out_side[g] = 3;  // absent in this spatial half (domain marker!)
+                    continue;
+                }
                 auto squares = [&](auto&& f) {
                     for (i64 i = first[g], j; i < first[g + 1]; i = j) {
                         double c = 0.0, self = 0.0;
@@ -272,14 +278,59 @@ static py::array_t<u8> deal(In<i32> gene_, In<i64> Wq, In<i64> start_, i64 nx, i
                 squares([&](i64 s, double c, double) { in[3 * s] += to[0] * c; in[3 * s + 1] += to[1] * c; });
                 held[0] += to[0] * total[g];
                 held[1] += to[1] * total[g];
-                side[part * G + g] = static_cast<u8>(k);
+                out_side[g] = static_cast<u8>(k);
+            }
+        };
+        std::vector<u8> side(2 * G, 0);
+        run_region(0, cut, 0, ny, side.data());
+        run_region(cut, nx, 0, ny, side.data() + G);
+        bool need_y[2] = {false, false};
+        for (i64 g = 0; g < G; ++g) {
+            if (side[g] == 3 && side[G + g] < 3) need_y[1] = true;
+            else if (side[G + g] == 3 && side[g] < 3) need_y[0] = true;
+            else if (side[g] == 2 || side[G + g] == 2) side[g] = side[G + g] = 2;
+        }
+        i64 ycut[2] = {0, 0};
+        std::vector<u8> yside(4 * G, 2);
+        for (int part = 0; part < 2; ++part) {
+            if (!need_y[part]) continue;
+            const i64 a0 = part ? cut : 0, a1 = part ? nx : cut;
+            std::vector<i64> rowc(ny, 0);
+            i64 tot_p = 0;
+            for (i64 b = 0; b < ny; ++b)
+                for (i64 a = a0; a < a1; ++a) {
+                    const i64 cnt = start[b * nx + a + 1] - start[b * nx + a];
+                    rowc[b] += cnt;
+                    tot_p += cnt;
+                }
+            i64 yc = 0;
+            for (i64 met = 0; yc < ny && 2 * met < tot_p; ++yc) met += rowc[yc];
+            yc = (ny >= 2) ? std::clamp<i64>(yc, 1, ny - 1) : 0;
+            ycut[part] = yc;
+            u8* s0 = yside.data() + (2 * part) * G;
+            u8* s1 = yside.data() + (2 * part + 1) * G;
+            run_region(a0, a1, 0, yc, s0);
+            run_region(a0, a1, yc, ny, s1);
+            for (i64 g = 0; g < G; ++g) {
+                if (s0[g] >= 2 || s1[g] >= 2) s0[g] = s1[g] = 2;
             }
         }
-        for (i64 g = 0; g < G; ++g)
-            if (side[g] == 2 || side[G + g] == 2) side[g] = side[G + g] = 2;
-        for (i64 b = 0; b < ny; ++b)
-            for (i64 a = 0; a < nx; ++a)
-                for (i64 i = start[b * nx + a]; i < start[b * nx + a + 1]; ++i) half[i] = side[(a < cut ? 1 : 0) * G + gene[i]];
+        for (i64 b = 0; b < ny; ++b) {
+            for (i64 a = 0; a < nx; ++a) {
+                const int part = (a < cut) ? 0 : 1;
+                const int opp = 1 - part;
+                const int yopp = (b < ycut[part]) ? 1 : 0;
+                for (i64 i = start[b * nx + a]; i < start[b * nx + a + 1]; ++i) {
+                    const i32 g = gene[i];
+                    if (side[opp * G + g] == 3) {
+                        half[i] = yside[(2 * part + yopp) * G + g];
+                    } else {
+                        const u8 v = side[opp * G + g];
+                        half[i] = (v < 3) ? v : u8(2);
+                    }
+                }
+            }
+        }
     }
     return half_;
 }
@@ -422,15 +473,16 @@ PYBIND11_MODULE(_core, m) {
     m.def("cell_sort", &cell_sort, nc("X"), nc("Y"), py::arg("side"), py::arg("nx"), py::arg("ny"));
     m.def("vote_map", [](In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
                          double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
-                         In<double> k, In<double> kz, i64 step, i64 rad, i64 tile, int threads) {
-              return packets::vote_map_impl<u16>(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, 1);
+                         In<double> k, In<double> kz, i64 step, i64 rad, i64 tile, int threads, const py::tuple& gone) {
+              return packets::vote_map_impl<u16>(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, 1, gone, false);
           }, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
-          nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"));
+          nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"), py::arg("gone") = py::tuple());
     m.def("vote_map_pooled", &packets::vote_map_impl<i32>,
           nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
-          nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"), py::arg("pool"));
+          nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"), py::arg("pool"),
+          py::arg("gone") = py::tuple(), py::arg("survey") = false);
     m.def("two_phases", &phases::two_phases,
           nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("gene"), nc("hill"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
@@ -518,6 +570,12 @@ PYBIND11_MODULE(_core, m) {
         .def_readonly("width", &volcut::Tape::w)
         .def_readonly("top", &volcut::Tape::top)
         .def_readonly("contrast", &volcut::Tape::contrast)
+        .def("survey", [](const volcut::Tape& x) {
+            py::array_t<double> table({static_cast<py::ssize_t>(x.sums.size()), static_cast<py::ssize_t>(7)});
+            double* dst = table.mutable_data();
+            for (size_t i = 0; i < x.sums.size(); ++i) std::copy_n(x.sums[i].data(), 7, dst + 7 * i);
+            return py::make_tuple(volcut::to_array(x.tile), table, x.tiles_x);
+        })
         .def_property_readonly("size", &volcut::Tape::size)
         .def("ledger", &volcut::Tape::ledger)
         .def("keys", [](const volcut::Tape& x) { return volcut::to_array(x.key); })
@@ -533,6 +591,6 @@ PYBIND11_MODULE(_core, m) {
     m.def("volume_sample", &volcut::sample, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
           nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"),
-          py::arg("pool"), py::arg("projected"));
+          py::arg("pool"), py::arg("projected"), py::arg("gone") = py::tuple());
     m.def("distinct", &distinct, nc("at"));
 }

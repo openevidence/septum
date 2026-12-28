@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <vector>
 #include "frontier_3d.hpp"
+#include "ground.hpp"
 #include "team.hpp"
 
 namespace volcut {
@@ -52,6 +53,11 @@ struct Tape {
     L h, w, z;
     double top = 0.0, contrast = 0.0;
     std::vector<L> key, up, dn, no;
+    // The sums of every tile that holds molecules: votes for tops, for passes and split ones, the two sums of contrast,
+    // and the two of power (see vote_packets.hpp).
+    std::vector<L> tile;
+    std::vector<std::array<double, 7>> sums;
+    L tiles_x = 0;
     L gross = 0;
 
     Tape(L planes, L rows, L cols) : h(rows), w(cols), z(planes) {
@@ -495,7 +501,7 @@ inline void merge_packets(std::vector<Packet>& pkts, Tape& frame, bool projected
 inline Surface sample(
     Buf<float> X, Buf<float> Y, Buf<I> Zl, Buf<u8> half, Buf<L> Wq, Buf<L> start,
     double side, L nx, L ny, double px, L h, L w, L layers,
-    Buf<double> k, Buf<double> kz, L step, L rad, L tile, int threads, L pool, bool projected
+    Buf<double> k, Buf<double> kz, L step, L rad, L tile, int threads, L pool, bool projected, const py::tuple& gone
 ) {
     if (!(px > 0.0) || h < 1 || w < 1 || layers < 1 || k.size() < 1 || kz.size() < 1 ||
         rad < 1 || step < 1 || tile < 1 || threads <= 0 || nx < 1 || ny < 1) {
@@ -523,6 +529,8 @@ inline Surface sample(
     const L samples = (layers - l0 + 1) / 2;
     const L z_out = projected ? 1 : ceildiv(samples, pool);
     auto frame = std::make_shared<Tape>(z_out, reps_y, reps_x);
+    const ground::Ground left_out(gone);
+    const double square = static_cast<double>(pool * step) * px;
     {
         py::gil_scoped_release go;
         L ry[4], rx[4];
@@ -555,7 +563,9 @@ inline Surface sample(
                                   layers / frontier3d::diameter(layers, K.mz())});
         bins.resize(static_cast<size_t>(tiles * bands));
         // Contrast is summed by tile and layer, so that it cannot depend on the number of workers.
-        std::vector<double> lifts(static_cast<size_t>(tiles * samples), 0.0), bulks(lifts.size(), 0.0);
+        std::vector<double> lifts(static_cast<size_t>(tiles * samples), 0.0), bulks(lifts.size(), 0.0), swells(lifts.size(), 0.0), stocks(lifts.size(), 0.0);
+        std::vector<std::array<L, 3>> counts(bins.size(), {0, 0, 0});
+        const L one = step / 2;
         for (L i = tiles; i < tiles * bands; ++i) bins[i].id = bins[i % tiles].id;
         auto boundary = [&](L j) {
             if (j == bands) return samples;
@@ -564,11 +574,14 @@ inline Surface sample(
         septum_mt::dynamic_pool(threads, static_cast<L>(bins.size()), [&](std::atomic<L>& next) {
             frontier3d::Buffer work;
             std::vector<Count> marks;
+            std::vector<u8> out;
             for (L bi; (bi = next.fetch_add(1)) < static_cast<L>(bins.size());) {
                 Packet& bin = bins[bi];
                 const L t = bin.id;
                 const L i0 = (t / tx) * tile, j0 = (t % tx) * tile;
                 const L i1 = std::min(i0 + tile, py_), j1 = std::min(j0 + tile, qx);
+                if (!left_out.open(out, i0 / pool, ceildiv(i1, pool), j0 / pool, ceildiv(j1, pool), square)) continue;
+                auto& count = counts[bi];
                 const L r0 = i0 * step - g, c0 = j0 * step - g;
                 const L H = (i1 - i0) * step + 2 * g, W = (j1 - j0) * step + 2 * g;
                 const L band = bi / tiles, left = boundary(band), right = boundary(band + 1);
@@ -584,18 +597,25 @@ inline Surface sample(
                 double big = 0.0;
                 for (L l = bottom; l <= top; l += 2) {
                     columns.sample(l, work.image.data());
-                    double lift = 0.0, bulk = 0.0;
+                    double lift = 0.0, bulk = 0.0, swell = 0.0, stock = 0.0;
                     for (L i = i0; i < i1; ++i) {
                         for (L j = j0; j < j1; ++j) {
                             const L gr = i * step + o, gc = j * step + o;
-                            if (gr >= h || gc >= w) continue;
                             const L at = ((i - i0) / pool) * wp + ((j - j0) / pool);
+                            if (gr >= h || gc >= w || out[at]) continue;
                             const double* a = work.image.data() + 2 * ((gr - r0) * W + (gc - c0));
                             const double* b = a + 1;
                             const double ca = *a, cb = *b;
                             if (ca == 0.0 && cb == 0.0) continue;
                             marks[at].seen = true;
                             if (ca + cb > big) big = ca + cb;
+                            // The place against the mean of its four neighbors one width away, in both halves.
+                            if (gr >= one && gr + one < h && gc >= one && gc + one < w) {
+                                const double ra = 0.25 * (a[2 * one] + a[-2 * one] + a[2 * one * W] + a[-2 * one * W]);
+                                const double rb = 0.25 * (b[2 * one] + b[-2 * one] + b[2 * one * W] + b[-2 * one * W]);
+                                swell += (ca - ra) * (cb - rb);
+                                stock += ca * cb;
+                            }
                             double gy = 0.0, gx = 0.0;
                             for (int q = 0; q < 4; ++q) {
                                 const L d = 2 * (ry[q] * W + rx[q]);
@@ -615,13 +635,15 @@ inline Surface sample(
                             bulk += (ca + ea) * (cb + eb);
                             const int va = sign2(ca, a[d], a[-d]);
                             const int vb = sign2(cb, b[d], b[-d]);
-                            if (va * vb == -1) ++marks[at].no;
-                            else if (va == 1 && vb == 1) ++marks[at].up;
-                            else if (va == -1 && vb == -1) ++marks[at].dn;
+                            if (va * vb == -1) ++marks[at].no, ++count[2];
+                            else if (va == 1 && vb == 1) ++marks[at].up, ++count[0];
+                            else if (va == -1 && vb == -1) ++marks[at].dn, ++count[1];
                         }
                     }
                     lifts[(bi % tiles) * samples + (l - l0) / 2] = lift;
                     bulks[(bi % tiles) * samples + (l - l0) / 2] = bulk;
+                    swells[(bi % tiles) * samples + (l - l0) / 2] = swell;
+                    stocks[(bi % tiles) * samples + (l - l0) / 2] = stock;
                     if (!projected && (((l / 2) + 1) % pool == 0 || l + 2 >= layers)) {
                         const L level = (l / 2) / pool;
                         for (L r = 0; r < hp; ++r) {
@@ -648,8 +670,24 @@ inline Surface sample(
         });
         merge_packets(bins, *frame, projected);
         double lift = 0.0, bulk = 0.0;
-        for (size_t i = 0; i < lifts.size(); ++i) { lift += lifts[i]; bulk += bulks[i]; }
+        for (double v : lifts) lift += v;
+        for (double v : bulks) bulk += v;
         frame->contrast = bulk > 0.0 ? lift / bulk : 0.0;
+        frame->tiles_x = tx;
+        for (L i = 0; i < tiles; ++i) {
+            std::array<double, 7> sum{};
+            for (L j = 0; j < bands; ++j) {
+                for (int q = 0; q < 3; ++q) sum[q] += static_cast<double>(counts[j * tiles + i][q]);
+            }
+            for (L j = 0; j < samples; ++j) {
+                sum[3] += lifts[i * samples + j];
+                sum[4] += bulks[i * samples + j];
+                sum[5] += swells[i * samples + j];
+                sum[6] += stocks[i * samples + j];
+            }
+            frame->tile.push_back(bins[i].id);
+            frame->sums.push_back(sum);
+        }
     }
     return frame;
 }

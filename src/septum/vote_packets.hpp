@@ -5,12 +5,14 @@
 #include <pybind11/pybind11.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <vector>
 
+#include "ground.hpp"
 #include "team.hpp"
 
 namespace packets {
@@ -168,7 +170,7 @@ template <class Count>
 inline py::tuple vote_map_impl(
     In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
     double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
-    In<double> k, In<double> kz, i64 step, i64 rad, i64 tile, int threads, i64 pool
+    In<double> k, In<double> kz, i64 step, i64 rad, i64 tile, int threads, i64 pool, const py::tuple& gone, bool survey
 ) {
     if (!(px > 0.0) || h < 1 || w < 1 || L < 1 || k.size() < 1 || kz.size() < 1 ||
         rad < 1 || step < 1 || tile < 1 || threads <= 0 || nx < 1 || ny < 1) {
@@ -195,6 +197,12 @@ inline py::tuple vote_map_impl(
     // so the product of what each of them sees is right on average, however few or many molecules there are.
     // Summed block by block and then over the blocks, so that no tiling can change it.
     double highest = 0.0, contrast = 0.0;
+    // Power is the same without a direction, one width around: the place against the mean of its four neighbors one width
+    // away, over the product of the levels.  A survey keeps the sums of every tile, for parts of the field to be judged:
+    // votes for tops, for passes and split ones, the two sums of contrast, and the two of power.
+    const ground::Ground left_out(gone);
+    const double square = static_cast<double>(pool * step) * px;
+    std::vector<std::array<double, 7>> sums;
     {
         py::gil_scoped_release go;
         std::fill(up, up + reps_y * reps_x, 0);
@@ -211,15 +219,20 @@ inline py::tuple vote_map_impl(
             rx[q] = static_cast<i64>(std::rint(rad * cs[q]));
         }
         std::vector<double> top(static_cast<size_t>(ty * tx), 0.0);
-        std::vector<double> rise(static_cast<size_t>(reps_y * reps_x), 0.0), level(static_cast<size_t>(reps_y * reps_x), 0.0);
+        std::vector<double> rise(static_cast<size_t>(reps_y * reps_x), 0.0), level(rise.size(), 0.0);
+        sums.assign(static_cast<size_t>(ty * tx), {});
         septum_mt::dynamic_pool(threads, ty * tx, [&](std::atomic<i64>& next) {
             const i64 most = tile * step + 2 * g;
             std::vector<i64> C;
             std::vector<double> T(static_cast<size_t>(2 * most * most));
             std::vector<double> A(static_cast<size_t>(2 * L * most * most));
+            std::vector<u8> out;
             for (i64 t; (t = next.fetch_add(1)) < ty * tx;) {
                 const i64 i0 = (t / tx) * tile, j0 = (t % tx) * tile;
                 const i64 i1 = std::min(i0 + tile, py_), j1 = std::min(j0 + tile, qx);
+                const i64 b0 = i0 / pool, a0 = j0 / pool, b1 = (i1 + pool - 1) / pool, a1 = (j1 + pool - 1) / pool;
+                if (!left_out.open(out, b0, b1, a0, a1, square)) continue;
+                auto& sum = sums[t];
                 const i64 r0 = i0 * step - g, c0 = j0 * step - g;
                 const i64 H = (i1 - i0) * step + 2 * g, W = (j1 - j0) * step + 2 * g;
                 const i64 bins = 2 * (W + 2) * (H + 2) * L;
@@ -230,7 +243,7 @@ inline py::tuple vote_map_impl(
                 for (i64 i = i0; i < i1; ++i) {
                     for (i64 j = j0; j < j1; ++j) {
                         const i64 gr = i * step + o, gc = j * step + o;
-                        if (gr >= h || gc >= w) continue;
+                        if (gr >= h || gc >= w || out[(i / pool - b0) * (a1 - a0) + j / pool - a0]) continue;
                         const i64 at = (i / pool) * reps_x + (j / pool);
                         for (i64 l = l0; l < L; l += 2) {
                             const double* a = A.data() + 2 * ((l * H + gr - r0) * W + gc - c0);
@@ -246,6 +259,13 @@ inline py::tuple vote_map_impl(
                                 gy += u * sn[q];
                                 gx += u * cs[q];
                             }
+                            const i64 one = step / 2;
+                            if (gr >= one && gr + one < h && gc >= one && gc + one < w) {
+                                const double ra = 0.25 * (a[2 * one] + a[-2 * one] + a[2 * one * W] + a[-2 * one * W]);
+                                const double rb = 0.25 * (b[2 * one] + b[-2 * one] + b[2 * one * W] + b[-2 * one * W]);
+                                sum[5] += (ca - ra) * (cb - rb);
+                                sum[6] += ca * cb;
+                            }
                             const double e = std::sqrt(gy * gy + gx * gx);
                             if (e > 0.0) {
                                 gy /= e;
@@ -260,13 +280,16 @@ inline py::tuple vote_map_impl(
                                   gr - dy >= 0 && gr - dy < h && gc - dx >= 0 && gc - dx < w)) continue;
                             const i64 d = 2 * (dy * W + dx);
                             const double ea = 0.5 * (a[d] + a[-d]), eb = 0.5 * (b[d] + b[-d]);
-                            rise[at] += (ca - ea) * (cb - eb);
-                            level[at] += (ca + ea) * (cb + eb);
+                            const double lift = (ca - ea) * (cb - eb), bulk = (ca + ea) * (cb + eb);
+                            rise[at] += lift;
+                            level[at] += bulk;
+                            sum[3] += lift;
+                            sum[4] += bulk;
                             const int va = sign2(ca, a[d], a[-d]);
                             const int vb = sign2(cb, b[d], b[-d]);
-                            if (va * vb == -1) ++no[at];
-                            else if (va == 1 && vb == 1) ++up[at];
-                            else if (va == -1 && vb == -1) ++dn[at];
+                            if (va * vb == -1) ++no[at], ++sum[2];
+                            else if (va == 1 && vb == 1) ++up[at], ++sum[0];
+                            else if (va == -1 && vb == -1) ++dn[at], ++sum[1];
                         }
                     }
                 }
@@ -279,7 +302,11 @@ inline py::tuple vote_map_impl(
         for (double v : level) levels += v;
         contrast = levels > 0.0 ? rises / levels : 0.0;
     }
-    return py::make_tuple(up_, dn_, no_, seen_, highest, contrast);
+    if (!survey) return py::make_tuple(up_, dn_, no_, seen_, highest, contrast);
+    py::array_t<double> table({static_cast<py::ssize_t>(ty * tx), static_cast<py::ssize_t>(7)});
+    double* dst = table.mutable_data();
+    for (size_t i = 0; i < sums.size(); ++i) std::copy_n(sums[i].data(), 7, dst + 7 * i);
+    return py::make_tuple(up_, dn_, no_, seen_, highest, contrast, table, tx);
 }
 
 }  // namespace packets

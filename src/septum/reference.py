@@ -119,16 +119,22 @@ def deal(gene, Wq, start, nx, ny, order):
     met = np.cumsum(np.bincount(col, minlength=nx))
     cut = max(1, min(nx - 1, int(np.searchsorted(2 * met, n)) + 1)) if (n and nx >= 2) else 0
     total = np.bincount(gene, weights=w, minlength=G)
-    side = np.zeros((2, G), dtype=np.uint8)
     last = lambda v: float(np.cumsum(v)[-1]) if v.size else 0.0      # summed in order, as in C++
-    for part, (a0, a1) in enumerate(((0, cut), (cut, nx))):
-        here = np.nonzero((col >= a0) & (col < a1))[0]
-        sq = row[here] * (a1 - a0) + col[here] - a0
-        every = np.bincount(sq, weights=w[here], minlength=ny * (a1 - a0))
+
+    def run_region(a0: int, a1: int, b0: int, b1: int) -> np.ndarray:
+        out_s = np.full(G, 3, dtype=np.uint8)
+        if a1 <= a0 or b1 <= b0:
+            return out_s
+        here = np.nonzero((col >= a0) & (col < a1) & (row >= b0) & (row < b1))[0]
+        sq = (row[here] - b0) * (a1 - a0) + (col[here] - a0)
+        every = np.bincount(sq, weights=w[here], minlength=(b1 - b0) * (a1 - a0))
         dealt = np.zeros((2, every.size))
         held = [0.0, 0.0]
         for g in order:
             mine = gene[here] == g
+            if not np.any(mine):
+                out_s[g] = 3
+                continue
             s, inv = np.unique(sq[mine], return_inverse=True)
             c = np.bincount(inv, weights=w[here][mine], minlength=s.size)
             own_self = np.bincount(inv, weights=w[here][mine] ** 2, minlength=s.size)
@@ -144,9 +150,30 @@ def deal(gene, Wq, start, nx, ny, order):
                 share = 0.5 if q == 2 else float(q == t)
                 dealt[t, s] += share * c
                 held[t] += share * float(total[g])
-            side[part, g] = q
-    side[:, (side[0] == 2) | (side[1] == 2)] = 2
-    return side[(col < cut).astype(np.int64), gene].astype(np.uint8)
+            out_s[g] = q
+        return out_s
+
+    side = np.stack([run_region(0, cut, 0, ny), run_region(cut, nx, 0, ny)], axis=0)
+    both_present = (side[0] < 3) & (side[1] < 3)
+    side[:, both_present & ((side[0] == 2) | (side[1] == 2))] = 2
+    ycut = [0, 0]
+    yside = np.full((2, 2, G), 2, dtype=np.uint8)
+    for part, (a0, a1) in enumerate(((0, cut), (cut, nx))):
+        if np.any((side[1 - part] == 3) & (side[part] < 3)):
+            hp = np.nonzero((col >= a0) & (col < a1))[0]
+            rc = np.cumsum(np.bincount(row[hp], minlength=ny))
+            yc = max(1, min(ny - 1, int(np.searchsorted(2 * rc, hp.size)) + 1)) if (hp.size and ny >= 2) else 0
+            ycut[part] = yc
+            yside[part, 0] = run_region(a0, a1, 0, yc)
+            yside[part, 1] = run_region(a0, a1, yc, ny)
+            bad = (yside[part, 0] >= 2) | (yside[part, 1] >= 2)
+            yside[part, :, bad] = 2
+    part_idx = (col >= cut).astype(np.int64)
+    opp_idx = 1 - part_idx
+    base_h = side[opp_idx, gene]
+    yopp_idx = np.where(part_idx == 0, (row < ycut[0]).astype(np.int64), (row < ycut[1]).astype(np.int64))
+    y_h = yside[part_idx, yopp_idx, gene]
+    return np.where(base_h == 3, y_h, np.where(base_h < 3, base_h, 2)).astype(np.uint8)
 
 
 def by_place(half, X, Y, gene, start, side, nx, ny, square, threads):
@@ -239,14 +266,29 @@ def passes(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, unit
         up[b] = a
         mass[a] += mass[b]
         mass[b] = 0.0
-    total = squares = 0.0
+    total = mlogm = 0.0
     for q in mass.tolist():
-        total += q
-        squares += q * q
-    return int(v.size), low, (total * total / squares if squares > 0.0 else 0.0)
+        if q > 0.0:
+            total += q
+            mlogm += q * math.log(q)
+    return int(v.size), low, (math.exp(math.log(total) - mlogm / total) if total > 0.0 else 0.0)
 
 
-def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, block=1):
+def _left_out(gone, y: float, x: float) -> bool:
+    """Does any sheet of tissue found earlier hold this place?"""
+    for of, h, w, side in gone:
+        key = min(max(int(math.floor(y / side)), 0), h - 1) * w + min(max(int(math.floor(x / side)), 0), w - 1)
+        if of.dtype == np.bool_:
+            if of.reshape(-1)[key]:
+                return True
+        else:
+            at = int(np.searchsorted(of, key))
+            if at < of.size and of[at] == key:
+                return True
+    return False
+
+
+def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, gone=(), block=1, survey=False):
     py_ = (h + step - 1) // step
     qx = (w + step - 1) // step
     m = int(k.size) - 1
@@ -266,8 +308,13 @@ def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, 
     H, W = h + 2 * g, w + 2 * g
     C0, n0 = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, 0, px, r0, c0, L, H, W)
     C1, n1 = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, 1, px, r0, c0, L, H, W)
+    tile = ((tile + block - 1) // block) * block
+    tx = (qx + tile - 1) // tile
+    sums = np.zeros((((py_ + tile - 1) // tile) * tx, 7), dtype=np.float64)
     if n0 + n1 == 0:
-        return up, dn, no, seen, 0.0, 0.0
+        return (up, dn, no, seen, 0.0, 0.0) + ((sums, tx) if survey else ())
+    square = float(block * step) * px
+    out = [[_left_out(gone, (i + 0.5) * square, (j + 0.5) * square) for j in range((qx + block - 1) // block)] for i in range((py_ + block - 1) // block)]
     A = _blur(C0, k, kz)
     B = _blur(C1, k, kz)
     highest = 0.0
@@ -279,9 +326,10 @@ def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, 
         ar = gr - r0
         for j in range(qx):
             gc = j * step + o
-            if gc >= w:
+            if gc >= w or out[i // block][j // block]:
                 continue
             ac = gc - c0
+            total = sums[(i // tile) * tx + j // tile]
             for l in range(l0, L, 2):
                 ca = float(A[l, ar, ac]); cb = float(B[l, ar, ac])
                 if ca == 0.0 and cb == 0.0:
@@ -289,6 +337,11 @@ def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, 
                 seen[i, j] = True
                 if ca + cb > highest:
                     highest = ca + cb
+                one = step // 2
+                if gr >= one and gr + one < h and gc >= one and gc + one < w:
+                    ra, rb = (0.25 * (float(S[l, ar, ac + one]) + float(S[l, ar, ac - one]) + float(S[l, ar + one, ac]) + float(S[l, ar - one, ac])) for S in (A, B))
+                    total[5] += (ca - ra) * (cb - rb)
+                    total[6] += ca * cb
                 gy = 0.0; gx = 0.0
                 for q in range(4):
                     u = (A[l, ar + ry[q], ac + rx[q]] + B[l, ar + ry[q], ac + rx[q]]) - (A[l, ar - ry[q], ac - rx[q]] + B[l, ar - ry[q], ac - rx[q]])
@@ -305,14 +358,19 @@ def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, 
                 bp, bm = float(B[l, ar + dy, ac + dx]), float(B[l, ar - dy, ac - dx])
                 ea, eb = 0.5 * (ap + am), 0.5 * (bp + bm)
                 sites.append((l, i, j, (ca - ea) * (cb - eb), (ca + ea) * (cb + eb)))
+                total[3] += sites[-1][3]
+                total[4] += sites[-1][4]
                 va = 1 if (ca > ap and ca > am) else (-1 if (ca < ap and ca < am) else 0)
                 vb = 1 if (cb > bp and cb > bm) else (-1 if (cb < bp and cb < bm) else 0)
                 if va * vb == -1:
                     no[i, j] += 1
+                    total[2] += 1.0
                 elif va == 1 and vb == 1:
                     up[i, j] += 1
+                    total[0] += 1.0
                 elif va == -1 and vb == -1:
                     dn[i, j] += 1
+                    total[1] += 1.0
     rise, level = {}, {}                                              # summed block by block, then over the blocks, as in C++
     for l, i, j, r, v in sorted(sites, key=lambda q: q[:3]):
         at = (i // block, j // block)
@@ -322,7 +380,7 @@ def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, 
     for at in sorted(rise):
         rises += rise[at]
         levels += level[at]
-    return up, dn, no, seen, highest / float(PART * PART), (rises / levels if levels > 0.0 else 0.0)
+    return (up, dn, no, seen, highest / float(PART * PART), (rises / levels if levels > 0.0 else 0.0)) + ((sums, tx) if survey else ())
 
 
 def depth_votes(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads):
@@ -558,9 +616,9 @@ def distinct(at: np.ndarray):
     return u.astype(np.int64), inv.astype(np.int32)
 
 
-def vote_map_pooled(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, pool_b):
-    up, dn, no, seen, top, contrast = vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, pool_b)
-    return pool(up, pool_b), pool(dn, pool_b), pool(no, pool_b), (pool(seen, pool_b) > 0), top, contrast
+def vote_map_pooled(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, pool_b, gone=(), survey=False):
+    up, dn, no, seen, *rest = vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, gone, pool_b, survey)
+    return pool(up, pool_b), pool(dn, pool_b), pool(no, pool_b), (pool(seen, pool_b) > 0), *rest
 
 
 def rate_bound(up, dn, no, keep, perimeter, rates, need, units_nats, arc_cost, threads):

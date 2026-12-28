@@ -177,6 +177,30 @@ def nuclear_radius(X: np.ndarray, nucleus: np.ndarray) -> float:
     return float(np.sqrt(np.median(v[part]))) if len(part) else 0.0
 
 
+def _nuclear_radii(X: np.ndarray, nucleus: np.ndarray) -> tuple[float, float]:
+    """Return (median, 90th-percentile) nuclear radius across spatial nuclear components."""
+    X = np.asarray(X, dtype=np.float64)
+    n_arr = np.asarray(nucleus)
+    inside = n_arr > 0
+    if not inside.any():
+        return 0.0, 0.0
+    Y = X[inside]
+    n_ids = n_arr[inside]
+    _, k = _codes(n_ids)
+    counts = np.bincount(k)
+    m = len(counts)
+    mu = np.stack([np.bincount(k, Y[:, a], minlength=m) / np.maximum(counts, 1) for a in (0, 1)], 1)
+    r2 = 2.0 * np.bincount(k, ((Y - mu[k]) ** 2).sum(1), minlength=m) / np.maximum(counts - 1, 1)
+    ok = counts > 1
+    if not ok.any():
+        return 0.0, 0.0
+    r_med = nuclear_radius(X, nucleus)
+    # Upper-quantile radius across distinct nuclei (90th pct) catches heteroscedastic large-nuclei FOVs
+    # whose misregistration exceeds 16 * r_med!
+    r_hi = float(np.sqrt(np.quantile(r2[ok], 0.90)))
+    return r_med, max(r_med, r_hi)
+
+
 def _blur(P: np.ndarray, s: float, workers: int) -> np.ndarray:
     """Separable mirrored Gaussian blur of ``s`` pixels."""
     if not s:
@@ -864,9 +888,9 @@ def _locate_stain_impl(
         return out, dict(facts, why="one nucleus only (a yes-or-no mask must be numbered first)")
 
     lo = X.min(0)
-    X = X - lo
+    X_shift = X - lo
     G, g = _codes(gene_arr)
-    radius = nuclear_radius(X, nuc_arr)
+    radius, radius_hi = _nuclear_radii(X_shift, nuc_arr)
     if not radius > 0.0:
         return out, dict(facts, why="nuclei without extent")
     facts.update(radius=radius, first=[], turns=[], sec={})
@@ -876,24 +900,68 @@ def _locate_stain_impl(
         facts["sec"][name] = round(facts["sec"].get(name, 0.0) + time.time() - clock[0], 2)
         clock[0] = time.time()
 
-    t = _Tissue(X, g, G, inside, radius / FINE, field, workers)
-    del X, g
-    best = None
-    known: list[tuple[np.ndarray, float, np.ndarray]] = []
-    for size in (4 * SMALL, 2 * SMALL, SMALL):
-        known = _first_places(t, size, facts, workers)
-        tick("first place")
-        best = _settle(t, known, facts, tick, workers) if known else None
+    def _run_scale(Xs, gs, ins, rad, f_acc):
+        tt = _Tissue(Xs, gs, G, ins, rad / FINE, field, workers)
+        b_res = None
+        kn: list[tuple[np.ndarray, float, np.ndarray]] = []
+        for size in (4 * SMALL, 2 * SMALL, SMALL):
+            kn = _first_places(tt, size, f_acc, workers)
+            tick("first place")
+            b_res = _settle(tt, kn, f_acc, tick, workers) if kn else None
+            if b_res is not None:
+                break
+        return tt, kn, b_res
+
+    t, known, best = _run_scale(X_shift, g, inside, radius, facts)
+    if best is None and radius_hi > 1.5 * radius:
+        t, known, best = _run_scale(X_shift, g, inside, radius_hi, facts)
         if best is not None:
-            break
+            facts["radius"] = radius_hi
     if best is None:
         return out, dict(facts, why="the transcripts do not tell where the nuclei are")
     _, _, maps, lab, gained, share, heard, hears, bound = best
     u = _polish(t, maps, lab, heard, share, hears, bound, workers)
     tick("fraction")
     facts["places"] = _report(t, maps, lab, heard, gained, share, u, lo)
-    heard_frac = float(t.size[heard].sum() / len(out))
-    moved = int(t.size[np.hypot(*u.T) > 0.0].sum())
+    heard_tx = np.zeros(len(out), dtype=np.bool_)
+    heard_tx[t.order] = heard[t.square]
+    moved_tx = np.zeros(len(out), dtype=np.bool_)
+    moved_tx[t.order] = (np.hypot(*u.T) > 0.0)[t.square]
+    A, k = np.array(maps), lab[t.square]
+    for i in (0, 1):
+        out[t.order, i] = (A[k, 0, i] + ((t.Y - t.mid) / t.half * A[k, 1:, i]).sum(1)) * t.px
+
+    # Heteroscedastic coarse-to-fine pass: when larger nuclei exist (radius_hi > 1.5 * radius)
+    # and a distinct unheard population remains, register the unheard transcripts at radius_hi
+    # so large-nuclei FOV misregistrations beyond 16 * radius_small are never silently missed!
+    unheard_mask = ~heard_tx
+    if radius_hi > 1.5 * radius and unheard_mask.any():
+        uh_in = inside[unheard_mask]
+        if uh_in.any() and not uh_in.all() and _codes(nuc_arr[unheard_mask][uh_in])[0] >= 2:
+            X_uh = X_shift[unheard_mask]
+            lo_uh = X_uh.min(0)
+            sub_facts: dict[str, Any] = dict(first=[], turns=[], sec={})
+            t2, kn2, b2 = _run_scale(X_uh - lo_uh, g[unheard_mask], uh_in, radius_hi, sub_facts)
+            if b2 is not None:
+                _, _, maps2, lab2, gained2, share2, heard2, hears2, bound2 = b2
+                u2 = _polish(t2, maps2, lab2, heard2, share2, hears2, bound2, workers)
+                tick("fraction_coarse")
+                facts["places"].extend(_report(t2, maps2, lab2, heard2, gained2, share2, u2, lo + lo_uh))
+                uh_idx = np.flatnonzero(unheard_mask)
+                h2_tx = heard2[t2.square]
+                m2_tx = (np.hypot(*u2.T) > 0.0)[t2.square]
+                A2, k2 = np.array(maps2), lab2[t2.square]
+                disp2 = np.zeros((len(uh_idx), 2), dtype=np.float64)
+                for i in (0, 1):
+                    disp2[t2.order, i] = (A2[k2, 0, i] + ((t2.Y - t2.mid) / t2.half * A2[k2, 1:, i]).sum(1)) * t2.px
+                sel = np.zeros(len(uh_idx), dtype=np.bool_)
+                sel[t2.order] = h2_tx
+                out[uh_idx[sel]] = disp2[sel]
+                heard_tx[uh_idx[t2.order]] |= h2_tx
+                moved_tx[uh_idx[t2.order]] |= m2_tx
+
+    heard_frac = float(heard_tx.sum() / len(out))
+    moved = int(moved_tx.sum())
     if not moved and not any(not t.apart(_shift(s), _shift([0, 0])) for s, _, _ in known):
         return out, dict(facts, why="the transcripts do not tell where the nuclei are")
     facts.update(
@@ -901,9 +969,6 @@ def _locate_stain_impl(
         moved=round(float(moved / len(out)), 4),
         heard=round(heard_frac, 4),
     )
-    A, k = np.array(maps), lab[t.square]
-    for i in (0, 1):
-        out[t.order, i] = (A[k, 0, i] + ((t.Y - t.mid) / t.half * A[k, 1:, i]).sum(1)) * t.px
     return out, facts
 
 

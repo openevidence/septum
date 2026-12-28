@@ -2,105 +2,107 @@
 
 **SEPTUM** is a zero-tuning-knob spatial transcript-to-cell segmentation engine for 2D and 3D subcellular spatial transcriptomics (Xenium, CosMx SMI, MERFISH/MERSCOPE, Stereo-seq, and 2 µm binned Visium HD).
 
-Version 0.23.0 adds **unseeded-cell recovery in prior-guided mode** (inferring the fraction of stained nuclei via a 50/50 point-null Bayesian occupancy model in C++20 `missed_fit` and `nuclear_tops` with zero SciPy calls), **zero-SciPy 2D/3D spatial-disk split-gene nuclear vouching** for low-depth fields (`+13.03 pp` on 1/10-depth Open-6, `+26.30 pp` on 1/10-depth Xenium, `+2.34 pp` on 144 held-out U-2 OS fields), and **continuous minimax reach interpolation**, while keeping **100% bit-exact stain-free accuracy**, **zero new empirical cliff constants** (`0` added Python AST literals vs. 0.22.0; open empirical constants unchanged at 10 in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)), and **0 false calls** across all 5 null classes and 12 extended adversarial null families.
+Version 0.24.0 introduces **multi-compartment local-ground decomposition** (`ground.hpp` and `_kinds`, preventing large or dimmer cell populations from being erased alongside dense small cells), **dual-agreement guided reach and competing-claim posterior calibration** (eliminating all zero-posterior calls on assigned molecules — strictly zero-clip in prior-guided mode via `_claimed(p, q)` and carrying a 1e-6 numerical floor in stain-free mode on rare outermost valley pixels — while lifting guided cytoplasmic AUROC across real tissues), **five structural robustness fixes** (Shannon effective cell-count support for heavy-tailed transcript depth, orthogonal cross-fitting for spatial-domain marker genes, 2–6 plane and mixed monolayer+3D guided segmentation, coarse-to-fine heteroscedastic stain-shift registration, and exact mass-weighted nuclear homing), and **bit-exact weighted row-aggregation invariance**, while keeping **0 false calls** across all 5 null classes and 16 extended adversarial null families.
 
-Confirmed blind in a single pre-registered evaluation on the untouched 232.65M-molecule **10x Xenium Prime 5K FFPE Human Lymph Node Reactive Hyperplasia** section (49 tiles with >= 100 cells, 707,346 unique cells / 718,155 tile cell pieces; raw per-tile receipts in [benchmarks/lymph_node_once.json](benchmarks/lymph_node_once.json), alongside [benchmarks/prostate_once.json](benchmarks/prostate_once.json)), frozen 0.23.0 passes **9 of 9 pre-registered predictions** over 0.22.0: half of nuclei missing rises 0.3359 to **0.5217** (+18.58 pp, 48/49 tiles won, vs. 0.3477 for the best fixed circle), a quarter of nuclei present rises 0.1894 to **0.4557** (+26.63 pp, 45/49 tiles won), half of nuclei at 1/3 depth rises 0.3207 to **0.4960** (48W/0L/1T) and at 1/10 depth rises 0.2952 to **0.4214** (41W/5L/3T), inner-45% cores with half missing rises 0.4022 to **0.5474** (+14.52 pp, 49/49 clean sweep), all nuclei at 1/10 depth rises 0.6051 to **0.6174** (+1.23 pp), and stain-free is **49/49 bit-identical** (0.3545). Across **144 held-out U-2 OS fields**, guided F1 jumps 0.7824 to **0.8058** (+2.34 pp) and fg ARI jumps 0.7479 to **0.7721** (+2.42 pp); across **S-BIAD3825 MERSCOPE** (24.3M tx, 6 regions), guided F1 rises or ties on **6/6 regions** (0.9010 to **0.9014**) with 6/6 bit-exact stain-free; and on simulated partial-nuclei fields (50 tx/cell, 80% stained), wrong-cell spillover drops 191x on gapped tissue (0.1721 to **0.0009**, F1 0.8264 to **0.9991**) and 2.7x on packed tissue (0.1610 to **0.0599**, F1 0.8166 to **0.9364**).
+Across **144 held-out U-2 OS fields**, stain-free F1 rises from 0.6329 to **0.6729** (+4.00 pp, fg ARI 0.6197 to **0.6495**); across **S-BIAD3825 MERSCOPE** (24.3M tx, 6 regions), stain-free F1 mean rises from 0.6439 to **0.6528** (+0.89 pp: 7M +4.69 pp, 7C +4.11 pp, 7H +1.30 pp) with 6/6 faster stain-free runtime and 6/6 exact guided parity (0.9014); across **49 Xenium Prime 5K FFPE Human Lymph Node tiles** (232.65M tx), stain-free F1 rises from 0.3538 to **0.3673** (+1.35 pp, fg ARI 0.4382 to **0.4694**) and guided AUROC rises from 0.6379 to **0.6758** (+3.79 pp); and across 243 multi-tissue tiles (95 Ovary, 43 Brain, 56 Prostate, 49 Lymph Node), zero-posterior assigned calls drop from 4,524,903 to **0**.
 
-## What's new in 0.23.0
+## What's new in 0.24.0
 
-- **Unseeded-cell recovery with 50/50 point-null occupancy model (`field_accel.hpp`, `_core.cpp`, `solver.py`, `reference.py`):** Compares nuclear-gene enrichment (`K.nuclear_tops`) across seeded and unseeded density hills and fits a 20-grid occupancy model (`K.missed_fit`, parallelized across threads in C++20 with bit-exact `CPU == reference.py` parity) placing a 0.5 point-null prior on complete staining (`q = 1`). When substantial unstained cells exist, missing hills are claimed as de novo cells and reach is calibrated strictly from given nuclei, preventing stained cells from spilling over into unstained neighbors while keeping `0` added cells on complete synthetic tissues and `0` false calls across all noise and blurred controls.
-- **Zero-SciPy 2D/3D spatial-disk split-gene nuclear vouching (`solver.py`):** When coarse stain-free density is silent on low-depth or sparse tissues, partitions transcripts strictly by nearest nuclear centroid inside each uniform 2D disk (`R^2 = 2 * mean(d^2)`) or 3D ball (`R^2 = (5/3) * mean(d^2)`) using C++20 `K.nearest` (zero SciPy imports), excludes the full coarse block for leave-one-out gene tables, requires symmetric `2 * min(E_0, E_1)` agreement across both gene halves, and enforces majority inner-core self-label occupancy (`p_self > 0.5`), rescuing 1/10-depth Open-6 (+13.03 pp, Xenium +26.30 pp) and sparse U-2 OS fields (+2.34 pp) with **0/12** leaks on 7–10 µm blurred Open-6 tissue, **0** on 10 µm blurred Ileum, **0/18** on 15–40 µm blurred tissues with priors, and **0/18** on compact 4 µm painted fake disks over smoothed tissue.
-- **Continuous minimax reach interpolation & warning polish (`solver.py`, `reference.py`):** Replaces discrete `s/8` reach bin snapping with continuous linear interpolation (raising float32-vs-float64 ARI on Ileum from 0.8486 to 0.8933 with exact `reference.nearest` squared-distance parity) and clarifies the 3D-to-2D `UserWarning` message (`"Axial (z) layers did not separate; using 2D segmentation."`).
-- **Honest tradeoffs, DAPI microscopy verification, & blind Lymph Node caveats vs. 0.22.0:**
-  1. **Blind Lymph Node all-nuclei caveats (49 tiles, 707,346 unique cells / 718,155 tile cell pieces):** (a) All-nuclei F1 is level with plain 5 µm circles (0.7149 vs. 0.7209; molecule-weighted 0.709 vs. 0.707); (b) all-nuclei fg ARI is 0.3063 vs. 0.8182 for 5 µm circles (10% unassigned vs. 6%, 0.0160 below 0.22.0's 0.3223); (c) the -0.0055 all-nuclei F1 dip vs. 0.22.0 (0.7204 to 0.7149) comes from 3 small tiles (681, 1,464, and 1,018 cells, accounting for 338 of 345 added cells; 46 of 49 tiles lose nothing); (d) at 1/10 depth, 3 small tiles return 0 cells (vs. 4 in 0.22.0).
-  2. **Direct DAPI microscopy verification of extra all-nuclei cells:** With all nuclei given, the few added de novo cells sit on an unsegmented DAPI nucleus 4x–6x as often as chance in prostate (32.8% vs. 5.4%, 1,384 cells) and ovary (20.4% vs. 5.0%, 626 cells), though most remain errors; in the blind lymph node confirmation (344 added cells across 3 small tiles out of 707,346 cells), DAPI does not support them (15.7% vs. 12.1% chance) and they are counted as errors.
-  3. **Guided runtime & minor complete-nuclei tradeoffs:** Unseeded-cell checking adds +10% to +25% guided wall time on typical tissues (MERSCOPE-6 +7% to +9%; blind lymph node 1.16x all nuclei [4.4 to 5.1 s/tile] and 1.45x half nuclei; CosMx lung 6 +14%, lung 9 +17%, lung 12 +43% where second-pass width refinement triggers on 253 added cells) and +10 to +107 MiB peak host RSS on 3M–4M CosMx prior runs while leaving stain-free wall time and outputs unchanged (6/6 Open-6 and 6/6 MERSCOPE stain-free bit-exact). Complete-nuclei F1 shifts slightly on Open-6 mean (0.6898 to 0.6877, -0.21 pp; median 1:many F1 rises 0.6583 to 0.6591 and median IoU rises 0.8114 to 0.8137, while mean IoU rises 0.8102 to 0.8106) and Brain 3-tile mean (0.7438 to 0.7359, -0.79 pp).
+- **Multi-compartment local-ground decomposition (`ground.hpp`, `volume_cut.hpp`, `vote_packets.hpp`, `solver.py`, `reference.py`):** Estimates local background across spatial tiles and iteratively peels distinct cell-size or transcript-rate compartments (`_kinds`), curing global-rate and heteroscedastic erasure (synthetic mixed-slide ARI 0.0000 to **0.9920** and 0.0023 to **0.9869**, nuclear retention 0.000 to **1.000** and 0.030 to **0.998**) while lifting stain-free accuracy on U-2 OS (+4.00 pp on 144 held-out fields), MERSCOPE 7M/7C/7H (+4.69 / +4.11 / +1.30 pp), Human Lymph Node (+1.35 pp F1 / +3.12 pp fg ARI), Brain (+0.67 pp), and Ileum (+0.55 pp).
+- **Dual-agreement guided reach & zero-clip prior-guided competing-claim posterior (`solver.py`):** Ends guided cell reach where both density hills (`least` and `most`) and dyadic-grid radial molecule density (`_places` and `_faded`) stop falling, and computes molecule posteriors midway between `least` and `most` (or density above the reach if higher) discounted by the second-nearest nucleus via `_claimed(p, q) = p (1 - q) / (1 - p q)`. Zero assigned molecules receive `posterior == 0.0` anywhere (strictly zero-clip in prior-guided mode; stain-free mode averages split-half agreement with hill own-share and applies a 1e-6 floor on the rare outermost valley pixels — 138 of 10.61M Open-6 molecules and 2,187 across 144 U-2 OS fields — where both vanish); over 345 development sets and 15 conditions, calibration error falls from 0.167 to **0.146** (AUROC 0.729 to **0.731**); on heteroscedastic posterior stress tests, guided AUROC jumps from 0.0115 in 0.23.0 (0.004 in 0.22.0) to **0.7834** (Part A) and 0.1272 to **0.9850** (Part B, min 0.9581; stain-free 0.2310 to **0.9153**); and on isolated full-field cells (12 scenes, true radius 6), mean reach falls from 14.7 to **10.1** (14.8 to **8.06** on the stress fixture), background taken falls from 97% to **63%** (98% to **50%**), and unsegmented-cell spillover falls from 21% to **4%**.
+- **Five structural robustness fixes & weighted row-aggregation invariance (`passage.hpp`, `_core.cpp`, `stainmap.py`, `solver.py`, `reference.py`):**
+  1. **Heavy-tailed transcript depth (`passage.hpp`, `solver.py`):** Replaces quadratic effective count with Shannon effective count `exp(H)` plus occupied-support checking (3-bright-cell stress ARI 0.000 to **0.9852**, 63.4/64 cells recovered).
+  2. **Spatial-domain marker genes (`_core.cpp`, `reference.py`):** Cross-fits genes absent from one x-half along the orthogonal y-median instead of sending them to `by_place` (domain ARI 0.0201 to **0.9819**, 100% assigned).
+  3. **Mixed monolayer+3D & thin 2–6 plane guided 3D stacks (`solver.py`):** Uses positive-spread median for axial separation in `_depth()` and lowers `_layers()` guided minimum layer floor from `2 * RING + 1` (7) to 2 (mixed ARI 0.5228 to **1.0000**, 6-plane ARI 0.5271 to **0.9737**).
+  4. **Heteroscedastic stain-shift registration (`stainmap.py`):** Adds a coarse upper-quantile nuclear-radius registration pass (`radius_hi > 1.5 * radius`) over unheard transcripts so displaced large-nuclei subpopulations are registered instead of returning `"sound"` (false `"sound"` 5/5 to **0/5**, shift error -35.87 µm recovered).
+  5. **Mass-weighted inputs & row-aggregation invariance (`solver.py`):** Weights `_homes`, `_lean`, and Voronoi seeds consistently by molecule weight (cytoplasm accuracy 0.6631 to **1.0000**, nuclear own-share 0.1002 to **1.0000**) and aggregates identical `(x, y, [z], gene, [prior])` weighted rows with signed-zero canonicalization and overflow-safe prescaling (**0** diffs under row splitting).
+- **Honest limitations, caveats, & audited constants vs. 0.23.0:**
+  1. **Guided reach with wide empty margins (known limit):** When an empty glass margin (e.g. 100 µm) surrounds isolated cells, the tissue edge counts as the last density fall so the dual-agreement cap does not shorten reach (97% background taken before and after, no worse than 0.23.0).
+  2. **Development calibration & narrow regressions:** Across 345 development sets (40 candidate forms compared on dev sets before selecting this form; blind evaluation pending), full-depth guided segmentation changes reach in only 1 of 1,379 runs; at 1/10 and 1/30 thinned depth, 16 of 4,137 runs lose more than 0.1 foreground ARI (at most 0.59, while mean F1 is unchanged; on 1/10-depth Open-6, Xenium healthy kidney dips 0.6791 to 0.5925 while the other 5 slides hold parity). Guided posterior AUROC dips -0.026 on full-depth Brain, and calibration error rises 0.13 to 0.18 on isolated cells over thin background.
+  3. **Stain-free width shifts & guided runtime:** Local-ground subtraction shifts single-population stain-free width by 1 rung on CosMx lung 6 (0.4122 to 0.3876, -2.46 pp) and MERSCOPE 14M/14C/14H (-1.45 to -1.80 pp), while lifting 144 held-out U-2 OS (+4.00 pp), MERSCOPE 7M/7C/7H (+4.69 / +4.11 / +1.30 pp; 6-region mean +0.89 pp), Lymph Node (+1.35 pp), Brain (+0.67 pp), and Ileum (+0.55 pp). Two-phase EM cell-type swallowing on shared-gene flat disks remains unchanged (every tested global or per-hill weight attenuation cost -3.2 to -11.3 pp on real U-2 OS). Dyadic-grid density evaluation (`_places`) adds +12% to +25% guided wall time on large slides (MERSCOPE-6 +18% to +30%, CosMx prior +16% to +18%, +98 to +129 MiB host RSS on 3M–4M CosMx prior runs (+28.7 MiB on 1.15M FOV 1)) while MERSCOPE-6 stain-free runs 2% to 5% faster.
+  4. **Audited empirical constants (`C3_CONSTANT_AUDIT.md`):** Open empirical constants are transparently updated from 10 to **12**: inter-decile heterogeneity quantiles `(0.1, 0.9)` were verified `HARMLESS_FLAT` under 0.5x/2x perturbation, while the density-fall certainty factor (`1 * log(n)`) and midway posterior interpolation (`1/2`) are non-flat design choices documented in [METHOD.md](METHOD.md) and [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
 
-## Extended Real-Tissue & Blind Confirmation Summary (0.22.0 vs. 0.23.0)
+## Extended Real-Tissue & Preemption Stress Summary (0.23.0 vs. 0.24.0)
 
-| Cohort | Evaluation | v0.22.0 SF F1 | v0.23.0 SF F1 | v0.22.0 Prior F1 | v0.23.0 Prior F1 |
+| Cohort | Evaluation | v0.23.0 SF F1 | v0.24.0 SF F1 | v0.23.0 Prior F1 | v0.24.0 Prior F1 |
 |---|---|---:|---:|---:|---:|
-| Xenium Prime 5K FFPE Human Lymph Node (232.65M tx, 49 tiles, all nuclei) | Blind confirmation | 0.3545 | **0.3545** (exact) | 0.7204 | 0.7149 |
-| Xenium Prime 5K Human Lymph Node (half nuclei, full / 1/3 / 1/10 depth) | Blind confirmation | — | — | 0.3359 / 0.3207 / 0.2952 | **0.5217 / 0.4960 / 0.4214** |
-| Xenium Prime 5K Human Lymph Node (quarter nuclei, full / 1/3 / 1/10 depth) | Blind confirmation | — | — | 0.1894 / 0.1833 / 0.1750 | **0.4557 / 0.4045 / 0.2867** |
-| Xenium Prime 5K Human Lymph Node (half of inner 45% cores, 49 tiles) | Blind confirmation | — | — | 0.4022 | **0.5474** (49W/0L) |
-| Xenium Prime 5K Human Lymph Node (all nuclei, 1/10 depth, 49 tiles) | Blind confirmation | — | — | 0.6051 | **0.6174** |
-| Open-6 1/10-depth (6 slides; Xenium 3 ROIs) | Dev (paired Spot) | — | — | 0.5034 (0.4085) | **0.6337 (0.6715)** |
-| MERFISH U-2 OS (144 held-out fields) | Held-out (paired Spot) | 0.6329 | **0.6329** (exact) | 0.7824 | **0.8058** (fg 0.7479 to 0.7721) |
-| MERFISH U-2 OS (20 dev fields) | Dev (paired Spot) | 0.6856 | **0.6856** (exact) | 0.8249 | 0.8207 (fg 0.7928 to 0.7889) |
-| Xenium Prime 5K Ovarian Cancer (10 shallow dev tiles) | Dev (paired Spot) | — | — | 0.7700 | **0.7710** (fg 0.6083 to 0.5891) |
-| Xenium Prime 5K Mouse Brain (3 dev tiles, 3D z) | Dev (paired Spot) | 0.4031 | **0.4031** (exact) | 0.7438 | 0.7359 |
-| MERFISH Mouse Ileum (820k tx, full depth) | Dev (paired Spot) | 0.2771 | **0.2771** (exact) | 0.2763 | 0.2761 |
+| MERFISH U-2 OS (144 held-out fields) | Held-out (paired Spot) | 0.6329 | **0.6729** (fg 0.6197 to 0.6495) | 0.8058 | 0.8054 |
+| MERFISH U-2 OS (20 dev fields) | Dev (paired Spot) | 0.6856 | **0.7254** (fg 0.6460 to 0.6839) | 0.8207 | 0.8207 |
+| Xenium Prime 5K FFPE Human Lymph Node (49 tiles, 232.65M tx) | Multi-tissue (paired Spot) | 0.3538 | **0.3673** (fg 0.4382 to 0.4694) | 0.7148 | **0.7159** (AUC 0.6379 to 0.6758) |
+| Xenium Prime 5K Ovarian Cancer (10 shallow dev tiles) | Dev (paired Spot) | — | — | 0.7710 | 0.7710 (fg 0.5891 to 0.5888) |
+| Xenium Prime 5K Mouse Brain (3 dev tiles, 3D z) | Dev (paired Spot) | 0.4031 | **0.4098** | 0.7359 | 0.7358 |
+| MERFISH Mouse Ileum (820k tx, full depth) | Dev (paired Spot) | 0.2771 | **0.2826** | 0.2761 | 0.2761 |
+| Open-6 1/10-depth (6 slides; Xenium 3 ROIs) | Dev (paired Spot) | — | — | 0.6337 (0.6715) | 0.6193 (0.6426) |
 
-## 3D Volumetric & 2D Sparse Speed/RAM Benchmarks (0.22.0 vs. 0.23.0, 8 threads, n = 3 AB/BA)
+## 3D Volumetric & 2D Sparse Speed/RAM Benchmarks (0.23.0 vs. 0.24.0, 8 threads, n = 3 AB/BA)
 
-| Workload (8 threads, n = 3 AB/BA) | v0.22.0 Wall (s) | v0.23.0 Wall (s) | Delta | v0.22.0 RSS (MiB) | v0.23.0 RSS (MiB) | RSS Delta |
+| Workload (8 threads, n = 3 AB/BA) | v0.23.0 Wall (s) | v0.24.0 Wall (s) | Delta | v0.23.0 RSS (MiB) | v0.24.0 RSS (MiB) | RSS Delta |
 |---|---:|---:|---:|---:|---:|---:|
-| Tall 3D 5x5x64 SF (640k tx, 608 layers) | 3.38 | 3.39 | +0.01 s | 196.0 | 198.6 | +2.7 MiB |
-| Deep 3D 5x5x64 Guided (640k tx, 416 layers) | 4.99 | 5.04 | +0.05 s | 231.3 | 232.7 | +1.4 MiB |
-| 3D Vertical Occlusion 40 µm SF (160k tx, 294 layers) | 0.83 | 0.83 | +0.00 s | 135.1 | 138.2 | +3.1 MiB |
-| Sparse Empty-Glass 2D Diagonal (30k tx) | 0.25 | 0.26 | +0.00 s | 71.1 | 71.8 | +0.7 MiB |
+| Tall 3D 5x5x64 SF (640k tx, 411 layers) | 3.39 | 3.35 | -0.04 s | 200.6 | 231.1 | +30.4 MiB |
+| Deep 3D 5x5x64 Guided (640k tx, 416 layers) | 5.09 | 5.90 | +0.81 s | 233.9 | 234.8 | +0.9 MiB |
+| 3D Vertical Occlusion 40 µm SF (160k tx, 255 layers) | 0.82 | 1.07 | +0.25 s | 134.5 | 143.1 | +8.6 MiB |
+| Sparse Empty-Glass 2D Diagonal (30k tx) | 0.26 | 0.34 | +0.08 s | 72.5 | 72.5 | -0.0 MiB |
 
-## Separated-Cell MERSCOPE Benchmarks (`S-BIAD3825`, 0.22.0 vs. 0.23.0, strict free-cytoplasm `cyto_F1_1to1`)
+## Separated-Cell MERSCOPE Benchmarks (`S-BIAD3825`, 0.23.0 vs. 0.24.0, strict free-cytoplasm `cyto_F1_1to1`)
 
-| Region (CC BY 4.0 `S-BIAD3825`, 24.3M tx) | v0.22.0 SF F1 | v0.23.0 SF F1 | v0.22.0 Prior F1 | v0.23.0 Prior F1 | v0.22.0 Prior fg ARI | v0.23.0 Prior fg ARI |
+| Region (CC BY 4.0 `S-BIAD3825`, 24.3M tx) | v0.23.0 SF F1 | v0.24.0 SF F1 | v0.23.0 Prior F1 | v0.24.0 Prior F1 | v0.23.0 Prior fg ARI | v0.24.0 Prior fg ARI |
 |---|---:|---:|---:|---:|---:|---:|
-| MERSCOPE 7M (dev) | 0.6116 | 0.6116 | 0.9094 | 0.9097 | 0.9341 | 0.9338 |
-| MERSCOPE 14M (dev) | 0.6908 | 0.6908 | 0.8900 | 0.8900 | 0.9451 | 0.9451 |
-| MERSCOPE 7C (held-out) | 0.5910 | 0.5910 | 0.9041 | 0.9050 | 0.8980 | 0.8850 |
-| MERSCOPE 7H (held-out) | 0.6169 | 0.6169 | 0.8973 | 0.8977 | 0.9310 | 0.9307 |
-| MERSCOPE 14C (held-out) | 0.6347 | 0.6347 | 0.8961 | 0.8966 | 0.9177 | 0.9164 |
-| MERSCOPE 14H (held-out) | 0.7186 | 0.7186 | 0.9088 | 0.9093 | 0.9494 | 0.9491 |
-| **6-Region Mean** | **0.6439** | **0.6439** | **0.9010** | **0.9014** | **0.9292** | **0.9267** |
+| MERSCOPE 7M (dev) | 0.6116 | 0.6585 | 0.9097 | 0.9097 | 0.9338 | 0.9338 |
+| MERSCOPE 14M (dev) | 0.6908 | 0.6763 | 0.8900 | 0.8900 | 0.9451 | 0.9451 |
+| MERSCOPE 7C (held-out) | 0.5910 | 0.6321 | 0.9050 | 0.9050 | 0.8850 | 0.8850 |
+| MERSCOPE 7H (held-out) | 0.6169 | 0.6299 | 0.8977 | 0.8977 | 0.9307 | 0.9307 |
+| MERSCOPE 14C (held-out) | 0.6347 | 0.6167 | 0.8966 | 0.8966 | 0.9164 | 0.9164 |
+| MERSCOPE 14H (held-out) | 0.7186 | 0.7034 | 0.9093 | 0.9093 | 0.9491 | 0.9491 |
+| **6-Region Mean** | **0.6439** | **0.6528** | **0.9014** | **0.9014** | **0.9267** | **0.9267** |
 
-## Open-6 Paired Benchmarks (0.22.0 vs. 0.23.0, 10.61M transcripts, live 8-thread CPU)
+## Open-6 Paired Benchmarks (0.23.0 vs. 0.24.0, 10.61M transcripts, live 8-thread CPU)
 
 Note: `fg ARI` and `ba ARI` are computed over all foreground transcripts (`ref > 0`).
 
-### Stain-free accuracy (0.22.0 vs. 0.23.0, 6/6 bit-exact)
+### Stain-free accuracy (0.23.0 vs. 0.24.0)
 
-| Dataset | v0.22.0 SF F1 | v0.23.0 SF F1 | v0.22.0 SF fg ARI | v0.23.0 SF fg ARI | v0.23.0 SF ba ARI | v0.23.0 SF IoU | v0.23.0 SF MECR |
+| Dataset | v0.23.0 SF F1 | v0.24.0 SF F1 | v0.23.0 SF fg ARI | v0.24.0 SF fg ARI | v0.24.0 SF ba ARI | v0.24.0 SF IoU | v0.24.0 SF MECR |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| CosMx lung 12 (3.27M) | 0.4466 | 0.4466 | 0.6567 | 0.6567 | 0.6567 | 0.5324 | 0.1415 |
-| CosMx lung 6 (4.03M) | 0.4122 | 0.4122 | 0.5887 | 0.5887 | 0.5896 | 0.4592 | 0.0674 |
-| CosMx lung 9 (2.99M) | 0.3990 | 0.3990 | 0.5048 | 0.5048 | 0.5048 | 0.4066 | 0.0759 |
-| Xenium kidney cancer | 0.6173 | 0.6173 | 0.5891 | 0.5891 | 0.5894 | 0.5540 | 0.0964 |
-| Xenium kidney healthy | 0.5157 | 0.5157 | 0.5412 | 0.5412 | 0.5412 | 0.3747 | 0.0682 |
-| Xenium lung cancer | 0.4089 | 0.4089 | 0.4889 | 0.4889 | 0.4889 | 0.2795 | 0.1224 |
-| **Mean / Median** | **0.4666** | **0.4666** | **0.5616** | **0.5616** | **0.5618** | **0.4344** | **0.0953** |
+| CosMx lung 12 (3.27M) | 0.4466 | 0.4434 | 0.6567 | 0.6565 | 0.6565 | 0.5417 | 0.1358 |
+| CosMx lung 6 (4.03M) | 0.4122 | 0.3876 | 0.5887 | 0.5604 | 0.5606 | 0.4614 | 0.0547 |
+| CosMx lung 9 (2.99M) | 0.3990 | 0.4000 | 0.5048 | 0.5051 | 0.5051 | 0.4039 | 0.0769 |
+| Xenium kidney cancer | 0.6173 | 0.6107 | 0.5891 | 0.6456 | 0.6458 | 0.5082 | 0.1013 |
+| Xenium kidney healthy | 0.5157 | 0.5181 | 0.5412 | 0.5380 | 0.5380 | 0.3735 | 0.0690 |
+| Xenium lung cancer | 0.4089 | 0.4032 | 0.4889 | 0.5174 | 0.5174 | 0.2642 | 0.1272 |
+| **Mean / Median** | **0.4666** | **0.4605** | **0.5616** | **0.5705** | **0.5706** | **0.4255** | **0.0941** |
 
-### Prior-guided accuracy (0.22.0 vs. 0.23.0, 3/4 membrane/multimodal slides positive)
+### Prior-guided accuracy (0.23.0 vs. 0.24.0)
 
-| Dataset | v0.22.0 Prior F1 | v0.23.0 Prior F1 | v0.22.0 Prior fg ARI | v0.23.0 Prior fg ARI | v0.23.0 Prior ba ARI | v0.23.0 Prior IoU | v0.23.0 Prior MECR |
+| Dataset | v0.23.0 Prior F1 | v0.24.0 Prior F1 | v0.23.0 Prior fg ARI | v0.24.0 Prior fg ARI | v0.24.0 Prior ba ARI | v0.24.0 Prior IoU | v0.24.0 Prior MECR |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| CosMx lung 12 (3.27M) | 0.6649 | 0.6568 | 0.0179 | 0.0187 | 0.9269 | 0.8530 | 0.1203 |
-| CosMx lung 6 (4.03M) | 0.6928 | 0.6934 | 0.2088 | 0.2066 | 0.9287 | 0.8291 | 0.0643 |
-| CosMx lung 9 (2.99M) | 0.6512 | 0.6528 | 0.0209 | 0.0188 | 0.8878 | 0.7984 | 0.0862 |
-| Xenium kidney cancer | 0.8530 | 0.8503 | 0.2231 | 0.2027 | 0.9763 | 0.9023 | 0.0663 |
-| Xenium kidney healthy | 0.6369 | 0.6321 | 0.0104 | 0.0103 | 0.9581 | 0.7500 | 0.0343 |
-| Xenium lung cancer | 0.6401 | 0.6406 | 0.4796 | 0.4619 | 0.8157 | 0.7308 | 0.0771 |
-| **Mean / Median** | **0.6898** | **0.6877** | **0.1601** | **0.1532** | **0.9156** | **0.8106** | **0.0747** |
+| CosMx lung 12 (3.27M) | 0.6568 | 0.6567 | 0.0187 | 0.0184 | 0.9274 | 0.8532 | 0.1204 |
+| CosMx lung 6 (4.03M) | 0.6934 | 0.6934 | 0.2066 | 0.2066 | 0.9287 | 0.8291 | 0.0643 |
+| CosMx lung 9 (2.99M) | 0.6528 | 0.6528 | 0.0188 | 0.0188 | 0.8878 | 0.7984 | 0.0862 |
+| Xenium kidney cancer | 0.8503 | 0.8504 | 0.2027 | 0.2027 | 0.9763 | 0.9023 | 0.0663 |
+| Xenium kidney healthy | 0.6321 | 0.6321 | 0.0103 | 0.0103 | 0.9581 | 0.7500 | 0.0343 |
+| Xenium lung cancer | 0.6406 | 0.6406 | 0.4619 | 0.4619 | 0.8157 | 0.7308 | 0.0771 |
+| **Mean / Median** | **0.6877** | **0.6877** | **0.1532** | **0.1531** | **0.9157** | **0.8106** | **0.0748** |
 
-### CPU speed and host RAM benchmarks (0.22.0 vs. 0.23.0, 8 threads, 3x paired AB/BA)
+### CPU speed and host RAM benchmarks (0.23.0 vs. 0.24.0, 8 threads, 3x paired AB/BA)
 
-| Workload (8 threads, n = 3 AB/BA) | v0.22.0 Wall (s) | v0.23.0 Wall (s) | Delta | v0.22.0 RSS (MiB) | v0.23.0 RSS (MiB) | RSS Delta |
+| Workload (8 threads, n = 3 AB/BA) | v0.23.0 Wall (s) | v0.24.0 Wall (s) | Delta | v0.23.0 RSS (MiB) | v0.24.0 RSS (MiB) | RSS Delta |
 |---|---:|---:|---:|---:|---:|---:|
-| CosMx lung 12 (3.27M) SF | 3.64 | 3.64 | +0.00 s | 438.5 | 450.6 | +12.2 MiB |
-| CosMx lung 12 (3.27M) Prior | 3.56 | 5.09 | +1.53 s | 439.5 | 535.9 | +96.4 MiB |
-| CosMx lung 6 (4.03M) SF | 4.10 | 4.10 | -0.00 s | 509.9 | 530.2 | +20.3 MiB |
-| CosMx lung 6 (4.03M) Prior | 4.24 | 4.83 | +0.59 s | 494.2 | 594.8 | +100.6 MiB |
-| CosMx lung 9 (2.99M) SF | 2.87 | 2.88 | +0.01 s | 400.7 | 413.7 | +12.9 MiB |
-| CosMx lung 9 (2.99M) Prior | 2.87 | 3.36 | +0.49 s | 376.1 | 483.1 | +107.0 MiB |
-| CosMx lung 12 FOV 1 (1.15M) Prior | 1.22 | 1.48 | +0.26 s | 178.7 | 221.1 | +42.4 MiB |
-| Xenium lung cancer SF | 0.34 | 0.34 | +0.00 s | 86.0 | 86.7 | +0.7 MiB |
-| Xenium lung cancer Prior | 0.26 | 0.31 | +0.05 s | 82.7 | 92.4 | +9.6 MiB |
-| Xenium healthy kidney SF | 0.24 | 0.24 | +0.00 s | 64.8 | 65.7 | +0.9 MiB |
-| Xenium healthy kidney Prior | 0.15 | 0.19 | +0.04 s | 67.3 | 67.8 | +0.4 MiB |
-| Xenium kidney cancer SF | 0.23 | 0.23 | -0.00 s | 62.4 | 64.1 | +1.7 MiB |
-| Xenium kidney cancer Prior | 0.18 | 0.19 | +0.02 s | 66.1 | 64.9 | -1.1 MiB |
-| Stain registration CosMx lung 12 FOV 1 | 6.42 | 6.39 | -0.03 s | 374.4 | 373.8 | -0.5 MiB |
+| CosMx lung 12 (3.27M) SF | 3.66 | 3.84 | +0.18 s | 450.6 | 475.2 | +24.6 MiB |
+| CosMx lung 12 (3.27M) Prior | 5.09 | 5.99 | +0.90 s | 540.8 | 639.2 | +98.4 MiB |
+| CosMx lung 6 (4.03M) SF | 4.12 | 4.34 | +0.22 s | 530.3 | 558.8 | +28.5 MiB |
+| CosMx lung 6 (4.03M) Prior | 4.84 | 5.62 | +0.78 s | 601.3 | 706.6 | +105.3 MiB |
+| CosMx lung 9 (2.99M) SF | 2.86 | 3.04 | +0.17 s | 413.2 | 433.8 | +20.6 MiB |
+| CosMx lung 9 (2.99M) Prior | 3.35 | 3.89 | +0.53 s | 483.4 | 612.1 | +128.6 MiB |
+| CosMx lung 12 FOV 1 (1.15M) Prior | 1.48 | 1.80 | +0.32 s | 220.8 | 249.4 | +28.7 MiB |
+| Xenium lung cancer SF | 0.34 | 0.37 | +0.03 s | 86.7 | 92.3 | +5.6 MiB |
+| Xenium lung cancer Prior | 0.31 | 0.39 | +0.08 s | 92.4 | 102.5 | +10.1 MiB |
+| Xenium healthy kidney SF | 0.24 | 0.26 | +0.02 s | 65.6 | 70.1 | +4.5 MiB |
+| Xenium healthy kidney Prior | 0.19 | 0.24 | +0.04 s | 67.7 | 68.2 | +0.6 MiB |
+| Xenium kidney cancer SF | 0.23 | 0.28 | +0.05 s | 64.0 | 69.1 | +5.1 MiB |
+| Xenium kidney cancer Prior | 0.19 | 0.24 | +0.04 s | 65.9 | 65.9 | +0.0 MiB |
+| Stain registration CosMx lung 12 FOV 1 | 6.43 | 6.92 | +0.49 s | 374.2 | 402.0 | +27.8 MiB |
 
-*Visual accuracy and null overview below compares v0.13.0 against v0.15.0 (v0.16.0–v0.18.0 match v0.15.0 bit-for-bit on Open-6 while adding CPU speedups, RAM reductions, the uncapped 3D volumetric engine, and sub-micron optical-burst rejection; v0.19.0–v0.23.0 add separated-cell MERSCOPE valley-margin scale compensation, the bit-exact 2D/3D rolling-frontier memory engine, two-phase stain-free nuclear-gene weighting, nuclear-width rim-height guided segmentation, and unseeded-cell recovery + zero-SciPy spatial-disk nuclear vouching tabulated above):*
+*Visual accuracy and null overview below compares v0.13.0 against v0.15.0 (v0.16.0–v0.18.0 match v0.15.0 bit-for-bit on Open-6 while adding CPU speedups, RAM reductions, the uncapped 3D volumetric engine, and sub-micron optical-burst rejection; v0.19.0–v0.24.0 add separated-cell MERSCOPE valley-margin scale compensation, the bit-exact 2D/3D rolling-frontier memory engine, two-phase stain-free nuclear-gene weighting, nuclear-width rim-height guided segmentation, unseeded-cell recovery with zero-SciPy spatial-disk nuclear vouching, and multi-compartment local-ground decomposition with dual-agreement guided reach and zero-clip competing-claim posteriors tabulated above):*
 
 ![SEPTUM v0.15.0 benchmark overview](figures/plate_v0150_benchmark_overview.png)
 
@@ -197,7 +199,7 @@ septum transcripts.parquet -o out_dir -t 8 --polygons
 ## Documentation & Citation
 
 - Mathematical derivation & architecture: [METHOD.md](METHOD.md)
-- Constant sensitivity audit (`29 -> 10` open cliffs): [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)
+- Constant sensitivity audit (29 to 12 open empirical constants): [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)
 - Formal safety & numerical contracts: [CLAIM.md](CLAIM.md)
 - Full release history: [CHANGELOG.md](CHANGELOG.md)
 - License: Apache-2.0 (`LICENSE`). Citation metadata: [CITATION.cff](CITATION.cff).

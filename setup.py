@@ -45,6 +45,7 @@ _EXT_SPECS = (
         [
             "src/septum/team.hpp",
             "src/septum/dual_cut.hpp",
+            "src/septum/ground.hpp",
             "src/septum/vote_packets.hpp",
             "src/septum/field_accel.hpp", "src/septum/frontier_3d.hpp", "src/septum/volume_cut.hpp",
             "src/septum/passage.hpp",

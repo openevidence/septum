@@ -721,12 +721,14 @@ static void merge(std::vector<Region*>& raster, std::vector<Arc<L>>& links, cons
         raster[a]->mass += raster[b]->mass;
         raster[b]->mass = 0.;
     }
-    double total = 0., sq = 0.;
+    double total = 0., mlogm = 0.;
     for (auto p : raster) {
-        total += p->mass;
-        sq += p->mass * p->mass;
+        if (p->mass > 0.) {
+            total += p->mass;
+            mlogm += p->mass * std::log(p->mass);
+        }
     }
-    if (sq > 0.) result.pieces = total * total / sq;
+    if (total > 0.) result.pieces = std::exp(std::log(total) - mlogm / total);
 }
 // Balance the full-field seams against simultaneous worker scratch.
 // For square side s and halo b the per-plane storage proxy (in bytes) is
