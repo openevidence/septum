@@ -537,18 +537,19 @@ def nearest(X, Y, Z, nuc, live, start, side, nx, ny, other, threads):
         who[in_idx] = nuc[in_idx]
         q_idx = np.nonzero(live & (nuc < 0))[0]
         if q_idx.size:
-            dist, nn = tree.query(pts[q_idx], k=1)
-            d2[q_idx] = (dist * dist).astype(np.float32)
+            _, nn = tree.query(pts[q_idx], k=1)
+            d2[q_idx] = ((pts[q_idx] - pts[in_idx[nn]]) ** 2).sum(1).astype(np.float32)
             who[q_idx] = nuc[in_idx[nn]]
     else:
         q_idx = np.nonzero(live)[0]
         if q_idx.size and in_idx.size >= 2:
-            dist, nn = tree.query(pts[q_idx], k=2)
+            _, nn = tree.query(pts[q_idx], k=2)
             for idx_k, qi in enumerate(q_idx):
                 j0 = in_idx[nn[idx_k, 0]]
                 pick = 1 if j0 == qi else 0
-                d2[qi] = float(dist[idx_k, pick] ** 2)
-                who[qi] = nuc[in_idx[nn[idx_k, pick]]]
+                jp = in_idx[nn[idx_k, pick]]
+                d2[qi] = np.float32(((pts[qi] - pts[jp]) ** 2).sum())
+                who[qi] = nuc[jp]
     return d2, who
 
 
@@ -759,6 +760,147 @@ def label_2d(mask):
                 if cc + 1 < w and m[cr, cc + 1] and lbl[cr, cc + 1] == 0:
                     lbl[cr, cc + 1] = cnt; q.append((cr, cc + 1))
     return lbl, cnt
+
+
+
+
+def nuclear_tops(gene, hill, nuclear, top, mass, nh, threads):
+    """Exact pure-NumPy reference for accel::nuclear_tops."""
+    gene = np.asarray(gene, dtype=np.int32)
+    hill = np.asarray(hill, dtype=np.int32)
+    nuclear = np.asarray(nuclear, dtype=np.bool_)
+    top = np.asarray(top, dtype=np.bool_)
+    mass = np.asarray(mass, dtype=np.float64)
+    nh = int(nh)
+    n = int(gene.size)
+    if (gene.ndim != 1 or hill.ndim != 1 or nuclear.ndim != 1 or top.ndim != 1 or mass.ndim != 1
+            or hill.size != n or nuclear.size != n or top.size != n
+            or (mass.size != 0 and mass.size != n) or nh < 0 or int(threads) < 1):
+        raise ValueError("invalid nuclear_tops support")
+    out = np.zeros(nh, dtype=np.float64)
+    if n == 0 or nh == 0:
+        return out
+    if int(gene.min()) < 0:
+        raise ValueError("negative gene id in nuclear_tops")
+    if int(hill.min()) < 0 or int(hill.max()) >= nh:
+        raise ValueError("hill id out of range in nuclear_tops")
+    if not np.any(top):
+        return out
+    G = int(gene.max()) + 1
+    w = np.ones(n, dtype=np.float64) if mass.size == 0 else mass
+    key = hill.astype(np.int64) * G + gene.astype(np.int64)
+    A = np.bincount(gene[nuclear], weights=w[nuclear], minlength=G)
+    B = np.bincount(gene[~nuclear], weights=w[~nuclear], minlength=G)
+    asked, at = np.unique(key[top], return_inverse=True)
+    if asked.size == 0:
+        return out
+    here = np.bincount(at, weights=w[top])
+    g, h = asked % G, asked // G
+
+    def own(mask):
+        km = key[mask]
+        if km.size == 0:
+            return np.zeros(asked.size, dtype=np.float64), np.zeros(asked.size, dtype=np.float64)
+        q = np.minimum(np.searchsorted(asked, km), asked.size - 1)
+        hit = asked[q] == km
+        return (
+            np.bincount(q[hit], weights=w[mask][hit], minlength=asked.size),
+            np.bincount(hill[mask], weights=w[mask], minlength=nh)[h],
+        )
+
+    a, sa = own(nuclear)
+    b, sb = own(~nuclear)
+    more = (A[g] - a) / np.maximum(float(A.sum()) - sa, 1e-9) - (B[g] - b) / np.maximum(float(B.sum()) - sb, 1e-9)
+    total = A + B
+    tot_g = total[g]
+    contrib = np.where(tot_g > 0.0, here * more * float(total.sum()) / np.maximum(tot_g, 1e-300), 0.0)
+    score = np.bincount(h, weights=contrib, minlength=nh)
+    many = np.bincount(h, weights=here, minlength=nh)
+    return np.where(many > 0.0, score / np.sqrt(np.maximum(many, 1e-9)), 0.0)
+
+
+def missed_fit(X, has, count, threads):
+    """Exact pure-NumPy reference for accel::missed_fit."""
+    X = np.asarray(X, dtype=np.float64)
+    has = np.asarray(has, dtype=np.bool_)
+    count = np.asarray(count, dtype=np.float64)
+    if X.ndim != 2 or has.ndim != 1 or count.ndim != 1 or int(threads) < 1:
+        raise ValueError("invalid missed_fit dimensions")
+    n, p = X.shape
+    if p < 2 or p > 8 or has.size != n:
+        raise ValueError("invalid missed_fit shape")
+    n_has = int(has.sum())
+    if count.size != n_has:
+        raise ValueError("count length must equal number of True entries in has")
+    if n == 0 or n_has == 0 or n_has == n:
+        return np.zeros(n, dtype=np.float64), 1.0
+    V = X[:, :2]
+    prior = np.r_[0.0, np.full(p - 1, 1e-3)]
+    t0_init = math.log(max(float(count.mean()) - 1.0, 1.0 / n_has))
+    ln, chance, shares = [], [], np.arange(1, 21) / 20.0
+    for q in shares[::-1]:
+        b = np.zeros(p, dtype=np.float64)
+        t = np.array([t0_init, 0.0], dtype=np.float64)
+        for _ in range(50):
+            m = q * np.exp(np.clip(V[has] @ t, -30.0, 5.0))
+            none = (1.0 - q) * np.exp(-m)
+            k = 1.0 - none
+            mean = (q + m) / k
+            slope = m / k - (q + m) * m * none / (k * k)
+            M2 = (V[has] * (slope * slope / mean)[:, None]).T @ V[has] + np.eye(2) * 1e-3
+            g2 = V[has].T @ ((count - mean) / mean * slope) - 1e-3 * t
+            try:
+                step = np.linalg.solve(M2, g2)
+            except np.linalg.LinAlgError:
+                break
+            if not np.all(np.isfinite(step)):
+                break
+            step /= max(1.0, float(np.abs(step).max()))
+            t = t + step
+            if float(np.abs(step).max()) < 1e-6:
+                break
+        k = 1.0 - (1.0 - q) * np.exp(-q * np.exp(np.clip(V @ t, -30.0, 5.0)))
+
+        def misfit(bv):
+            s = 1.0 / (1.0 + np.exp(-np.clip(X @ bv, -30.0, 30.0)))
+            return -float(np.log(np.maximum(s * k, 1e-300))[has].sum() + np.log(np.maximum(1.0 - s * k, 1e-300))[~has].sum()) + 0.5 * float(prior @ (bv * bv)), s
+
+        old, s = misfit(b)
+        damp = 1e-3
+        for _ in range(100):
+            rest = np.maximum(1.0 - s * k, 1e-12)
+            g = X.T @ np.where(has, 1.0 - s, -s * (1.0 - s) * k / rest) - prior * b
+            H = (X * (s * (1.0 - s) ** 2 * k / rest + 1e-9)[:, None]).T @ X + np.diag(prior)
+            hdiag = np.diag(np.diag(H))
+            new, delta_ok, s_ok = math.inf, None, None
+            while damp < 1e9:
+                try:
+                    delta = np.linalg.solve(H + damp * hdiag, g)
+                except np.linalg.LinAlgError:
+                    damp *= 6.0
+                    continue
+                if not np.all(np.isfinite(delta)):
+                    damp *= 6.0
+                    continue
+                new, s_new = misfit(b + delta)
+                if new < old:
+                    delta_ok, s_ok = delta, s_new
+                    break
+                damp *= 6.0
+            if delta_ok is None:
+                break
+            b = b + delta_ok
+            gained, old, s = old - new, new, s_ok
+            damp = max(damp / 6.0, 1e-6)
+            if gained < 1e-6:
+                break
+        ln.append(-old)
+        chance.append(np.where(has, 0.0, s * (1.0 - k) / np.maximum(1.0 - s * k, 1e-12)))
+    ln_arr = np.array(ln, dtype=np.float64)
+    ln_arr[1:] -= math.log(float(shares.size - 1))
+    w = np.exp(ln_arr - float(ln_arr.max()))
+    w /= w.sum()
+    return w @ np.array(chance), float(w @ shares[::-1])
 
 
 def trim_heap():

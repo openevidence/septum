@@ -508,6 +508,8 @@ PYBIND11_MODULE(_core, m) {
     m.def("fast_occupancy_xy", &accel::fast_occupancy_xy, nc("X"), nc("Y"), py::arg("side"), py::arg("tags"), py::arg("threads"));
     m.def("axis_connected", &accel::axis_connected, nc("values"), py::arg("room"));
     m.def("nuclear_bridge_half", &accel::nuclear_bridge_half, nc("cx"), nc("cy"), nc("cz"), nc("rms"), py::arg("threads"));
+    m.def("nuclear_tops", &accel::nuclear_tops, nc("gene"), nc("hill"), nc("nuclear"), nc("top"), nc("mass"), py::arg("nh"), py::arg("threads"));
+    m.def("missed_fit", &accel::missed_fit, nc("X"), nc("has"), nc("count"), py::arg("threads"));
     m.def("trim_heap", &accel::trim_heap);
     m.def("label_2d", &accel::label_2d, nc("mask"));
     py::class_<volcut::Tape, volcut::Surface>(m, "VolumeTape", py::module_local())

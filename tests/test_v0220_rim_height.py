@@ -87,7 +87,7 @@ def test_v0220_z_fallback_emits_user_warning_real_3d_silent():
             xs.append(i * 12.0 + pts[:, 0]); ys.append(j * 12.0 + pts[:, 1])
             zs.append(rng.uniform(0.0, 1.0, 100))
             gs.append(rng.integers(((i + j) % 4) * 10, ((i + j) % 4 + 1) * 10, 100, np.int32))
-    with pytest.warns(UserWarning, match="falling back to 2D"):
+    with pytest.warns(UserWarning, match="using 2D segmentation"):
         r2 = septum.segment(np.concatenate(xs), np.concatenate(ys), np.concatenate(gs), z=np.concatenate(zs), n_threads=2)
     assert r2.diagnostics["dim"] == 2 and r2.n_cells >= 20
 

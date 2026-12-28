@@ -69,7 +69,7 @@ def test_displaced_found_repaired_and_segments_cleanly():
     assert np.mean((repaired == NUC_BASE)[inside]) > 0.85
     # Verify 3D z pass-through to segment() after 2D stain registration
     z_arr = np.linspace(0.0, 4.0, len(X_BASE))
-    with pytest.warns(UserWarning, match="falling back to 2D"):
+    with pytest.warns(UserWarning, match="using 2D segmentation"):
         res = septum.segment(X_BASE[:, 0], X_BASE[:, 1], GENE_BASE, z=z_arr, prior_cell_id=repaired, n_threads=2)
     assert res.n_cells > 50 and res.diagnostics["nan_count"] == 0
 

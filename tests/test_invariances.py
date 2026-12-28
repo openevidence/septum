@@ -96,7 +96,7 @@ def test_axis_flips_and_quarter_turns_exact_on_tied_grid(mode, pitch):
         kw["weights"] = rng.integers(1, 4, size=len(x)).astype(np.float64)
     with warnings.catch_warnings():
         if mode == "weighted_3d":
-            warnings.filterwarnings("ignore", message="3D axial signal did not pass separation test", category=UserWarning)
+            warnings.filterwarnings("ignore", message="Axial \\(z\\) layers did not separate", category=UserWarning)
         base = septum.segment(x, y, g, **kw)
     assert base.diagnostics["n_cells"] > 0
     for a, b in ((x, y), (y, x)):
@@ -104,7 +104,7 @@ def test_axis_flips_and_quarter_turns_exact_on_tied_grid(mode, pitch):
             for sb in (1.0, -1.0):
                 with warnings.catch_warnings():
                     if mode == "weighted_3d":
-                        warnings.filterwarnings("ignore", message="3D axial signal did not pass separation test", category=UserWarning)
+                        warnings.filterwarnings("ignore", message="Axial \\(z\\) layers did not separate", category=UserWarning)
                     r = septum.segment(sa * a, sb * b, g, **kw)
                 assert np.array_equal(base.cell_id, r.cell_id), (a is y, sa, sb)
                 assert np.array_equal(base.posterior, r.posterior), (a is y, sa, sb)
