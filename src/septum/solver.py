@@ -1761,11 +1761,15 @@ def _claimed(p: np.ndarray, q: np.ndarray) -> np.ndarray:
 def _nearest_two(f: _Field, hill: np.ndarray, home: np.ndarray, alive: np.ndarray, nuc: np.ndarray, z: np.ndarray) -> tuple[np.ndarray, ...]:
     """The nearest and the next nucleus of every molecule with the squared distances to them, and the molecules that stand
     for the nuclei."""
-    seed, inside = nuc, nuc >= 0
-    if f.mass is not None and inside.any():
-        on_own = inside & (hill == home[np.maximum(nuc, 0)])
-        has_own = np.bincount(nuc[on_own], minlength=home.size) > 0
-        seed = np.where(inside & has_own[np.maximum(nuc, 0)] & ~on_own, -1, nuc).astype(np.int32)
+    seed = nuc
+    if f.mass is not None:
+        # Less than one record of usual weight is no nucleus: it stands for none on a hill that is not the nucleus's home.
+        at = np.nonzero(nuc >= 0)[0]
+        if at.size:
+            _, of = np.unique(nuc[at].astype(np.int64) * alive.size + hill[at], return_inverse=True)
+            less = np.bincount(of, weights=f.mass[at])[of] < np.median(f.mass)
+            seed = nuc.copy()
+            seed[at[less & (hill[at] != home[nuc[at]])]] = -1
     d2, who = f.nearest(z, alive[hill], nuc_override=seed)
     return (d2, who, *f.K.next_nearest(f.X, f.Y, z, seed, alive[hill], who, f.start, f.nx, f.ny, f.threads), seed)
 

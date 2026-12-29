@@ -361,6 +361,7 @@ class PbxReader:
             and (int(t_cells["codec"]) != CODEC_ZSTD or _has_zstd())
         )
         if can_use_cells:
+            _validate_counts_table(t_cells, self.n_cells, "cell")
             total_nnz = int(sum(int(v) for v in t_cells["values"]))
             cell_idx = np.empty(total_nnz, dtype=np.int64)
             gene_idx = np.empty(total_nnz, dtype=np.int32)

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.1] - 2026-12-29
+
+### Fixed
+- **Counted / binned nuclear-seed preservation (`src/septum/solver.py::_nearest_two`, zero new constants):** When an input carries per-record counts or weights (`weights != None`, e.g., 2 µm Visium HD, 0.5 µm Stereo-seq, and weighted `.pbx` files) alongside given nuclei, `0.24.0–0.25.0` excluded every nuclear record whose hill differed from its nucleus's home hill (~11% in packed tissue). `0.25.1` keeps all nuclear records except off-home fractions weighing less than one median record weight (`if at.size:` guarded for empty-prior weighted inputs), lifting mean F1 over 127 development datasets from `0.584 -> 0.613` on 2 µm bins (`124/127` won), `0.583 -> 0.615` on 0.5 µm bins + 1 µm blur (`125/127` won, surpassing the 0.606 5 µm circle), and `0.519 -> 0.532` on 2 µm bins + 2 µm blur (`123/127` won), while leaving all unweighted single-molecule inputs (`weights=None`) bit-identical to `0.25.0`.
+- **`.pbx` pre-allocation counts-table validation (`src/septum/_pbx.py`):** Validates `counts.cells` via `_validate_counts_table()` before `np.empty(total_nnz)` so negative chunk totals raise `PbxError` rather than `ValueError`.
+- **Documentation precision (`README.md`):** Corrected MERSCOPE-6 stain-free wall-time reduction phrasing (`12.0%–25.7%`) and added the first measured counted/binned (`Visium HD` / `Stereo-seq`) benchmark table.
+
 ## [0.25.0] - unreleased
 
 ### Cells whose nuclei are not given

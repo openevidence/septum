@@ -475,3 +475,13 @@ def test_pbx_rejects_malformed_indices_starts_and_sizes(tmp_path: Path):
             r._fetch(-1, 4)
         with pytest.raises(PbxError):
             r._fetch(0, -1)
+
+
+def test_pbx_rejects_negative_cell_chunk_values_before_alloc(tmp_path):
+    """Negative t_cells['values'] must raise PbxError before np.empty(total_nnz) raises ValueError."""
+    from septum._pbx import PbxError, PbxReader
+    p = _make_clustered_spatial_pbx(tmp_path / "neg_cells.pbx")
+    with PbxReader(str(p)) as rdr:
+        rdr.directory["counts"]["cells"]["values"] = [-5]
+        with pytest.raises(PbxError):
+            rdr.read_counts_coo()
