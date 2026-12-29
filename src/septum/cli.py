@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Zero-tuning spatial transcript-to-cell segmentation.",
     )
     ap.add_argument("--version", action="version", version=f"septum {__version__}")
-    ap.add_argument("input", help="Input transcript Parquet or CSV file.")
+    ap.add_argument("input", help="Input transcript Parquet, CSV/TSV, or .pbx file (or HTTP(S) .pbx URL).")
     ap.add_argument("-o", "--output-dir", required=True, help="Output directory for assignments and summary.")
     ap.add_argument("--x-col", default=None)
     ap.add_argument("--y-col", default=None)

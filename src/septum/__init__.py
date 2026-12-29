@@ -9,10 +9,12 @@ from ._blas_guard import single_thread_blas
 from .result import SegmentationResult, _cell_polygons_geojson
 from .solver import segment_field
 
-__version__ = "0.24.0"
+__version__ = "0.25.0"
 __all__ = [
     "__version__",
     "SegmentationResult",
+    "is_pbx_source",
+    "load_pbx",
     "load_transcripts",
     "locate_stain",
     "relabel_stain",
@@ -140,10 +142,15 @@ def segment(
 
 
 def __getattr__(name: str):
-    if name == "load_transcripts":
-        from .io import load_transcripts
-        globals()[name] = load_transcripts
-        return load_transcripts
+    if name in ("load_transcripts", "load_pbx"):
+        from . import io as _io
+        fn = getattr(_io, name)
+        globals()[name] = fn
+        return fn
+    if name == "is_pbx_source":
+        from ._pbx import is_pbx_source
+        globals()[name] = is_pbx_source
+        return is_pbx_source
     if name in ("locate_stain", "relabel_stain"):
         from . import stainmap
         fn = getattr(stainmap, name)

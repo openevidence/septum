@@ -383,63 +383,68 @@ def vote_map(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, 
     return (up, dn, no, seen, highest / float(PART * PART), (rises / levels if levels > 0.0 else 0.0)) + ((sums, tx) if survey else ())
 
 
+def _depth_weights(kernel):
+    """Clear a common power-of-two denominator without changing any strict comparison."""
+    taps = [float(v).as_integer_ratio() for v in kernel]
+    denominator = max(d for _, d in taps)
+    return np.array([n * (denominator // d) for n, d in taps], dtype=object)
+
+
+def _depth_planes(counts, k, h, w, step):
+    """Separable integer convolution, evaluated only at sampled XY sites."""
+    m = len(k) - 1
+    first = step // 2
+    shape = (len(counts), len(range(first, h, step)), len(range(first, w, step)))
+    result = np.empty(shape, dtype=object)
+    for z, plane in enumerate(counts):
+        vertical = np.zeros((shape[1], plane.shape[1]), dtype=object)
+        for i in range(-m, m + 1):
+            rows = slice(m + first + i, m + h + i, step)
+            vertical += k[abs(i)] * plane[rows, :].astype(object)
+        result[z].fill(0)
+        for i in range(-m, m + 1):
+            cols = slice(m + first + i, m + w + i, step)
+            result[z] += k[abs(i)] * vertical[:, cols]
+    return result
+
+
 def depth_votes(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads):
-    py_ = (h + step - 1) // step
-    qx = (w + step - 1) // step
-    m = int(k.size) - 1
-    mz = int(kz.size) - 1
-    o = step // 2
-    has_w = Wq.size == X.size
-    raw = np.zeros((2, L), dtype=np.float64)
-    for g in (0, 1):
-        mg = half == g
-        if np.any(mg):
-            raw[g] = np.bincount(Zl[mg], weights=(Wq[mg].astype(np.float64) if has_w else None), minlength=L)
-    def smooth1d(a):
+    """Exact signs for the supplied kernels, including ties of profile-scaled products."""
+    k, kz = _depth_weights(k), _depth_weights(kz)
+    m = len(k) - 1
+    first = rad + (((L - 1) // 2 - rad) % 2)
+    centers = np.arange(first, L - rad, 2, dtype=np.int64)
+
+    def smooth(a):
         out = kz[0] * a
-        for q in range(1, min(mz, L) + 1):
-            if q < L:
-                out[q:] += kz[q] * a[:-q]
-                out[:-q] += kz[q] * a[q:]
+        for j in range(1, min(len(kz), L)):
+            out[j:] += kz[j] * a[:-j]
+            out[:-j] += kz[j] * a[j:]
         return out
-    prof = np.vstack([smooth1d(raw[0]), smooth1d(raw[1])])
-    r0, c0 = -m, -m
-    H, W = h + 2 * m, w + 2 * m
-    C0, n0 = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, 0, px, r0, c0, L, H, W)
-    C1, n1 = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, 1, px, r0, c0, L, H, W)
-    if n0 + n1 == 0:
-        return 0, 0, 0, 0
-    A0 = _blur(C0, k, kz)
-    A1 = _blur(C1, k, kz)
-    su = sd = sn = sp = 0
-    l_start = rad + ((((L - 1) // 2 - rad) % 2) + 2) % 2
-    for i in range(py_):
-        gr = i * step + o
-        if gr >= h:
-            continue
-        for j in range(qx):
-            gc = j * step + o
-            if gc >= w:
-                continue
-            nu = nd = nn = 0
-            for l in range(l_start, L - rad, 2):
-                vs = [0, 0]
-                for g_i, A in ((0, A0), (1, A1)):
-                    c = float(A[l, gr - r0, gc - c0])
-                    u = float(A[l - rad, gr - r0, gc - c0])
-                    d = float(A[l + rad, gr - r0, gc - c0])
-                    p = prof[g_i]
-                    cu = c * p[l - rad] - u * p[l]
-                    cd = c * p[l + rad] - d * p[l]
-                    vs[g_i] = 1 if (c > u and c > d and cu > 0.0 and cd > 0.0) else (-1 if (c < u and c < d and cu < 0.0 and cd < 0.0) else 0)
-                if vs[0] * vs[1] == -1:
-                    nn += 1
-                elif vs[0] == 1 and vs[1] == 1:
-                    nu += 1
-                elif vs[0] == -1 and vs[1] == -1:
-                    nd += 1
-            su += nu; sd += nd; sn += nn; sp += 2 * min(nu, nd)
-    return su, sd, sn, sp
+
+    def signs(g):
+        mask = half == g
+        raw = np.zeros(L, dtype=object)
+        z = Zl[mask] if L > 1 else np.zeros(int(mask.sum()), dtype=np.int64)
+        np.add.at(raw, z, Wq[mask].astype(object) if Wq.size == X.size else 1)
+        profile = smooth(raw)[:, None, None]
+        counts, _ = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, g, px, -m, -m, L, h + 2*m, w + 2*m)
+        field = smooth(_depth_planes(counts, k, h, w, step))
+        p, c = profile[centers], field[centers]
+        up = np.ones(c.shape, dtype=bool)
+        down = up.copy()
+        for offset in (-rad, rad):
+            neighbor = field[centers + offset]
+            a = c * profile[centers + offset]
+            b = neighbor * p
+            up &= (c > neighbor) & (a > b)
+            down &= (c < neighbor) & (a < b)
+        return up.astype(np.int8) - down.astype(np.int8)
+
+    a, b = signs(0), signs(1)
+    up = np.count_nonzero((a > 0) & (b > 0), axis=0)
+    down = np.count_nonzero((a < 0) & (b < 0), axis=0)
+    return int(up.sum()), int(down.sum()), int(np.count_nonzero(a * b < 0)), int(2 * np.minimum(up, down).sum())
 
 
 def pool(P: np.ndarray, b: int) -> np.ndarray:
@@ -576,6 +581,70 @@ def next_nearest(X, Y, Z, nuc, live, besides, start, nx, ny, threads):
     seen = who >= 0
     d2[seen] = best[seen].astype(np.float32)
     return d2, who
+
+
+def places_rings(X, Y, Z, nuc, start, side, nx, ny, Lx, Ly, zmin, tall, step, far_max, gone, threads):
+    """Reference dyadic grid-ring histogram matching C++20 places_rings bit-for-bit."""
+    from scipy.spatial import cKDTree
+
+    n = int(X.size)
+    out = np.zeros(int(far_max) + 1, dtype=np.float64)
+    held = nuc >= 0
+    if n == 0 or not np.any(held):
+        return out
+    deep = Z.size == n
+    nx_p, ny_p = X[held], Y[held]
+    pts = np.column_stack([nx_p, ny_p, Z[held]] if deep else [nx_p, ny_p]).astype(np.float64)
+    tree = cKDTree(pts)
+    pitch = max(4.0 * step, math.sqrt(Lx * Ly / n))
+    if tall > pitch:
+        pitch = max(4.0 * step, (Lx * Ly * tall / n) ** (1.0 / 3.0))
+    inner, outer, finest = 0.0, 16.0 * pitch, 0
+    while True:
+        rows, cols, planes = (max(1, int(v / pitch)) for v in (Ly, Lx, tall))
+        finest = finest or rows * cols * planes
+        y = (np.arange(rows) + 0.5) * (Ly / rows)
+        x = (np.arange(cols) + 0.5) * (Lx / cols)
+        near = np.zeros((int(Ly / outer) + 3, int(Lx / outer) + 3), dtype=np.bool_)
+        near[(ny_p / outer).astype(np.int64) + 1, (nx_p / outer).astype(np.int64) + 1] = True
+        for v in (near, near.T):
+            was = v.copy()
+            v[1:] |= was[:-1]
+            v[:-1] |= was[1:]
+        r, c = (y / outer).astype(np.int64) + 1, (x / outer).astype(np.int64) + 1
+        X_q, Y_q, Z_q, left, band = [], [], [], False, max(1, (1 << 18) // cols)
+        for i in range(0, rows, band):
+            ask = near[r[i:i + band]][:, c]
+            left |= not ask.all()
+            at, on = np.nonzero(ask)
+            ys, xs = y[at + i], x[on]
+            if gone:
+                blocked = np.zeros(ys.size, dtype=np.bool_)
+                for of, h, w, gs in gone:
+                    key = np.clip((ys / gs).astype(np.int64), 0, h - 1) * w + np.clip((xs / gs).astype(np.int64), 0, w - 1)
+                    if of.dtype == np.bool_:
+                        blocked |= of.reshape(-1)[key]
+                    elif of.size:
+                        blocked |= of[np.minimum(np.searchsorted(of, key), of.size - 1)] == key
+                ys, xs = ys[~blocked], xs[~blocked]
+            X_q += [xs.astype(np.float32)] * planes
+            Y_q += [ys.astype(np.float32)] * planes
+            if deep:
+                Z_q += [np.full(xs.size, v, dtype=np.float32) for v in zmin + (np.arange(planes) + 0.5) * (tall / planes)]
+        if X_q:
+            qx, qy = np.concatenate(X_q), np.concatenate(Y_q)
+            qpts = np.column_stack([qx, qy, np.concatenate(Z_q)] if deep else [qx, qy]).astype(np.float64)
+            _, nn = tree.query(qpts, k=1)
+            d2 = ((qpts - pts[nn]) ** 2).sum(1).astype(np.float32)
+            far = np.sqrt(np.maximum(d2, 0.0))
+        else:
+            far = np.empty(0, dtype=np.float32)
+        left |= bool((far > outer).any())
+        far = far[(far > inner) & (far <= outer)] if inner > 0.0 else far[far <= outer]
+        out += np.bincount(np.minimum(far / step, float(far_max)).astype(np.int64), minlength=int(far_max) + 1) * (finest / (rows * cols * planes))
+        if not left or outer > Lx + Ly + tall:
+            return out
+        pitch, inner, outer = 2.0 * pitch, outer, 2.0 * outer
 
 
 def nearest(X, Y, Z, nuc, live, start, side, nx, ny, other, threads):
@@ -822,143 +891,50 @@ def label_2d(mask):
 
 
 
-def nuclear_tops(gene, hill, nuclear, top, mass, nh, threads):
-    """Exact pure-NumPy reference for accel::nuclear_tops."""
-    gene = np.asarray(gene, dtype=np.int32)
-    hill = np.asarray(hill, dtype=np.int32)
-    nuclear = np.asarray(nuclear, dtype=np.bool_)
-    top = np.asarray(top, dtype=np.bool_)
-    mass = np.asarray(mass, dtype=np.float64)
-    nh = int(nh)
-    n = int(gene.size)
-    if (gene.ndim != 1 or hill.ndim != 1 or nuclear.ndim != 1 or top.ndim != 1 or mass.ndim != 1
-            or hill.size != n or nuclear.size != n or top.size != n
+def hill_genes(gene, hill, inner, mass, nh, threads):
+    """Exact pure-NumPy reference for accel::hill_genes: the molecules of every gene on every hill, all of them and those
+    outside of a nucleus.  Molecules of a negative hill are left out."""
+    gene, hill = np.asarray(gene, dtype=np.int32), np.asarray(hill, dtype=np.int32)
+    inner, mass = np.asarray(inner, dtype=np.bool_), np.asarray(mass, dtype=np.float64)
+    n, nh = int(gene.size), int(nh)
+    if (gene.ndim != 1 or hill.ndim != 1 or inner.ndim != 1 or mass.ndim != 1 or hill.size != n or inner.size != n
             or (mass.size != 0 and mass.size != n) or nh < 0 or int(threads) < 1):
-        raise ValueError("invalid nuclear_tops support")
-    out = np.zeros(nh, dtype=np.float64)
-    if n == 0 or nh == 0:
-        return out
-    if int(gene.min()) < 0:
-        raise ValueError("negative gene id in nuclear_tops")
-    if int(hill.min()) < 0 or int(hill.max()) >= nh:
-        raise ValueError("hill id out of range in nuclear_tops")
-    if not np.any(top):
-        return out
-    G = int(gene.max()) + 1
-    w = np.ones(n, dtype=np.float64) if mass.size == 0 else mass
-    key = hill.astype(np.int64) * G + gene.astype(np.int64)
-    A = np.bincount(gene[nuclear], weights=w[nuclear], minlength=G)
-    B = np.bincount(gene[~nuclear], weights=w[~nuclear], minlength=G)
-    asked, at = np.unique(key[top], return_inverse=True)
-    if asked.size == 0:
-        return out
-    here = np.bincount(at, weights=w[top])
-    g, h = asked % G, asked // G
-
-    def own(mask):
-        km = key[mask]
-        if km.size == 0:
-            return np.zeros(asked.size, dtype=np.float64), np.zeros(asked.size, dtype=np.float64)
-        q = np.minimum(np.searchsorted(asked, km), asked.size - 1)
-        hit = asked[q] == km
-        return (
-            np.bincount(q[hit], weights=w[mask][hit], minlength=asked.size),
-            np.bincount(hill[mask], weights=w[mask], minlength=nh)[h],
-        )
-
-    a, sa = own(nuclear)
-    b, sb = own(~nuclear)
-    more = (A[g] - a) / np.maximum(float(A.sum()) - sa, 1e-9) - (B[g] - b) / np.maximum(float(B.sum()) - sb, 1e-9)
-    total = A + B
-    tot_g = total[g]
-    contrib = np.where(tot_g > 0.0, here * more * float(total.sum()) / np.maximum(tot_g, 1e-300), 0.0)
-    score = np.bincount(h, weights=contrib, minlength=nh)
-    many = np.bincount(h, weights=here, minlength=nh)
-    return np.where(many > 0.0, score / np.sqrt(np.maximum(many, 1e-9)), 0.0)
+        raise ValueError("invalid hill_genes support")
+    if n and int(hill.max()) >= nh:
+        raise ValueError("hill id out of range in hill_genes")
+    on = hill >= 0
+    if np.any(gene[on] < 0):
+        raise ValueError("negative gene id in hill_genes")
+    G = int(gene[on].max(initial=0)) + 1
+    key, at = np.unique(hill[on].astype(np.int64) * G + gene[on], return_inverse=True)
+    w = np.ones(at.size, dtype=np.float64) if mass.size == 0 else mass[on]
+    return (
+        (key // G).astype(np.int32), (key % G).astype(np.int32),
+        np.bincount(at, weights=w, minlength=key.size).astype(np.float64),
+        np.bincount(at, weights=np.where(inner[on], 0.0, w), minlength=key.size).astype(np.float64),
+    )
 
 
-def missed_fit(X, has, count, threads):
-    """Exact pure-NumPy reference for accel::missed_fit."""
-    X = np.asarray(X, dtype=np.float64)
-    has = np.asarray(has, dtype=np.bool_)
-    count = np.asarray(count, dtype=np.float64)
-    if X.ndim != 2 or has.ndim != 1 or count.ndim != 1 or int(threads) < 1:
-        raise ValueError("invalid missed_fit dimensions")
-    n, p = X.shape
-    if p < 2 or p > 8 or has.size != n:
-        raise ValueError("invalid missed_fit shape")
-    n_has = int(has.sum())
-    if count.size != n_has:
-        raise ValueError("count length must equal number of True entries in has")
-    if n == 0 or n_has == 0 or n_has == n:
-        return np.zeros(n, dtype=np.float64), 1.0
-    V = X[:, :2]
-    prior = np.r_[0.0, np.full(p - 1, 1e-3)]
-    t0_init = math.log(max(float(count.mean()) - 1.0, 1.0 / n_has))
-    ln, chance, shares = [], [], np.arange(1, 21) / 20.0
-    for q in shares[::-1]:
-        b = np.zeros(p, dtype=np.float64)
-        t = np.array([t0_init, 0.0], dtype=np.float64)
-        for _ in range(50):
-            m = q * np.exp(np.clip(V[has] @ t, -30.0, 5.0))
-            none = (1.0 - q) * np.exp(-m)
-            k = 1.0 - none
-            mean = (q + m) / k
-            slope = m / k - (q + m) * m * none / (k * k)
-            M2 = (V[has] * (slope * slope / mean)[:, None]).T @ V[has] + np.eye(2) * 1e-3
-            g2 = V[has].T @ ((count - mean) / mean * slope) - 1e-3 * t
-            try:
-                step = np.linalg.solve(M2, g2)
-            except np.linalg.LinAlgError:
-                break
-            if not np.all(np.isfinite(step)):
-                break
-            step /= max(1.0, float(np.abs(step).max()))
-            t = t + step
-            if float(np.abs(step).max()) < 1e-6:
-                break
-        k = 1.0 - (1.0 - q) * np.exp(-q * np.exp(np.clip(V @ t, -30.0, 5.0)))
-
-        def misfit(bv):
-            s = 1.0 / (1.0 + np.exp(-np.clip(X @ bv, -30.0, 30.0)))
-            return -float(np.log(np.maximum(s * k, 1e-300))[has].sum() + np.log(np.maximum(1.0 - s * k, 1e-300))[~has].sum()) + 0.5 * float(prior @ (bv * bv)), s
-
-        old, s = misfit(b)
-        damp = 1e-3
-        for _ in range(100):
-            rest = np.maximum(1.0 - s * k, 1e-12)
-            g = X.T @ np.where(has, 1.0 - s, -s * (1.0 - s) * k / rest) - prior * b
-            H = (X * (s * (1.0 - s) ** 2 * k / rest + 1e-9)[:, None]).T @ X + np.diag(prior)
-            hdiag = np.diag(np.diag(H))
-            new, delta_ok, s_ok = math.inf, None, None
-            while damp < 1e9:
-                try:
-                    delta = np.linalg.solve(H + damp * hdiag, g)
-                except np.linalg.LinAlgError:
-                    damp *= 6.0
-                    continue
-                if not np.all(np.isfinite(delta)):
-                    damp *= 6.0
-                    continue
-                new, s_new = misfit(b + delta)
-                if new < old:
-                    delta_ok, s_ok = delta, s_new
-                    break
-                damp *= 6.0
-            if delta_ok is None:
-                break
-            b = b + delta_ok
-            gained, old, s = old - new, new, s_ok
-            damp = max(damp / 6.0, 1e-6)
-            if gained < 1e-6:
-                break
-        ln.append(-old)
-        chance.append(np.where(has, 0.0, s * (1.0 - k) / np.maximum(1.0 - s * k, 1e-12)))
-    ln_arr = np.array(ln, dtype=np.float64)
-    ln_arr[1:] -= math.log(float(shares.size - 1))
-    w = np.exp(ln_arr - float(ln_arr.max()))
-    w /= w.sum()
-    return w @ np.array(chance), float(w @ shares[::-1])
+def near_mean(at, value, point, ask, k, threads):
+    """Exact pure-NumPy reference for accel::near_mean: the mean of some values over the k nearest points of a place, its own
+    left out.  Ties go to the lower index.  Without any other point, the value of the place itself is given."""
+    at, value = np.asarray(at, dtype=np.float64), np.asarray(value, dtype=np.float64)
+    point, ask = np.asarray(point, dtype=np.bool_), np.asarray(ask, dtype=np.int64)
+    if (at.ndim != 2 or value.ndim != 2 or point.ndim != 1 or ask.ndim != 1 or at.shape[1] != 3
+            or not at.shape[0] == value.shape[0] == point.size or int(k) < 1 or int(threads) < 1):
+        raise ValueError("invalid near_mean support")
+    if ask.size and (int(ask.min()) < 0 or int(ask.max()) >= point.size):
+        raise ValueError("near_mean query out of range")
+    points = np.nonzero(point)[0]
+    out = np.zeros((ask.size, value.shape[1]), dtype=np.float64)
+    for i, a in enumerate(ask):
+        others = points[points != a]
+        d = at[others] - at[a]
+        best = others[np.lexsort((others, d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]))[:int(k)]]
+        for j in best:
+            out[i] += value[j]
+        out[i] = out[i] / best.size if best.size else value[a]
+    return out
 
 
 def trim_heap():

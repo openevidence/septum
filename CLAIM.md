@@ -114,10 +114,59 @@ Verification relies on:
 
 - **Zero new empirical constants (`10` open cliffs unchanged):** Adds zero Python AST numeric literals vs. 0.22.0 (`[]` diff on `src/septum/solver.py`), zero SciPy imports during `segment()`, and zero OpenMP linkage (`_core` and `_stain` use call-scoped joinable C++20 `std::thread` pools).
 - **Twin-reference & thread parity:** `accel::nuclear_tops`, 20-`q` parallel `accel::missed_fit`, zero-SciPy `K.nearest` spatial-disk vouching, and continuous minimax `_reach` interpolation are bit-identical across thread counts (`n_threads=1` vs. `8`), exact `7/7` symmetries (`1.000000`), and `CPU == reference.py` (`0` `cell_id` differences; `posterior` within `1e-11`, `0.0` on 3D `L = 40` stacks).
-- **Stain-free invariance & null safety:** Stain-free outputs are 100% bit-identical to 0.22.0 across Open-6 (6/6), MERSCOPE-6 (6/6), Ileum, Brain, U-2 OS (164/164), and blind Human Lymph Node (49/49). All 5 null classes and 12 extended adversarial null families return 0 false calls (`fp2d/3d_400k`, `blur7_10_open6`, `ileum_s10`, `fp18`, `painted18`, `smooth54`, `blurred_triplet_6`, `ms40_6`, `box_40um`, `noise_half_deep`, `sepf2`).
+- **Stain-free invariance & null safety:** Stain-free outputs are 100% bit-identical to 0.22.0 across Open-6 (6/6), MERSCOPE-6 (6/6), Ileum, Brain, U-2 OS (164/164), and blind Human Lymph Node (49 scored `>= 100`-cell tiles; 201.98M scored / 202.17M QC-kept across 62 tiles / 232.65M raw tx, excluding 30.39M `qv < 20` and 85,327 unassigned codewords). All 5 null classes and 12 extended adversarial null families return 0 false calls (`fp2d/3d_400k`, `blur7_10_open6`, `ileum_s10`, `fp18`, `painted18`, `smooth54`, `blurred_triplet_6`, `ms40_6`, `box_40um`, `noise_half_deep`, `sepf2`).
 - **Explicit non-claims for 0.23.0:** (1) On complete-nuclei tissues, unseeded-cell recovery adds +10% to +25% guided wall time (up to +43% on CosMx lung 12 where second-pass width refinement runs) and can add a small number of de novo cells on unstained/ambiguous pockets (verified by DAPI microscopy: 32.8% vs. 5.4% chance on prostate [1,384 cells] and 20.4% vs. 5.0% on ovary [626 cells], though most remain errors; 15.7% vs. 12.1% chance on 344 added cells across 3 small blind lymph node tiles, counted as errors). (2) `DOUBT = 4.0` remains open empirical constant #5 (core) / #10 (total) in `C3_CONSTANT_AUDIT.md`.
 
 ## Version 0.24.0 Addendum (Multi-Compartment Local-Ground Decomposition, Dual-Agreement Reach & Posterior Calibration)
 
 - **Multi-compartment, reach, posterior calibration, & structural robustness:** SEPTUM 0.24.0 adds local-ground multi-compartment decomposition (`ground.hpp`, `_kinds`), dual-agreement guided reach (`_places`, `_faded`), zero-clip **prior-guided** competing-claim posterior calibration (`_claimed`), stain-free split-half + hill own-share posteriors (carrying a `1e-6` numerical floor at `solver.py` line 1962 on the rare outermost valley pixels where both vanish), five structural robustness fixes (heavy-tailed depth `exp(H)`, orthogonal spatial-domain `deal()`, thin/mixed 3D guided stacks, coarse upper-quantile heteroscedastic `stainmap.locate_stain`, and mass-weighted homing/Voronoi seeds), and bit-exact weighted row-aggregation invariance (including wide dynamic-range weights `[1e308, 1e-280]` with overflow/underflow-safe prescaling).
 - **Explicit known limits for 0.24.0:** (1) With a wide empty glass margin around isolated cells (e.g. 100 µm), the tissue edge counts as the last radial density fall so the dual-agreement reach cap does not shorten reach (97% background taken before and after, matching 0.23.0). (2) Over 345 development sets (40 candidate forms compared on dev sets; blind evaluation pending), calibration error falls 0.167 to 0.146 and full-depth guided segmentation is unchanged on 1,378/1,379 runs, while 16/4,137 thinned 1/10–1/30 runs lose > 0.1 fg ARI (max 0.59, mean F1 unchanged), full-depth Brain guided AUROC dips -0.026, and isolated cells on thin ground ECE rises 0.13 to 0.18. (3) Prior-guided posteriors are strictly zero-clip (`0` clipped or zero-posterior assigned calls); stain-free posteriors retain a `1e-6` numerical floor (`solver.py` line 1962) that fires on rare outermost valley pixels (`138 / 10.61M` Open-6, `2,187` across `144` U-2 OS fields, `40` on Ileum, `21` on MERSCOPE `7M/7C`). (4) Two-phase EM cell-type swallowing on shared-gene flat disks without dense nuclear cores remains unchanged because all tested global or per-hill weight attenuations degraded real U-2 OS stain-free F1 by 3.2 to 11.3 pp. (5) Open empirical constants stand at **12** (transparently documented in `C3_CONSTANT_AUDIT.md`).
+
+## Version 0.25.0 Addendum (Cells Whose Nuclei Are Not Given)
+
+### Blind Test: Human Skin
+One run, registered with its expectations and stop rules before any result existed. Xenium Prime 5K, FFPE human skin (10x Genomics, CC BY 4.0): 29 tiles of 1 mm with 100 cells or more, 63.1 million molecules, 114,451 cells. F1 of the molecules outside the given nuclei, over all cells, also those whose nucleus was withheld; mean over the tiles.
+
+| Nuclei given | 0.24.0 | 0.25.0 | Change | Tiles up / down | Change expected (range) |
+|---|---:|---:|---:|---:|---:|
+| **one cell type unstained** | 0.555 | 0.593 | +0.038 | 27 / 2 | +0.055 (+0.020 to +0.090) |
+| as many missing at random | 0.583 | 0.599 | +0.016 | 25 / 4 | +0.015 (-0.005 to +0.040) |
+| half | 0.470 | 0.534 | +0.064 | 26 / 3 | +0.022 (-0.015 to +0.065) |
+| a quarter | 0.377 | 0.508 | +0.131 | 24 / 5 | +0.040 (-0.030 to +0.120) |
+| half of the inner 45 % of every cell | 0.475 | 0.542 | +0.067 | 23 / 6 | +0.030 (-0.005 to +0.075) |
+| the inner 45 % of every cell | 0.720 | 0.728 | +0.008 | 12 / 17 | +0.010 (-0.015 to +0.040) |
+| **all** | 0.712 | 0.705 | -0.007 | 11 / 18 | 0.000 (-0.012 to +0.008) |
+| all, a third of the depth | 0.708 | 0.695 | -0.012 | 13 / 15 | +0.004 (-0.012 to +0.025) |
+| all, a tenth of the depth | 0.635 | 0.627 | -0.009 | 9 / 18 | 0.000 (-0.040 to +0.035) |
+| one type unstained, a third of the depth | 0.556 | 0.586 | +0.030 | 26 / 3 | +0.040 (+0.010 to +0.070) |
+| one type unstained, a tenth of the depth | 0.503 | 0.526 | +0.023 | 24 / 3 | +0.038 (0.000 to +0.075) |
+| none | 0.484 | 0.484 | 0.000 | 0 / 1 | 0.000 (-0.005 to +0.005) |
+
+- **What was confirmed.** With one cell type unstained, F1 rises on 27 of 29 tiles. On the cells of that type alone it rises from 0.15 to 0.37, on cells that lose their nuclei at random from 0.37 to 0.47. Float32 input returns the same cells as float64 on every tile.
+- **False cells in thin tissue.** With all nuclei given, the whole loss sits in 3 tiles at the edge of the section with 44 to 162 molecules per cell: 591 cells are added there, and F1 falls from 0.705 to 0.554, 0.718 to 0.623, 0.658 to 0.639. The other 26 tiles stay level (median change 0.000), except one that gains 0.08. Of all added cells, 11 % lie on a stained nucleus without an outline (3.6 % by chance): most are errors.
+- **A simple circle keeps up.** The best of three circles around the nuclei (3, 5 or 10 um), chosen with the reference, reaches 0.591 with one cell type unstained and 0.724 with all nuclei.
+
+### Development Sets
+F1 over all cells, 0.24.0 to 0.25.0. Each number is the mean of seven kinds of tissue: ovary, mouse brain, CosMx lung, Xenium tissue with stained membranes, ileum, organoids and U-2 OS cells. The three most frequent cell types lose their nuclei in turn. The method was developed on these sets.
+
+| Nuclei | Sets better by more than 0.01 (full depth) | Full depth | A tenth | A thirtieth |
+|---|---:|---:|---:|---:|
+| one cell type unstained | 240 of 245 | 0.528 to 0.609 | 0.524 to 0.575 | 0.567 to 0.616 |
+| as many missing at random | 105 of 245 | 0.587 to 0.615 | 0.549 to 0.582 | 0.583 to 0.619 |
+| all given | 15 of 246 | 0.694 to 0.692 | 0.622 to 0.627 | 0.533 to 0.533 |
+
+- **Where it wins.** On the cells of the unstained type alone, F1 goes from 0.12 to 0.49; on cells that lose their nuclei at random, from 0.45 to 0.55. With one cell type unstained, every kind of tissue gains: CosMx lung 0.467 to 0.548, mouse brain 0.531 to 0.623, ovary 0.575 to 0.645, prostate 0.509 to 0.565, U-2 OS 0.653 to 0.747. With nuclei missing at random, U-2 OS gains most (0.677 to 0.751), and mouse brain stays level (0.658 to 0.657). Over 345 sets, five ways to give nuclei and three depths, F1 goes from 0.515 to 0.554.
+- **Without nuclei.** 662 of 680 runs return the same cells and the same chances as 0.24.0. In the others the first split of a field by cell size is gone; mean F1 goes from 0.489 to 0.488 at full depth and stays at 0.383 at a tenth of it.
+- **No false cells on noise.** 767 fields without cells (smoothed tissue, even noise, lattices, repeated molecules), each with and without nuclei drawn on it, return no cell. The compiled kernels equal `reference.py`.
+- **Rounding.** Stored as float32, 40 thin scenes return the same cells as in float64 at a mean ARI of 0.982 (0.24.0: 0.963), and the worst scene at 0.84 (0.16).
+- **Numbers in the judge.** Each was halved and doubled on 44 sets: mean F1 of a condition moves by at most 0.007, and that of a single set by at most 0.10 (`C3_CONSTANT_AUDIT.md`, 1f).
+
+Known limits of 0.25.0:
+1. **Added cells in complete tissue are partly errors.** With all nuclei given, F1 over the 19 CosMx lung fields falls from 0.659 to 0.647, and in the worst set of all from 0.667 to 0.601. Of 2,465 cells added in five fields of lung 9, 58 % have DNA stain of their own beside the vendor's outlines, against 36 % of places as far from a nucleus (0.24.0: 392 cells, 69 % against 36 %). In ovary, 63 % of 1,154 added cells lie on a stained nucleus without an outline, against 23 % by chance (0.24.0: 17 % of 1,125, 8 % by chance); in prostate, 27 % of 181, against 3 % (0.24.0: 27 % of 444, 5 % by chance).
+2. **Thin prostate tissue gets false cells.** At a tenth of the depth, with all nuclei given, 5,281 cells are added in prostate and only 6 % of them lie on a stained nucleus without an outline (1.4 % by chance); 0.24.0 added 107. F1 there falls from 0.624 to 0.608.
+3. **In thin data cells get fewer molecules than before.** The reach now ends where the density around the nuclei leaves nothing more to gain. At a tenth of the depth, with all nuclei given, precision in ovary goes from 0.50 to 0.53 and recall from 0.65 to 0.64 (F1 0.565 to 0.578). An ARI that counts all molecules left out as one cell falls by this: from 0.78 to 0.32 and from 0.58 to 0.04 in Xenium kidney and lung scenes at an eighth of the depth, while F1 there goes from 0.824 to 0.818 and from 0.678 to 0.696.
+4. **Isolated cells on even ground take part of it.** Where isolated cells stand on even ground, with or without an empty margin around the tissue, 45 to 50 % of the ground is still taken for cells (0.23.0: 97 %).
+5. **One half of a slide still depends a little on the other.** When the right half is thinned to a third, the untouched left half agrees with itself at an ARI of 0.87 (0.24.0: 0.87) with all nuclei and 0.75 (0.69) with half of them; at a tenth of the depth 0.74 (0.78) and 0.65 (0.58).
+6. **The chance of a molecule ranks a little worse.** AUROC falls from 0.731 to 0.716 over 15 conditions, most of it in CosMx lung, where cells are added, as more doubtful molecules are now called; calibration error goes from 0.146 to 0.145.
+7. **Nuclei drawn on noise that has structure.** Of 6,992 fields of noise in patches and mosaics with nuclei drawn on it, 308 return cells (0.24.0: 309), and more of them than before (640,303 against 482,746): once such noise is taken for tissue, its hills look like those under the drawn nuclei.
+8. **Time.** On 18.6 million molecules with nuclei and 8 threads, the judge and its second pass add 10.5 s to 32.1 s (0.24.0: 48.2 s in all); peak memory is 3.2 GB (0.24.0: 3.6 GB).

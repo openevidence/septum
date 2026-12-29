@@ -405,6 +405,149 @@ inline void axial_ring(const Kernel& k, const double* p, i64 L, i64 cap, i64 n, 
     }
 }
 
+// Unsigned arithmetic for the strict depth comparisons. A coefficient is an
+// integer over a power of two. The denominator for each axis cancels out.
+namespace axial {
+
+struct Integer {
+    using Word = std::uint32_t;
+    using Wide = std::uint64_t;
+    std::vector<Word> digits;  // base 2^32, least significant word first
+
+    Integer() = default;
+    explicit Integer(Wide value, int shift = 0) {
+        if (!value) return;
+        digits.assign(shift / 32, 0);
+        const int b = shift % 32;
+        digits.push_back(Word(value << b));
+        value >>= 32 - b;
+        while (value) {
+            digits.push_back(Word(value));
+            value >>= 32;
+        }
+    }
+
+    // Require distinct destination. Each step fits: (B-1)^2 + 2(B-1) = B^2-1.
+    void add_product(const Integer& x, const Integer& y) {
+        const auto& a = x.digits;
+        const auto& b = y.digits;
+        if (a.empty() || b.empty()) return;
+        digits.resize(std::max(digits.size(), a.size() + b.size()) + 1, 0);
+        for (size_t i = 0; i < a.size(); ++i) {
+            Wide carry = 0;
+            for (size_t j = 0; j < b.size(); ++j) {
+                carry += Wide(a[i]) * b[j] + digits[i + j];
+                digits[i + j] = Word(carry);
+                carry >>= 32;
+            }
+            for (size_t k = i + b.size(); carry; ++k) {
+                carry += digits[k];
+                digits[k] = Word(carry);
+                carry >>= 32;
+            }
+        }
+        while (!digits.back()) digits.pop_back();  // the product was positive
+    }
+
+    friend Integer operator*(const Integer& x, const Integer& y) {
+        Integer result;
+        result.add_product(x, y);
+        return result;
+    }
+    friend int compare(const Integer& a, const Integer& b) {
+        if (a.digits.size() != b.digits.size()) return a.digits.size() > b.digits.size() ? 1 : -1;
+        for (size_t k = a.digits.size(); k-- > 0; ) {
+            if (a.digits[k] != b.digits[k]) return a.digits[k] > b.digits[k] ? 1 : -1;
+        }
+        return 0;
+    }
+};
+
+inline std::vector<Integer> lift(const std::vector<double>& k) {
+    int base = std::numeric_limits<double>::max_exponent;
+    for (double v : k) {
+        if (!std::isfinite(v) || v < 0.) throw std::invalid_argument("invalid depth kernel");
+        int e;
+        if (std::frexp(v, &e) != 0.) base = std::min(base, e);
+    }
+    std::vector<Integer> weights;
+    for (double v : k) {
+        int e;
+        const double m = std::frexp(v, &e);
+        weights.emplace_back(std::uint64_t(std::ldexp(m, std::numeric_limits<double>::digits)), e - base);
+    }
+    return weights;
+}
+
+struct Predicate {
+    const std::vector<i64>& raw;
+    const std::vector<Integer> kz;
+    std::vector<Integer> xy;
+    double factor;
+
+    Predicate(const Kernel& k, const std::vector<i64>& mass) : raw(mass), kz(lift(k.kz)) {
+        const auto axis = lift(k.k);
+        for (const auto& a : axis) for (const auto& b : axis) xy.push_back(a * b);
+        // At most N roundings per nonnegative summand, including both
+        // operands of the product. If s=N*epsilon <= 1/8, (1+4s)(1-s)^3 > 1:
+        // the two operand errors and the comparison multiplication fit.
+        const double n = 2. * k.m() + 4. * k.mz() + 9.;
+        const double s = n * std::numeric_limits<double>::epsilon();
+        auto normal = [](double a) {
+            // Every positive path contains at most four kernel factors.
+            return a == 0. || (a <= 1. && 4 * std::ilogb(a) >= std::numeric_limits<double>::min_exponent);
+        };
+        factor = s <= 0.125 && std::all_of(k.k.begin(), k.k.end(), normal) &&
+                 std::all_of(k.kz.begin(), k.kz.end(), normal) ? 1. + 4. * s : 0.;
+    }
+
+    // Bits denote possible strict signs; no positive input is rounded to zero.
+    unsigned possible(double a, double b) const {
+        if (a > factor * b) return 1;
+        if (b > factor * a) return 2;
+        return (a == 0. && b == 0.) ? 0 : 3;
+    }
+
+    int exact(Source<2>& a, i64 y, i64 x, i64 g, i64 center, i64 rad) const {
+        const i64 m = a.k.m(), d = std::min(a.k.mz(), a.L - 1);
+        Integer A[3], P[3];
+        const i64 first = std::max<i64>(0, center - rad - d);
+        const i64 last = std::min(a.L - 1, center + rad + d);
+        // The ordinary blur only needs one integer plane. At the first
+        // ambiguous comparison, replay the still-indexed raw halo once.
+        // Later centers advance monotonically; the enlarged ring then
+        // always retains every term through center +/- (rad + d).
+        if (a.slots == 1) {
+            a.slots = diameter(a.L, rad + d);
+            a.b.counts.resize(static_cast<size_t>(prod(a.slots, a.size)));
+            a.read = first;
+            a.through(last);
+        }
+        for (i64 z = first; z <= last; ++z) {
+            Integer local;
+            const i64* p = a.mass(z) + (y + 1) * a.pitch + 2 * (x + 1) + g;
+            for (i64 i = -m; i <= m; ++i) {
+                const i64* row = p + i * a.pitch;
+                for (i64 j = -m; j <= m; ++j) {
+                    if (row[2 * j]) local.add_product(xy[std::abs(i) * (m + 1) + std::abs(j)], Integer(row[2 * j]));
+                }
+            }
+            for (int b = 0; b < 3; ++b) {
+                const i64 offset = std::abs(z - (center + (b - 1) * rad));
+                if (offset <= d) {
+                    A[b].add_product(local, kz[offset]);
+                    P[b].add_product(Integer(raw[2 * z + g]), kz[offset]);
+                }
+            }
+        }
+        const int sign = compare(A[1], A[0]);
+        if (sign == 0 || sign != compare(A[1], A[2])) return 0;
+        for (int b : {0, 2}) if (sign != compare(A[1] * P[b], A[b] * P[1])) return 0;
+        return sign;
+    }
+};
+}  // namespace axial
+
 inline py::tuple depth_votes_stream(
     In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
     double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
@@ -424,11 +567,16 @@ inline py::tuple depth_votes_stream(
     std::array<i64, 4> total{};
     {
         py::gil_scoped_release go;
-        std::vector<double> raw(static_cast<size_t>(2 * L), 0.0), profile(static_cast<size_t>(2 * L));
+        std::vector<i64> mass(static_cast<size_t>(2 * L), 0);
         for (i64 i = 0; i < M.n; ++i) {
             if (M.half[i] > 1) throw std::invalid_argument("gene rail");
-            raw[2 * (L > 1 ? M.Zl[i] : 0) + M.half[i]] += M.has_w ? double(M.Wq[i]) : 1.0;
+            const i64 w0 = M.has_w ? M.Wq[i] : 1;
+            i64& bin = mass[2 * (L > 1 ? M.Zl[i] : 0) + M.half[i]];
+            if (w0 < 0 || w0 > kMaxIdx - bin) throw std::invalid_argument("invalid depth mass");
+            bin += w0;
         }
+        const axial::Predicate pred(K, mass);
+        std::vector<double> raw(mass.begin(), mass.end()), profile(mass.size());
         for (i64 z = 0; z < L; ++z) axial_ring(K, raw.data(), L, L, 2, z, profile.data() + 2 * z);
         const i64 n_xy = ny0 * nx0;
         const i64 aligned = rad + (border != rad % 2);
@@ -479,10 +627,18 @@ inline py::tuple depth_votes_stream(
                     auto sign = [&](i64 j) {
                         const i64 l = 2 * center + (j & 1);
                         const double c = mid[j], u = lo[j], d = hi[j], p = profile[l];
-                        const double cu = c * profile[l - 2 * rad] - u * p;
-                        const double cd = c * profile[l + 2 * rad] - d * p;
-                        return (c > u && c > d && cu > 0.0 && cd > 0.0) ? 1
-                             : (c < u && c < d && cu < 0.0 && cd < 0.0) ? -1 : 0;
+                        if (pred.factor) {
+                            const auto a = pred.possible(c, u), b = pred.possible(c, d);
+                            if (!(a & b)) return 0;
+                            const auto f = pred.possible(c * profile[l - 2 * rad], u * p);
+                            const auto t = pred.possible(c * profile[l + 2 * rad], d * p);
+                            if (!(a & b & f & t)) return 0;
+                            if ((a | b | f | t) == 1) return 1;
+                            if ((a | b | f | t) == 2) return -1;
+                        }
+                        const i64 site = j / 2;
+                        return pred.exact(source, m + step / 2 + step * (site / nx_t),
+                                          m + step / 2 + step * (site % nx_t), j & 1, center, rad);
                     };
                     for (i64 j = 0; j < n_sites; j += 2) {
                         auto& a = votes[j / 2];

@@ -108,3 +108,49 @@ def test_axis_flips_and_quarter_turns_exact_on_tied_grid(mode, pitch):
                     r = septum.segment(sa * a, sb * b, g, **kw)
                 assert np.array_equal(base.cell_id, r.cell_id), (a is y, sa, sb)
                 assert np.array_equal(base.posterior, r.posterior), (a is y, sa, sb)
+
+
+def test_large_float64_coordinate_shift_invariance_1e12():
+    """Whole-slide +1e12 float64 translation must produce zero cell flips (origin subtracted in float64)."""
+    rng = np.random.default_rng(314)
+    xs, ys, gs, prs = [], [], [], []
+    cid = 0
+    for ix in range(5):
+        for iy in range(4):
+            cid += 1
+            cx, cy = 10.0 + ix * 14.0, 10.0 + iy * 14.0
+            n_nuc = 35
+            a = rng.uniform(0, 2 * np.pi, n_nuc)
+            r = 2.0 * np.sqrt(rng.random(n_nuc))
+            xs.append(cx + r * np.cos(a)); ys.append(cy + r * np.sin(a))
+            base_g = (cid % 4) * 10
+            gs.append(rng.integers(base_g, base_g + 10, n_nuc))
+            prs.append(np.full(n_nuc, cid, dtype=np.int64))
+            n_cy = 55
+            a2 = rng.uniform(0, 2 * np.pi, n_cy)
+            r2 = np.sqrt(rng.uniform(4.0, 25.0, n_cy))
+            xs.append(cx + r2 * np.cos(a2)); ys.append(cy + r2 * np.sin(a2))
+            gs.append(rng.integers(base_g, base_g + 10, n_cy))
+            prs.append(np.zeros(n_cy, dtype=np.int64))
+    x = np.concatenate(xs).astype(np.float64)
+    y = np.concatenate(ys).astype(np.float64)
+    g = np.concatenate(gs).astype(np.int32)
+    pr = np.concatenate(prs).astype(np.int64)
+    shift = 1e12
+
+    # Note: float64 ULP at 1e12 is ~1.2e-4 um, so round-tripping (x + shift) - shift is exact at grid scale;
+    # compare shifted coordinates vs exact back-shifted float64 representation to test origin subtraction cleanly!
+    x_sh = x + shift
+    y_sh = y + shift
+    x_rt = x_sh - shift
+    y_rt = y_sh - shift
+
+    r_sf0 = septum.segment(x_rt, y_rt, g, n_threads=2)
+    r_sf1 = septum.segment(x_sh, y_sh, g, n_threads=2)
+    assert np.array_equal(r_sf0.cell_id, r_sf1.cell_id), f"SF +1e12 flips: {int(np.sum(r_sf0.cell_id != r_sf1.cell_id))}"
+    assert float(np.max(np.abs(r_sf0.posterior - r_sf1.posterior))) == 0.0
+
+    r_pr0 = septum.segment(x_rt, y_rt, g, prior_cell_id=pr, n_threads=2)
+    r_pr1 = septum.segment(x_sh, y_sh, g, prior_cell_id=pr, n_threads=2)
+    assert np.array_equal(r_pr0.cell_id, r_pr1.cell_id), f"PR +1e12 flips: {int(np.sum(r_pr0.cell_id != r_pr1.cell_id))}"
+    assert float(np.max(np.abs(r_pr0.posterior - r_pr1.posterior))) == 0.0

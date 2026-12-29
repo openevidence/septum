@@ -16,12 +16,14 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "team.hpp"
+#include "ground.hpp"
 
 namespace accel {
 
@@ -574,7 +576,11 @@ struct NearLevel {
 };
 
 template <int DIM>
-struct NearTree {
+struct
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+#endif
+NearTree {
     const float* const coord[3];
     const i32* label;
     const i64* start;
@@ -624,6 +630,11 @@ struct NearTree {
         NearCand ans;
         Query(const NearTree& t, i32 idx, i32 besides = -1) : tree(t), i(idx), avoid(besides) {
             for (int d = 0; d < QDIM; ++d) q[d] = double(tree.coord[d][i]);
+        }
+        Query(const NearTree& t, double qx, double qy, double qz = 0.0) : tree(t), i(-1), avoid(-1) {
+            q[0] = qx;
+            q[1] = qy;
+            if constexpr (QDIM == 3) q[2] = qz;
         }
         void leaf(i64 group) noexcept {
             for (i64 ix = tree.slot[group]; ix < tree.slot[group + 1]; ++ix) {
@@ -751,6 +762,159 @@ struct NearTree {
             }
         });
     }
+
+    void places_rings(double Lx, double Ly, double zmin, double tall, double step, double side,
+                      i64 far_max, const ground::Ground& gone, double* out, int nt) const {
+        const i64 n_bins = far_max + 1;
+        std::fill(out, out + n_bins, 0.0);
+        if (row.empty()) return;
+        const double n_tot = static_cast<double>(start[nx * ny]);
+        double pitch = std::max(4.0 * step, std::sqrt(Lx * Ly / n_tot));
+        if (tall > pitch) {
+            pitch = std::max(4.0 * step, std::cbrt(Lx * Ly * tall / n_tot));
+        }
+        double inner = 0.0;
+        double outer = 16.0 * pitch;
+        i64 finest = 0;
+        const double inv_side = 1.0 / side;
+        const float step_f = static_cast<float>(step);
+        const float far_f = static_cast<float>(far_max);
+        std::vector<uint8_t> near, tmp;
+        std::vector<i64> r_idx, c_idx, gx_col;
+        std::vector<double> x_d_vec;
+        std::vector<float> x_f_vec, z_f_vec;
+
+        for (;;) {
+            const i64 rows = std::max<i64>(1, static_cast<i64>(Ly / pitch));
+            const i64 cols = std::max<i64>(1, static_cast<i64>(Lx / pitch));
+            const i64 planes = (DIM == 3) ? std::max<i64>(1, static_cast<i64>(tall / pitch)) : 1;
+            if (!finest) finest = rows * cols * planes;
+            const double dy = Ly / static_cast<double>(rows);
+            const double dx = Lx / static_cast<double>(cols);
+
+            const i64 nh = static_cast<i64>(Ly / outer) + 3;
+            const i64 nw = static_cast<i64>(Lx / outer) + 3;
+            near.assign(static_cast<size_t>(nh * nw), 0);
+            for (i32 idx : row) {
+                const i64 nr = static_cast<i64>(double(coord[1][idx]) / outer) + 1;
+                const i64 nc = static_cast<i64>(double(coord[0][idx]) / outer) + 1;
+                if (nr >= 0 && nr < nh && nc >= 0 && nc < nw) {
+                    near[static_cast<size_t>(nr * nw + nc)] = 1;
+                }
+            }
+            tmp = near;
+            for (i64 r = 0; r < nh; ++r) {
+                for (i64 c = 0; c < nw; ++c) {
+                    uint8_t v = tmp[static_cast<size_t>(r * nw + c)];
+                    if (r > 0) v |= tmp[static_cast<size_t>((r - 1) * nw + c)];
+                    if (r + 1 < nh) v |= tmp[static_cast<size_t>((r + 1) * nw + c)];
+                    near[static_cast<size_t>(r * nw + c)] = v;
+                }
+            }
+            tmp = near;
+            for (i64 r = 0; r < nh; ++r) {
+                for (i64 c = 0; c < nw; ++c) {
+                    uint8_t v = tmp[static_cast<size_t>(r * nw + c)];
+                    if (c > 0) v |= tmp[static_cast<size_t>(r * nw + (c - 1))];
+                    if (c + 1 < nw) v |= tmp[static_cast<size_t>(r * nw + (c + 1))];
+                    near[static_cast<size_t>(r * nw + c)] = v;
+                }
+            }
+
+            r_idx.resize(static_cast<size_t>(rows));
+            for (i64 i = 0; i < rows; ++i) {
+                r_idx[static_cast<size_t>(i)] = static_cast<i64>(((double(i) + 0.5) * dy) / outer) + 1;
+            }
+            c_idx.resize(static_cast<size_t>(cols));
+            x_d_vec.resize(static_cast<size_t>(cols));
+            x_f_vec.resize(static_cast<size_t>(cols));
+            gx_col.resize(static_cast<size_t>(cols));
+            for (i64 j = 0; j < cols; ++j) {
+                const double xd = (double(j) + 0.5) * dx;
+                const float xf = static_cast<float>(xd);
+                x_d_vec[static_cast<size_t>(j)] = xd;
+                x_f_vec[static_cast<size_t>(j)] = xf;
+                c_idx[static_cast<size_t>(j)] = static_cast<i64>(xd / outer) + 1;
+                gx_col[static_cast<size_t>(j)] = std::clamp<i64>(static_cast<i64>(std::floor(double(xf) * inv_side)), 0, nx - 1);
+            }
+            if constexpr (DIM == 3) {
+                z_f_vec.resize(static_cast<size_t>(planes));
+                const double dz = tall / static_cast<double>(planes);
+                for (i64 k = 0; k < planes; ++k) {
+                    z_f_vec[static_cast<size_t>(k)] = static_cast<float>(zmin + (double(k) + 0.5) * dz);
+                }
+            }
+
+            const float inner_f = static_cast<float>(inner);
+            const float outer_f = static_cast<float>(outer);
+            const bool has_gone = !gone.sheets.empty();
+            std::atomic<bool> left{false};
+            const int n_workers = std::max(1, std::min<int>(nt, static_cast<int>(rows)));
+            std::vector<std::vector<i64>> tl_bins(static_cast<size_t>(n_workers), std::vector<i64>(static_cast<size_t>(n_bins), 0));
+            const i64 row_span = std::max<i64>(1, std::min<i64>(64, (rows + n_workers * 4 - 1) / (n_workers * 4)));
+            std::atomic<int> worker_seq{0};
+
+            septum_mt::dynamic_pool(n_workers, (rows + row_span - 1) / row_span, [&](std::atomic<i64>& next) {
+                const int wid = worker_seq.fetch_add(1, std::memory_order_relaxed);
+                i64* bins = tl_bins[static_cast<size_t>(wid)].data();
+                bool local_left = false;
+                for (i64 r0; (r0 = next.fetch_add(1) * row_span) < rows;) {
+                    const i64 r1 = std::min(rows, r0 + row_span);
+                    for (i64 i = r0; i < r1; ++i) {
+                        const double yd = (double(i) + 0.5) * dy;
+                        const float yf = static_cast<float>(yd);
+                        const i64 gy = std::clamp<i64>(static_cast<i64>(std::floor(double(yf) * inv_side)), 0, ny - 1);
+                        const uint8_t* near_row = near.data() + static_cast<size_t>(r_idx[static_cast<size_t>(i)] * nw);
+                        for (i64 j = 0; j < cols; ++j) {
+                            if (!near_row[static_cast<size_t>(c_idx[static_cast<size_t>(j)])]) {
+                                local_left = true;
+                                continue;
+                            }
+                            if (has_gone && gone.holds(yd, x_d_vec[static_cast<size_t>(j)])) continue;
+                            const double qx = double(x_f_vec[static_cast<size_t>(j)]);
+                            const double qy = double(yf);
+                            const i64 gx = gx_col[static_cast<size_t>(j)];
+                            if constexpr (DIM == 3) {
+                                for (i64 k = 0; k < planes; ++k) {
+                                    const NearCand hit = Query<3>(*this, qx, qy, double(z_f_vec[static_cast<size_t>(k)])).ascend(gx, gy);
+                                    const float far = std::sqrt(std::max(static_cast<float>(hit.d), 0.0f));
+                                    if (far > outer_f) {
+                                        local_left = true;
+                                    } else if (inner == 0.0 || far > inner_f) {
+                                        const i64 b = static_cast<i64>(std::min(far / step_f, far_f));
+                                        ++bins[b];
+                                    }
+                                }
+                            } else {
+                                const NearCand hit = Query<2>(*this, qx, qy).ascend(gx, gy);
+                                const float far = std::sqrt(std::max(static_cast<float>(hit.d), 0.0f));
+                                if (far > outer_f) {
+                                    local_left = true;
+                                } else if (inner == 0.0 || far > inner_f) {
+                                    const i64 b = static_cast<i64>(std::min(far / step_f, far_f));
+                                    ++bins[b];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (local_left) left.store(true, std::memory_order_relaxed);
+            });
+
+            const double scale = static_cast<double>(finest) / static_cast<double>(rows * cols * planes);
+            for (i64 b = 0; b < n_bins; ++b) {
+                i64 tot = 0;
+                for (int w = 0; w < n_workers; ++w) tot += tl_bins[static_cast<size_t>(w)][static_cast<size_t>(b)];
+                if (tot) out[b] += static_cast<double>(tot) * scale;
+            }
+            if (!left.load(std::memory_order_relaxed) || outer > Lx + Ly + tall) {
+                return;
+            }
+            pitch *= 2.0;
+            inner = outer;
+            outer *= 2.0;
+        }
+    }
 };
 
 inline py::tuple nearest_visit(
@@ -831,6 +995,42 @@ inline py::tuple next_nearest(
         }
     }
     return py::make_tuple(dist, who);
+}
+
+inline py::array_t<double> places_rings(
+    Buf<float> X, Buf<float> Y, Buf<float> Z, Buf<i32> ids,
+    Buf<i64> start, double side, i64 nx, i64 ny,
+    double Lx, double Ly, double zmin, double tall, double step, i64 far_max,
+    const py::tuple& gone_sheets, int nt
+) {
+    const i64 n = X.size();
+    const bool deep = (n > 0 && Z.size() == n);
+    if (X.ndim() != 1 || Y.size() != n || (Z.size() != 0 && Z.size() != n) || ids.size() != n ||
+        n >= std::numeric_limits<i32>::max() || nx <= 0 || ny <= 0 ||
+        !std::isfinite(side) || side <= 0.0 || !std::isfinite(Lx) || Lx <= 0.0 ||
+        !std::isfinite(Ly) || Ly <= 0.0 || !std::isfinite(tall) || tall < 0.0 ||
+        !std::isfinite(step) || step <= 0.0 || far_max < 1 || far_max > 1000000 ||
+        nx > (std::numeric_limits<i64>::max() - 1) / ny || start.size() != nx * ny + 1 || start.data()[0] != 0 ||
+        start.data()[nx * ny] != n || !std::is_sorted(start.data(), start.data() + start.size()) || nt < 1) {
+        throw std::invalid_argument("invalid places_rings support");
+    }
+    ground::Ground gone(gone_sheets);
+    py::array_t<double> out(static_cast<py::ssize_t>(far_max + 1));
+    double* o = out.mutable_data();
+    std::fill(o, o + far_max + 1, 0.0);
+    {
+        py::gil_scoped_release go;
+        if (n) {
+            if (deep) {
+                NearTree<3>(X.data(), Y.data(), Z.data(), ids.data(), n, start.data(), nx, ny)
+                    .places_rings(Lx, Ly, zmin, tall, step, side, far_max, gone, o, nt);
+            } else {
+                NearTree<2>(X.data(), Y.data(), nullptr, ids.data(), n, start.data(), nx, ny)
+                    .places_rings(Lx, Ly, 0.0, 0.0, step, side, far_max, gone, o, nt);
+            }
+        }
+    }
+    return out;
 }
 
 // --- Single-cover perimeter-exit tiled hill climb (replaces naive multi-pass climb) ---
@@ -1295,369 +1495,175 @@ inline py::tuple label_2d(py::array_t<bool, py::array::c_style | py::array::forc
 
 
 
-inline py::array_t<double> nuclear_tops(
-    Buf<i32> gene, Buf<i32> hill, Buf<bool> nuclear, Buf<bool> top, Buf<double> mass, i64 nh, int nt
-) {
+// --- Molecules of every gene on every hill: all of them, and those outside of a nucleus ---
+inline py::tuple hill_genes(Buf<i32> gene, Buf<i32> hill, Buf<bool> inner, Buf<double> mass, i64 nh, int nt) {
     const i64 n = gene.size();
-    const bool has_m = (mass.size() == n && n > 0);
-    if (gene.ndim() != 1 || hill.ndim() != 1 || nuclear.ndim() != 1 || top.ndim() != 1 || mass.ndim() != 1 ||
-        hill.size() != n || nuclear.size() != n || top.size() != n ||
-        (mass.size() != 0 && mass.size() != n) || nh < 0 || nt < 1) {
-        throw std::invalid_argument("invalid nuclear_tops support");
+    if (gene.ndim() != 1 || hill.ndim() != 1 || inner.ndim() != 1 || mass.ndim() != 1 ||
+        hill.size() != n || inner.size() != n || (mass.size() != 0 && mass.size() != n) || nh < 0 || nt < 1) {
+        throw std::invalid_argument("invalid hill_genes support");
     }
-    py::array_t<double> out(static_cast<py::ssize_t>(nh));
-    double* res = out.mutable_data();
-    std::fill_n(res, nh, 0.0);
-    if (n == 0 || nh == 0) return out;
-
     const i32* gp = gene.data();
     const i32* hp = hill.data();
-    const bool* np_ = nuclear.data();
-    const bool* tp = top.data();
-    const double* mp = has_m ? mass.data() : nullptr;
-
+    const bool* ip = inner.data();
+    const double* mp = mass.size() == n && n > 0 ? mass.data() : nullptr;
     i32 max_g = -1;
+    std::vector<i64> first(static_cast<std::size_t>(nh + 1), 0), many(static_cast<std::size_t>(nh + 1), 0);
     for (i64 i = 0; i < n; ++i) {
-        if (gp[i] < 0) throw std::invalid_argument("negative gene id in nuclear_tops");
-        if (hp[i] < 0 || static_cast<i64>(hp[i]) >= nh) throw std::invalid_argument("hill id out of range in nuclear_tops");
-        if (gp[i] > max_g) max_g = gp[i];
+        if (static_cast<i64>(hp[i]) >= nh) throw std::invalid_argument("hill id out of range in hill_genes");
+        if (hp[i] < 0) continue;  // on no hill
+        if (gp[i] < 0) throw std::invalid_argument("negative gene id in hill_genes");
+        ++first[static_cast<std::size_t>(hp[i]) + 1];
+        max_g = std::max(max_g, gp[i]);
     }
-    const i64 G = static_cast<i64>(max_g) + 1;
-
+    std::partial_sum(first.begin(), first.end(), first.begin());
+    std::unique_ptr<i64[]> at(new i64[static_cast<std::size_t>(first.back())]);  // the molecules, hill by hill
     {
-        py::gil_scoped_release go;
-        std::vector<double> A(static_cast<std::size_t>(G), 0.0);
-        std::vector<double> B(static_cast<std::size_t>(G), 0.0);
-        std::vector<double> sa(static_cast<std::size_t>(nh), 0.0);
-        std::vector<double> sb(static_cast<std::size_t>(nh), 0.0);
-        std::vector<u8> has_top(static_cast<std::size_t>(nh), 0);
-        std::vector<i64> h_cnt(static_cast<std::size_t>(nh), 0);
-        double sumA = 0.0, sumB = 0.0;
-        for (i64 i = 0; i < n; ++i) {
-            const double w = has_m ? mp[i] : 1.0;
-            const i32 g = gp[i];
-            const i32 h = hp[i];
-            if (np_[i]) {
-                A[static_cast<std::size_t>(g)] += w;
-                sa[static_cast<std::size_t>(h)] += w;
-                sumA += w;
-            } else {
-                B[static_cast<std::size_t>(g)] += w;
-                sb[static_cast<std::size_t>(h)] += w;
-                sumB += w;
-            }
-            if (tp[i]) has_top[static_cast<std::size_t>(h)] = 1;
-            ++h_cnt[static_cast<std::size_t>(h)];
-        }
-        const double total_all = sumA + sumB;
-        std::vector<i64> active_hills;
-        active_hills.reserve(static_cast<std::size_t>(nh));
-        std::vector<i64> h_off(static_cast<std::size_t>(nh + 1), 0);
-        i64 total_active = 0;
-        for (i64 h = 0; h < nh; ++h) {
-            h_off[static_cast<std::size_t>(h)] = total_active;
-            if (has_top[static_cast<std::size_t>(h)]) {
-                active_hills.push_back(h);
-                total_active += h_cnt[static_cast<std::size_t>(h)];
-            }
-        }
-        h_off[static_cast<std::size_t>(nh)] = total_active;
-        if (!active_hills.empty()) {
-        struct Rec {
-            i32 g;
-            u8 flags;
-            double w;
-        };
-        std::vector<Rec> recs(static_cast<std::size_t>(total_active));
-        std::vector<i64> cur = h_off;
-        for (i64 i = 0; i < n; ++i) {
-            const i32 h = hp[i];
-            if (!has_top[static_cast<std::size_t>(h)]) continue;
-            const i64 pos = cur[static_cast<std::size_t>(h)]++;
-            recs[static_cast<std::size_t>(pos)] = {
-                gp[i],
-                static_cast<u8>((np_[i] ? 1u : 0u) | (tp[i] ? 2u : 0u)),
-                has_m ? mp[i] : 1.0
-            };
-        }
-
-        const i64 na = static_cast<i64>(active_hills.size());
-        constexpr i64 chunk = 64;
-        septum_mt::dynamic_pool(nt, (na + chunk - 1) / chunk, [&](std::atomic<i64>& next) {
-            for (i64 b; (b = next.fetch_add(1) * chunk) < na;) {
-                const i64 end_b = std::min(na, b + chunk);
-                for (i64 idx = b; idx < end_b; ++idx) {
-                    const i64 h = active_hills[static_cast<std::size_t>(idx)];
-                    const i64 lo = h_off[static_cast<std::size_t>(h)];
-                    const i64 hi = lo + h_cnt[static_cast<std::size_t>(h)];
-                    std::sort(recs.begin() + lo, recs.begin() + hi,
-                              [](const Rec& u, const Rec& v) { return u.g < v.g; });
-                    const double denA = std::max(sumA - sa[static_cast<std::size_t>(h)], 1e-9);
-                    const double denB = std::max(sumB - sb[static_cast<std::size_t>(h)], 1e-9);
-                    double score = 0.0, many = 0.0;
-                    for (i64 j = lo; j < hi;) {
-                        const i32 g = recs[static_cast<std::size_t>(j)].g;
-                        double here = 0.0, a_hg = 0.0, b_hg = 0.0;
-                        while (j < hi && recs[static_cast<std::size_t>(j)].g == g) {
-                            const Rec& rc = recs[static_cast<std::size_t>(j)];
-                            if (rc.flags & 1u) a_hg += rc.w;
-                            else b_hg += rc.w;
-                            if (rc.flags & 2u) here += rc.w;
-                            ++j;
+        std::vector<i64> next(first.begin(), first.end() - 1);
+        for (i64 i = 0; i < n; ++i) if (hp[i] >= 0) at[static_cast<std::size_t>(next[static_cast<std::size_t>(hp[i])]++)] = i;
+    }
+    constexpr i64 span = 64;
+    // Runs over the hills; `done` gets every hill with its genes in order and their two sums.
+    const auto over = [&](auto&& done) {
+        septum_mt::dynamic_pool(nt, (nh + span - 1) / span, [&](std::atomic<i64>& cursor) {
+            std::vector<double> all(static_cast<std::size_t>(max_g) + 1), bare(all.size());
+            std::vector<u8> has(all.size(), 0);
+            std::vector<i32> seen;
+            for (i64 b; (b = cursor.fetch_add(1) * span) < nh;) {
+                for (i64 h = b; h < std::min(nh, b + span); ++h) {
+                    seen.clear();
+                    for (i64 j = first[static_cast<std::size_t>(h)]; j < first[static_cast<std::size_t>(h) + 1]; ++j) {
+                        const i64 i = at[static_cast<std::size_t>(j)];
+                        const auto g = static_cast<std::size_t>(gp[i]);
+                        if (!has[g]) {
+                            has[g] = 1;
+                            all[g] = bare[g] = 0.0;
+                            seen.push_back(gp[i]);
                         }
-                        if (here > 0.0) {
-                            const double tot_g = A[static_cast<std::size_t>(g)] + B[static_cast<std::size_t>(g)];
-                            if (tot_g > 0.0) {
-                                const double more = (A[static_cast<std::size_t>(g)] - a_hg) / denA
-                                                  - (B[static_cast<std::size_t>(g)] - b_hg) / denB;
-                                score += here * more * total_all / tot_g;
-                            }
-                            many += here;
-                        }
+                        const double w = mp ? mp[i] : 1.0;
+                        all[g] += w;
+                        if (!ip[i]) bare[g] += w;
                     }
-                    res[h] = (many > 0.0) ? (score / std::sqrt(std::max(many, 1e-9))) : 0.0;
+                    std::sort(seen.begin(), seen.end());
+                    done(h, seen, all, bare);
+                    for (const i32 g : seen) has[static_cast<std::size_t>(g)] = 0;
                 }
             }
         });
-        }
+    };
+    {
+        py::gil_scoped_release go;
+        over([&](i64 h, const auto& seen, const auto&, const auto&) { many[static_cast<std::size_t>(h) + 1] = static_cast<i64>(seen.size()); });
+        std::partial_sum(many.begin(), many.end(), many.begin());
+    }
+    py::array_t<i32> kh(static_cast<py::ssize_t>(many.back())), kg(static_cast<py::ssize_t>(many.back()));
+    py::array_t<double> out(static_cast<py::ssize_t>(many.back())), rest(static_cast<py::ssize_t>(many.back()));
+    i32 *khp = kh.mutable_data(), *kgp = kg.mutable_data();
+    double *op = out.mutable_data(), *rp = rest.mutable_data();
+    {
+        py::gil_scoped_release go;
+        over([&](i64 h, const auto& seen, const auto& all, const auto& bare) {
+            i64 k = many[static_cast<std::size_t>(h)];
+            for (const i32 g : seen) {
+                khp[k] = static_cast<i32>(h);
+                kgp[k] = g;
+                op[k] = all[static_cast<std::size_t>(g)];
+                rp[k++] = bare[static_cast<std::size_t>(g)];
+            }
+        });
+    }
+    return py::make_tuple(kh, kg, out, rest);
+}
+
+
+// --- Mean of some values over the k nearest points of a place, its own left out ---
+// The points lie in bins of about four.  Rings of bins are read until none beyond them can be nearer.  Ties go to the lower
+// index.  Without any other point, the value of the place itself is given.
+inline py::array_t<double> near_mean(
+    Buf<double> at, Buf<double> value, Buf<bool> point, Buf<i64> ask, i32 k, int nt
+) {
+    if (at.ndim() != 2 || value.ndim() != 2 || point.ndim() != 1 || ask.ndim() != 1 || at.shape(1) != 3 ||
+        at.shape(0) != value.shape(0) || at.shape(0) != point.shape(0) || k < 1 || nt < 1) {
+        throw std::invalid_argument("invalid near_mean support");
+    }
+    const i64 all = at.shape(0), q = value.shape(1), n = ask.size();
+    const double* p = at.data();
+    const double* v = value.data();
+    const i64* a = ask.data();
+    const bool* on = point.data();
+    for (i64 i = 0; i < n; ++i) if (a[i] < 0 || a[i] >= all) throw std::invalid_argument("near_mean query out of range");
+    i64 m = 0;
+    double x0 = std::numeric_limits<double>::infinity(), y0 = x0, x1 = -x0, y1 = -x0;
+    for (i64 i = 0; i < all; ++i) if (on[i]) {
+        ++m;
+        x0 = std::min(x0, p[i * 3]); x1 = std::max(x1, p[i * 3]);
+        y0 = std::min(y0, p[i * 3 + 1]); y1 = std::max(y1, p[i * 3 + 1]);
+    }
+    const double wide = m ? x1 - x0 : 0.0, tall = m ? y1 - y0 : 0.0, some = 4.0 / std::max<double>(static_cast<double>(m), 1.0);
+    double side = std::max(std::sqrt(wide * tall * some), std::max(wide, tall) * some);
+    if (!(side > 0.0) || !std::isfinite(side)) side = 1.0;
+    const i64 nx = static_cast<i64>(wide / side) + 1, ny = static_cast<i64>(tall / side) + 1;
+    const auto bin = [&](double x, double lo, i64 size) -> i64 {
+        if (size <= 1 || !(x > lo)) return 0;
+        const double t = std::floor((x - lo) / side);
+        return t >= static_cast<double>(size - 1) ? (size - 1) : static_cast<i64>(t);
+    };
+    std::vector<i64> start(static_cast<size_t>(nx * ny) + 1, 0), of(static_cast<size_t>(m));
+    for (i64 i = 0; i < all; ++i) if (on[i]) ++start[static_cast<size_t>(bin(p[i * 3], x0, nx) * ny + bin(p[i * 3 + 1], y0, ny)) + 1];
+    std::partial_sum(start.begin(), start.end(), start.begin());
+    {
+        std::vector<i64> next(start.begin(), start.end() - 1);
+        for (i64 i = 0; i < all; ++i) if (on[i]) of[static_cast<size_t>(next[static_cast<size_t>(bin(p[i * 3], x0, nx) * ny + bin(p[i * 3 + 1], y0, ny))]++)] = i;
+    }
+    py::array_t<double> out({n, q});
+    double* o = out.mutable_data();
+    {
+        py::gil_scoped_release nogil;
+        septum_mt::slices(nt, 0, n, [&](int64_t from, int64_t to) {
+            std::vector<std::pair<double, i64>> best(static_cast<size_t>(k));
+            for (i64 i = from; i < to; ++i) {
+                const i64 self = a[i];
+                const double x = p[self * 3], y = p[self * 3 + 1], z = p[self * 3 + 2];
+                const i64 bx = m > 0 ? bin(x, x0, nx) : 0, by = m > 0 ? bin(y, y0, ny) : 0;
+                i32 have = 0;
+                const auto read = [&](i64 cx, i64 cy) {
+                    const size_t c = static_cast<size_t>(cx * ny + cy);
+                    for (i64 s = start[c]; s < start[c + 1]; ++s) {
+                        const i64 j = of[static_cast<size_t>(s)];
+                        if (j == self) continue;
+                        const double dx = p[j * 3] - x, dy = p[j * 3 + 1] - y, dz = p[j * 3 + 2] - z;
+                        const std::pair<double, i64> got{dx * dx + dy * dy + dz * dz, j};
+                        if (have == k && !(got < best[static_cast<size_t>(k) - 1])) continue;
+                        i32 t = have < k ? have++ : k - 1;
+                        for (; t > 0 && got < best[static_cast<size_t>(t) - 1]; --t) best[static_cast<size_t>(t)] = best[static_cast<size_t>(t) - 1];
+                        best[static_cast<size_t>(t)] = got;
+                    }
+                };
+                for (i64 r = 0; m > 0; ++r) {
+                    const i64 xa = bx - r, xb = bx + r, ya = by - r, yb = by + r;
+                    for (i64 cx = std::max<i64>(xa, 0); cx <= std::min(xb, nx - 1); ++cx) {
+                        if (cx == xa || cx == xb) {
+                            for (i64 cy = std::max<i64>(ya, 0); cy <= std::min(yb, ny - 1); ++cy) read(cx, cy);
+                        } else {
+                            if (ya >= 0) read(cx, ya);
+                            if (yb < ny) read(cx, yb);
+                        }
+                    }
+                    double room = std::numeric_limits<double>::infinity();
+                    if (xa > 0) room = std::min(room, x - (x0 + static_cast<double>(xa) * side));
+                    if (xb < nx - 1) room = std::min(room, x0 + static_cast<double>(xb + 1) * side - x);
+                    if (ya > 0) room = std::min(room, y - (y0 + static_cast<double>(ya) * side));
+                    if (yb < ny - 1) room = std::min(room, y0 + static_cast<double>(yb + 1) * side - y);
+                    if (std::isinf(room) || (have == k && room > 0.0 && room * room * (1.0 - 1e-9) > best[static_cast<size_t>(k) - 1].first)) break;
+                }
+                for (i64 d = 0; d < q; ++d) {
+                    double sum = 0.0;
+                    for (i32 s = 0; s < have; ++s) sum += v[best[static_cast<size_t>(s)].second * q + d];
+                    o[i * q + d] = have ? sum / have : v[self * q + d];
+                }
+            }
+        });
     }
     return out;
-}
-
-inline bool solve_small_sys(int p, double M[8][8], const double rhs[8], double out[8]) noexcept {
-    double a[8][9];
-    for (int i = 0; i < p; ++i) {
-        for (int j = 0; j < p; ++j) a[i][j] = M[i][j];
-        a[i][p] = rhs[i];
-    }
-    for (int col = 0; col < p; ++col) {
-        int piv = col;
-        double best = std::abs(a[col][col]);
-        for (int r = col + 1; r < p; ++r) {
-            const double v = std::abs(a[r][col]);
-            if (v > best) { best = v; piv = r; }
-        }
-        if (!(best > 1e-18) || !std::isfinite(best)) return false;
-        if (piv != col) {
-            for (int j = col; j <= p; ++j) std::swap(a[col][j], a[piv][j]);
-        }
-        const double inv = 1.0 / a[col][col];
-        for (int r = col + 1; r < p; ++r) {
-            const double f = a[r][col] * inv;
-            for (int j = col + 1; j <= p; ++j) a[r][j] -= f * a[col][j];
-        }
-    }
-    for (int i = p - 1; i >= 0; --i) {
-        double s = a[i][p];
-        for (int j = i + 1; j < p; ++j) s -= a[i][j] * out[j];
-        out[i] = s / a[i][i];
-        if (!std::isfinite(out[i])) return false;
-    }
-    return true;
-}
-
-inline py::tuple missed_fit(Buf<double> X, Buf<bool> has, Buf<double> count, int nt) {
-    if (X.ndim() != 2 || has.ndim() != 1 || count.ndim() != 1 || nt < 1) {
-        throw std::invalid_argument("invalid missed_fit dimensions");
-    }
-    const i64 n = X.shape(0);
-    const i64 p64 = X.shape(1);
-    if (p64 < 2 || p64 > 8 || has.size() != n) {
-        throw std::invalid_argument("invalid missed_fit shape");
-    }
-    const int p = static_cast<int>(p64);
-    const bool* hp = has.data();
-    i64 n_has = 0;
-    for (i64 i = 0; i < n; ++i) if (hp[i]) ++n_has;
-    if (count.size() != n_has) {
-        throw std::invalid_argument("count length must equal number of True entries in has");
-    }
-
-    py::array_t<double> out(static_cast<py::ssize_t>(n));
-    double* res = out.mutable_data();
-    std::fill_n(res, n, 0.0);
-    if (n == 0 || n_has == 0 || n_has == n) {
-        return py::make_tuple(out, 1.0);
-    }
-
-    const double* Xp = X.data();
-    const double* cp = count.data();
-    double q_post = 1.0;
-
-    {
-        py::gil_scoped_release go;
-        std::vector<i64> has_idx;
-        has_idx.reserve(static_cast<std::size_t>(n_has));
-        double mean_cnt = 0.0;
-        for (i64 i = 0; i < n; ++i) {
-            if (hp[i]) has_idx.push_back(i);
-        }
-        for (i64 j = 0; j < n_has; ++j) mean_cnt += cp[j];
-        mean_cnt /= static_cast<double>(n_has);
-
-        double prior[8] = {};
-        prior[0] = 0.0;
-        for (int j = 1; j < p; ++j) prior[j] = 1e-3;
-        const double t0_init = std::log(std::max(mean_cnt - 1.0, 1.0 / static_cast<double>(n_has)));
-        double ln[20] = {};
-        std::vector<double> chance(static_cast<std::size_t>(20 * n), 0.0);
-
-        septum_mt::dynamic_pool(nt, 20, [&](std::atomic<i64>& next) {
-            std::vector<double> kvec(static_cast<std::size_t>(n), 0.0);
-            std::vector<double> svec(static_cast<std::size_t>(n), 0.0);
-            std::vector<double> s_try(static_cast<std::size_t>(n), 0.0);
-
-            auto eval_misfit = [&](const double bv[8], std::vector<double>& sv) -> double {
-                double loss = 0.0;
-                for (i64 i = 0; i < n; ++i) {
-                    const double* xi = Xp + i * p;
-                    double eta = 0.0;
-                    for (int j = 0; j < p; ++j) eta += xi[j] * bv[j];
-                    if (eta < -30.0) eta = -30.0;
-                    else if (eta > 30.0) eta = 30.0;
-                    const double si = 1.0 / (1.0 + std::exp(-eta));
-                    sv[static_cast<std::size_t>(i)] = si;
-                    const double sk = si * kvec[static_cast<std::size_t>(i)];
-                    loss -= std::log(std::max(hp[i] ? sk : (1.0 - sk), 1e-300));
-                }
-                for (int j = 0; j < p; ++j) loss += 0.5 * prior[j] * bv[j] * bv[j];
-                return loss;
-            };
-
-            for (i64 qi; (qi = next.fetch_add(1)) < 20;) {
-                const double q = static_cast<double>(20 - qi) / 20.0;
-                double b[8] = {};
-                double t[2] = {t0_init, 0.0};
-                for (int it = 0; it < 50; ++it) {
-                    double M2[8][8] = {};
-                    double g2[8] = {};
-                    for (i64 j = 0; j < n_has; ++j) {
-                        const double* xi = Xp + has_idx[static_cast<std::size_t>(j)] * p;
-                        double eta = xi[0] * t[0] + xi[1] * t[1];
-                        if (eta < -30.0) eta = -30.0;
-                        else if (eta > 5.0) eta = 5.0;
-                        const double m = q * std::exp(eta);
-                        const double none = (1.0 - q) * std::exp(-m);
-                        const double ki = 1.0 - none;
-                        const double mn = (q + m) / ki;
-                        const double sl = m / ki - (q + m) * m * none / (ki * ki);
-                        const double wt = (sl * sl) / mn;
-                        const double rh = ((cp[j] - mn) / mn) * sl;
-                        M2[0][0] += wt * xi[0] * xi[0];
-                        M2[0][1] += wt * xi[0] * xi[1];
-                        M2[1][1] += wt * xi[1] * xi[1];
-                        g2[0] += rh * xi[0];
-                        g2[1] += rh * xi[1];
-                    }
-                    M2[1][0] = M2[0][1];
-                    M2[0][0] += 1e-3;
-                    M2[1][1] += 1e-3;
-                    g2[0] -= 1e-3 * t[0];
-                    g2[1] -= 1e-3 * t[1];
-                    double step2[8] = {};
-                    if (!solve_small_sys(2, M2, g2, step2)) break;
-                    const double smax = std::max(std::abs(step2[0]), std::abs(step2[1]));
-                    const double div = std::max(1.0, smax);
-                    step2[0] /= div;
-                    step2[1] /= div;
-                    t[0] += step2[0];
-                    t[1] += step2[1];
-                    if (std::max(std::abs(step2[0]), std::abs(step2[1])) < 1e-6) break;
-                }
-                for (i64 i = 0; i < n; ++i) {
-                    const double* xi = Xp + i * p;
-                    double eta = xi[0] * t[0] + xi[1] * t[1];
-                    if (eta < -30.0) eta = -30.0;
-                    else if (eta > 5.0) eta = 5.0;
-                    kvec[static_cast<std::size_t>(i)] = 1.0 - (1.0 - q) * std::exp(-q * std::exp(eta));
-                }
-
-                double old_loss = eval_misfit(b, svec);
-                double damp = 1e-3;
-                for (int it = 0; it < 100; ++it) {
-                    double g[8] = {};
-                    double H[8][8] = {};
-                    for (i64 i = 0; i < n; ++i) {
-                        const double* xi = Xp + i * p;
-                        const double si = svec[static_cast<std::size_t>(i)];
-                        const double ki = kvec[static_cast<std::size_t>(i)];
-                        const double oms = 1.0 - si;
-                        const double rest = std::max(1.0 - si * ki, 1e-12);
-                        const double gi = hp[i] ? oms : (-si * oms * ki / rest);
-                        const double wi = si * oms * oms * ki / rest + 1e-9;
-                        for (int a = 0; a < p; ++a) {
-                            const double xa = xi[a];
-                            g[a] += xa * gi;
-                            const double wxa = wi * xa;
-                            for (int c = a; c < p; ++c) H[a][c] += wxa * xi[c];
-                        }
-                    }
-                    for (int a = 0; a < p; ++a) {
-                        g[a] -= prior[a] * b[a];
-                        H[a][a] += prior[a];
-                        for (int c = 0; c < a; ++c) H[a][c] = H[c][a];
-                    }
-                    bool accepted = false;
-                    double new_loss = std::numeric_limits<double>::infinity();
-                    double b_try[8] = {};
-                    while (damp < 1e9) {
-                        double Hd[8][8];
-                        for (int a = 0; a < p; ++a) {
-                            for (int c = 0; c < p; ++c) Hd[a][c] = H[a][c];
-                            Hd[a][a] += damp * H[a][a];
-                        }
-                        double delta[8] = {};
-                        if (solve_small_sys(p, Hd, g, delta)) {
-                            for (int a = 0; a < p; ++a) b_try[a] = b[a] + delta[a];
-                            new_loss = eval_misfit(b_try, s_try);
-                            if (new_loss < old_loss) {
-                                accepted = true;
-                                break;
-                            }
-                        }
-                        damp *= 6.0;
-                    }
-                    if (!accepted) break;
-                    const double gained = old_loss - new_loss;
-                    for (int a = 0; a < p; ++a) b[a] = b_try[a];
-                    svec.swap(s_try);
-                    old_loss = new_loss;
-                    damp = std::max(damp / 6.0, 1e-6);
-                    if (gained < 1e-6) break;
-                }
-                ln[qi] = -old_loss;
-                double* crow = chance.data() + static_cast<std::size_t>(qi * n);
-                for (i64 i = 0; i < n; ++i) {
-                    if (!hp[i]) {
-                        const double si = svec[static_cast<std::size_t>(i)];
-                        const double ki = kvec[static_cast<std::size_t>(i)];
-                        crow[i] = si * (1.0 - ki) / std::max(1.0 - si * ki, 1e-12);
-                    }
-                }
-            }
-        });
-        // Exact 50/50 point-null prior: P(q = 1) = 0.5, P(q < 1) = 0.5 split uniformly across the 19 sub-unit shares.
-        const double sub_pen = std::log(19.0);
-        for (int qi = 1; qi < 20; ++qi) ln[qi] -= sub_pen;
-        double mx = ln[0];
-        for (int qi = 1; qi < 20; ++qi) if (ln[qi] > mx) mx = ln[qi];
-        double wq[20], wsum = 0.0;
-        for (int qi = 0; qi < 20; ++qi) {
-            wq[qi] = std::exp(ln[qi] - mx);
-            wsum += wq[qi];
-        }
-        q_post = 0.0;
-        for (int qi = 0; qi < 20; ++qi) {
-            wq[qi] /= wsum;
-            q_post += wq[qi] * (static_cast<double>(20 - qi) / 20.0);
-        }
-        for (int qi = 0; qi < 20; ++qi) {
-            const double w = wq[qi];
-            const double* crow = chance.data() + static_cast<std::size_t>(qi * n);
-            for (i64 i = 0; i < n; ++i) res[i] += w * crow[i];
-        }
-    }
-    return py::make_tuple(out, q_post);
 }
 
 

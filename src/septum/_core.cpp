@@ -531,6 +531,10 @@ PYBIND11_MODULE(_core, m) {
           nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("threads"));
     m.def("next_nearest", &accel::next_nearest, nc("X"), nc("Y"), nc("Z"), nc("nuc"), nc("live"), nc("besides"),
           nc("start"), py::arg("nx"), py::arg("ny"), py::arg("threads"));
+    m.def("places_rings", &accel::places_rings, nc("X"), nc("Y"), nc("Z"), nc("nuc"),
+          nc("start"), py::arg("side"), py::arg("nx"), py::arg("ny"),
+          py::arg("Lx"), py::arg("Ly"), py::arg("zmin"), py::arg("tall"),
+          py::arg("step"), py::arg("far_max"), py::arg("gone"), py::arg("threads"));
     m.def("climb_pair", [](In<i64> at_, In<i64> extra_, int which, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
                            double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
                            In<double> k, In<double> kz, double dz, i64 tile, int threads) {
@@ -560,8 +564,8 @@ PYBIND11_MODULE(_core, m) {
     m.def("fast_occupancy_xy", &accel::fast_occupancy_xy, nc("X"), nc("Y"), py::arg("side"), py::arg("tags"), py::arg("threads"));
     m.def("axis_connected", &accel::axis_connected, nc("values"), py::arg("room"));
     m.def("nuclear_bridge_half", &accel::nuclear_bridge_half, nc("cx"), nc("cy"), nc("cz"), nc("rms"), py::arg("threads"));
-    m.def("nuclear_tops", &accel::nuclear_tops, nc("gene"), nc("hill"), nc("nuclear"), nc("top"), nc("mass"), py::arg("nh"), py::arg("threads"));
-    m.def("missed_fit", &accel::missed_fit, nc("X"), nc("has"), nc("count"), py::arg("threads"));
+    m.def("hill_genes", &accel::hill_genes, nc("gene"), nc("hill"), nc("inner"), nc("mass"), py::arg("nh"), py::arg("threads"));
+    m.def("near_mean", &accel::near_mean, nc("at"), nc("value"), nc("point"), nc("ask"), py::arg("k"), py::arg("threads"));
     m.def("trim_heap", &accel::trim_heap);
     m.def("label_2d", &accel::label_2d, nc("mask"));
     py::class_<volcut::Tape, volcut::Surface>(m, "VolumeTape", py::module_local())

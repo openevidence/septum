@@ -251,8 +251,8 @@ def test_weighted_row_aggregation_wide_dynamic_range_1e308_and_1(w_lo: float) ->
     w = np.full(n, w_lo, dtype=np.float64)
     w[0] = 1e308
     # Split index 1 (a w_lo row) into two identical half-weight rows
-    x_s = np.append(x, x[1]); y_s = np.append(y, y[1]); g_s = np.append(g, g[1]); p_s = np.append(p, p[1])
-    w_s = np.append(w.copy(), 0.5 * w[1]); w_s[1] = 0.5 * w[1]
+    x_s = np.concatenate([x, [x[1]]]); y_s = np.concatenate([y, [y[1]]]); g_s = np.concatenate([g, [g[1]]]); p_s = np.concatenate([p, [p[1]]])
+    w_s = np.concatenate([w.copy(), [0.5 * w[1]]]); w_s[1] = 0.5 * w[1]
     for pr_in, pr_s in ((None, None), (p, p_s)):
         r1 = septum.segment(x, y, g, prior_cell_id=pr_in, weights=w, backend="cpu", n_threads=4)
         r2 = septum.segment(x_s, y_s, g_s, prior_cell_id=pr_s, weights=w_s, backend="cpu", n_threads=4)

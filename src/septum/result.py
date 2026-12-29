@@ -1,6 +1,7 @@
 """Segmentation result container with AnnData and GeoJSON export helpers."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -103,6 +104,71 @@ def _cell_polygons_geojson(
     return {"type": "FeatureCollection", "features": features}
 
 
+
+
+def _sha256_array(arr: np.ndarray | None, dtype: np.dtype) -> str:
+    """Deterministic little-endian SHA-256 leaf digest for a numeric array (normalizing -0.0 -> +0.0)."""
+    h = hashlib.sha256()
+    if arr is None:
+        h.update(b"none")
+        return h.hexdigest()
+    a = np.ascontiguousarray(np.asarray(arr, dtype=dtype))
+    if a.dtype.kind == "f":
+        a = np.ascontiguousarray(a + 0.0, dtype=dtype)
+    le = a.astype(a.dtype.newbyteorder("<"), copy=False)
+    h.update(str(le.shape).encode("ascii"))
+    h.update(le.dtype.str.encode("ascii"))
+    h.update(memoryview(le).cast("B"))
+    return h.hexdigest()
+
+
+def build_provenance(
+    result: "SegmentationResult",
+    x: np.ndarray,
+    y: np.ndarray,
+    gene_id: np.ndarray,
+    z: np.ndarray | None = None,
+    weights: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Build a lightweight, deterministic HDF5-safe provenance record with SHA-256 Merkle digest."""
+    from . import __version__
+
+    diag = result.diagnostics
+    mode = "guided" if bool(diag.get("has_prior", diag.get("n_prior", 0))) else "stain_free"
+    dim = int(diag.get("dim", 3 if z is not None else 2))
+    leaves = {
+        "x_sha256": _sha256_array(x, np.dtype("<f8")),
+        "y_sha256": _sha256_array(y, np.dtype("<f8")),
+        "z_sha256": _sha256_array(z, np.dtype("<f8")),
+        "gene_id_sha256": _sha256_array(gene_id, np.dtype("<i8")),
+        "weights_sha256": _sha256_array(weights, np.dtype("<f8")),
+        "cell_id_sha256": _sha256_array(result.cell_id, np.dtype("<i8")),
+        "posterior_sha256": _sha256_array(result.posterior, np.dtype("<f8")),
+    }
+    in_hash = hashlib.sha256(
+        "|".join([leaves["x_sha256"], leaves["y_sha256"], leaves["z_sha256"],
+                  leaves["gene_id_sha256"], leaves["weights_sha256"]]).encode("ascii")
+    ).hexdigest()
+    out_hash = hashlib.sha256(
+        f"{leaves['cell_id_sha256']}|{leaves['posterior_sha256']}".encode("ascii")
+    ).hexdigest()
+    merkle = hashlib.sha256(
+        f"septum_provenance:v1|{__version__}|{mode}|{dim}|{result.n_cells}|{result.n_transcripts}|{in_hash}|{out_hash}".encode("ascii")
+    ).hexdigest()
+    return {
+        "schema": "septum_provenance/v1",
+        "version": str(__version__),
+        "mode": mode,
+        "dim": dim,
+        "backend": str(diag.get("backend", "cpu")),
+        "n_cells": int(result.n_cells),
+        "n_molecules": int(result.n_transcripts),
+        "input_sha256": in_hash,
+        "output_sha256": out_hash,
+        "merkle_sha256": merkle,
+    }
+
+
 @dataclass(frozen=True)
 class SegmentationResult:
     """Output of :func:`septum.segment`.
@@ -145,6 +211,17 @@ class SegmentationResult:
         if self.cell_id.size == 0:
             return 0.0
         return float(np.mean(self.cell_id > 0))
+
+    def provenance(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+        gene_id: np.ndarray,
+        z: np.ndarray | None = None,
+        weights: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Return deterministic SHA-256 provenance metadata for this segmentation."""
+        return build_provenance(self, x=x, y=y, gene_id=gene_id, z=z, weights=weights)
 
     def to_count_matrix(
         self,
@@ -226,6 +303,7 @@ class SegmentationResult:
         adata = ad.AnnData(X=X, obs=obs, var=var)
         adata.obsm["spatial"] = spatial
         adata.uns["septum_diagnostics"] = dict(self.diagnostics)
+        adata.uns["septum_provenance"] = build_provenance(self, x=xv, y=yv, gene_id=gid, z=z, weights=weights)
         return adata
 
     def save_geojson(self, path: str | os.PathLike[str], x: np.ndarray | None = None, y: np.ndarray | None = None) -> Path:

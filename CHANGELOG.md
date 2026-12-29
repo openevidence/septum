@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.25.0] - unreleased
+
+### Cells whose nuclei are not given
+- **Far more cells of a type that was never stained are found (`solver.py::_unstained`, `field_accel.hpp::near_mean`).** Up to 0.24.0, marker genes of such a type counted as evidence against a nucleus, and most of its cells were lost. Now every hill of density without a given nucleus is weighed as a cell, a piece of a cell, or background: by what no other nucleus explains, compared with the given cells around it, and by its genes, as far as given cells show them.
+- **Blind test on human skin (29 tiles, one registered run):** with one cell type unstained, F1 over all cells goes from 0.555 to 0.593, and 27 tiles gain; on the cells of that type alone it goes from 0.15 to 0.37. With all nuclei given it goes from 0.712 to 0.705.
+- **On the development sets** (mean of seven kinds of tissue), F1 goes from 0.528 to 0.609 with one cell type unstained, from 0.587 to 0.615 with as many nuclei missing at random, and from 0.694 to 0.692 with all nuclei given.
+- **Rounding changes less.** On 40 thin scenes, float32 input returns the same cells as float64 at a mean ARI of 0.982 (0.963 before), and the worst scene at 0.84 (0.16 before).
+- **Removed:** the kernels `nuclear_tops` and `missed_fit` with 13 numbers of their own, and the diagnostic `widths_tried`: there are always two passes.
+
+### Reach and width
+- **The reach of a cell ends where the density around the nuclei leaves nothing more to gain (`_around`).** The test whether the density still falls with certainty (`_faded`) and its constant are gone. In thin data cells keep fewer molecules, and more of them are right.
+- **One width for a field:** the first split into parts by cell size (`_kinds`) is gone; what the cells of a field leave over is still searched again. Without nuclei the scan of widths can stop early (about 6 % less time).
+- **Open empirical constants: 10** (12 in 0.24.0).
+
+### Known limits (details in `CLAIM.md`)
+- **Thin tissue gets false cells although all nuclei are given:** in three thin edge tiles of the skin section F1 falls from 0.705 to 0.554, 0.718 to 0.623, 0.658 to 0.639; CosMx lung goes from 0.659 to 0.647, and prostate at a tenth of the depth from 0.624 to 0.608.
+- On large slides guided runs take up to 33 % longer than without the new judge, which is about as long as 0.24.0 took (-12 % to +1 %).
+
 ## [0.24.0] - 2026-12-28
 
 ### Added & Changed

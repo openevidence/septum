@@ -67,7 +67,7 @@ def test_v0150_c1_single_1e7_stray_2d_outlier():
     """Reproduces aa1d3190 2-iteration _spacing collapse on one stray coordinate at 1e7."""
     from conftest import adjusted_rand_score
     x, y, g, yt, _ = _make_cells(10, 10, spacing=18.0, sigma=2.5, m_tx=100, seed=4)
-    r = septum.segment(np.append(x, 1e7), np.append(y, 1e7), np.append(g, 0), n_threads=4)
+    r = septum.segment(np.concatenate([x, [1e7]]), np.concatenate([y, [1e7]]), np.concatenate([g, [0]]), n_threads=4)
     assert float(adjusted_rand_score(yt, r.cell_id[:-1])) > 0.85
     assert int(r.cell_id[-1]) == 0
 
@@ -368,7 +368,7 @@ def test_v0150_r3_collinear_shifted_jittered_and_1e16_outlier_safe():
             cid += 1
     bx = np.concatenate(xs); by = np.concatenate(ys); bg = np.concatenate(gs); bt = np.concatenate(tru)
     for D in (1e12, 1e16):
-        r_out = septum.segment(np.append(bx, D), np.append(by, D), np.append(bg, 0), n_threads=2)
+        r_out = septum.segment(np.concatenate([bx, [D]]), np.concatenate([by, [D]]), np.concatenate([bg, [0]]), n_threads=2)
         assert r_out.n_cells >= 95 and adjusted_rand_score(bt, r_out.cell_id[:-1]) >= 0.98
         assert r_out.cell_id[-1] == 0
 

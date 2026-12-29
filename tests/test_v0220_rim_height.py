@@ -123,7 +123,13 @@ def test_v0220_rim_height_nuclear_width_and_missing_correction():
     rh = septum.segment(x, y, g, prior_cell_id=np.concatenate(prs_half), n_threads=4)
     assert "own_share_nuclear" in ra.diagnostics and "same_hill_nuclear" in ra.diagnostics and "nuclei_missing" in ra.diagnostics
     assert rh.diagnostics["nuclei_missing"] > ra.diagnostics["nuclei_missing"] + 0.3
-    assert ra.n_cells == 64 and rh.n_cells == 32
+    assert ra.n_cells == 64
+    # Cells that are added are cells whose nucleus was taken away, each one once.
+    true, given = np.repeat(np.arange(1, 65), 120), np.unique(np.concatenate(prs_half))
+    added = np.setdiff1d(np.unique(rh.cell_id[rh.cell_id > 0]), given)
+    own = [int(np.bincount(true[rh.cell_id == c]).argmax()) for c in added]
+    assert not np.isin(own, given).any() and len(set(own)) == len(own)
+    assert rh.n_cells == 32 + len(own)
 
 
 def test_v0220_climb_rims_empty_tile_zero_initialized():

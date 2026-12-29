@@ -1,8 +1,8 @@
-# C3 Adversarial Constant-Cliff Audit — SEPTUM 0.24.0
+# C3 Adversarial Constant-Cliff Audit — SEPTUM 0.25.0
 
 Version 0.15.0 replaced the legacy multi-stage iterative solver (`24` core open empirical cliffs + `5` stain-registration cliffs = `29` total in `0.13.0`) with the unified C++20 spatial-field core (`src/septum/_core.cpp`, `src/septum/solver.py`, pure-NumPy twin `src/septum/reference.py`), cutting open empirical cliffs from **29 to 9** (**4** core solver + **5** `stainmap.py` cliffs). Version 0.22.0 added **1** sensitive guided-reach constant (`DOUBT = 4.0`, **OPEN CLIFF #5** -> **10** total), preserved unchanged in 0.23.0. Version 0.24.0 transparently tracks **2** additional non-flat guided reach/posterior design choices (`1 * log(n)` density-fall certainty and `1/2` midway posterior interpolation -> **12 open empirical constants total**: **7** core solver + **5** `stainmap.py`), while verifying `(0.1, 0.9)` (`solver.py`) and `1.5` (`stainmap.py`) as `HARMLESS_FLAT` under `0.5x / 2.0x` perturbation.
 
-Every active numeric literal in `src/septum/solver.py`, `src/septum/stainmap.py`, and `src/septum/_core.cpp` is classified below with programmatically verified line citations for version `0.24.0` and live `0.5x / 2.0x` perturbation sweeps (`0` false calls across all null controls).
+Every active numeric literal in `src/septum/solver.py`, `src/septum/stainmap.py`, and `src/septum/_core.cpp` is classified below with programmatically verified line citations for version `0.25.0` and live `0.5x / 2.0x` perturbation sweeps (`0` false calls across all null controls).
 
 ## 1. Live `0.5x / 2.0x` Perturbation Sweep — Core Spatial-Field Constants (`src/septum/solver.py`)
 
@@ -12,10 +12,9 @@ Base `0.15.0` stain-free scores: CosMx L12 FOV 1 SF `fg_ARI` = 0.6012, Xenium he
 |---|---:|---|---:|---:|---:|---:|---|
 | `MU` (line 40) | `2.63815853` | `0.5x / 2.0x` | 0.0222 / 0.6015 | 0.0369 / 0.5415 | 0.9992 / 0.9992 | 0 / 0 | `DERIVED` (square-lattice SAW connective constant; halving drops `log(MU)` 3.5x to `0.277`) |
 | `SHARED` (line 41) | `4.0 / 3.0` | `0.5x / 2.0x` | 0.6010 / 0.6014 | 0.5399 / 0.5403 | 0.9991 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` |
-| `2.0 * log(M)` (lines 488, 575, 1219, 1569, 1613) | `2.0` | `1.0 / 4.0` | 0.6012 / 0.6007 | 0.5404 / 0.5403 | 0.9992 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` (union bound over `M^2` component shapes) |
-| `2.0 * log(STEP)` (line 1473) | `2.0` | `_kinds` split | multi-comp | multi-comp | multi-comp | 0 / 0 | `DERIVED` (two-rung minimum separation between peeled compartments in `_kinds`) |
+| `2.0 * log(M)` (lines 500, 587, 792, 1382, 1586, 1630) | `2.0` | `1.0 / 4.0` | 0.6012 / 0.6007 | 0.5404 / 0.5403 | 0.9992 / 0.9991 | 0 / 0 | `DERIVED / HARMLESS_FLAT` (union bound over `M^2` component shapes) |
 | `RING` (line 38) | `3` | `2 / 6` (`0.67x / 2x`) | 0.5874 / 0.4645 | 0.5071 / 0.4871 | 0.9993 / 0.9989 | 0 / 0 | **OPEN CLIFF #4** (`-13.67 pp` CosMx / `-5.44 pp` Xenium at `2x` when ±6s spans neighboring cells) |
-| `2.01 * first` (lines 806, 810) | `2.01` | octave boundary | — | — | rescues 1500–3000 tx/cell via `_apart` | 0 / 0 | **OPEN CLIFF #1** (first-octave vs. standing-apart hill-pass boundary) |
+| `k <= 4` 1-octave boundary (lines 963, 965) | `4` rungs (`2.0x`) | octave boundary | — | — | rescues 1500–3000 tx/cell via `_apart` | 0 / 0 | **OPEN CLIFF #1** (first-octave vs. standing-apart hill-pass boundary) |
 | `POPULATION` (line 46) | `16` | `8 / 32` | 0.6012 / 0.6012 | 0.5415 / 0.5415 | 0.9992 / 0.9992 | 0 / 0 | **OPEN CLIFF #2** (hard floor of 16 equal-mass cells for small tissues) |
 | `0.5` pass height (`_core.cpp`) | `0.5` | saddle ratio | — | — | standing-apart hill threshold | 0 / 0 | **OPEN CLIFF #3** (inter-hill saddle height `< 0.5` of lower peak) |
 | `DOUBT` (line 45) | `4.0` | `1.0 / 2.0 / 4.0 / 8.0` | guided (see 1b) | guided (see 1b) | guided (see 1b) | 0 / 0 | **OPEN CLIFF #5** (`CLIFF/HEURISTIC`: minimax log-scale reach uncertainty factor; target for canonicalization) |
@@ -25,10 +24,10 @@ Base `0.15.0` stain-free scores: CosMx L12 FOV 1 SF `fg_ARI` = 0.6012, Xenium he
 | `BLOCK` (line 39) | `2` | `1 / 4` | 0.6025 / 0.6007 | 0.5415 / 0.5412 | 0.9992 / 0.9992 | 0 / 0 | `HARMLESS_FLAT` |
 | `STEP` (line 36) | `2 ** 0.25` | `0.5 / 0.125` oct | 0.6013 / 0.6008 | 0.5397 / 0.5384 | 0.9991 / 0.9991 | 0 / 0 | `INFRA / GRID` |
 | `RATES` (line 42) | 9 rates (`0.55..0.95`) | 4 / 18 rates | 0.6001 / 0.6014 | 0.5394 / 0.5428 | 0.9991 / 0.9992 | 0 / 0 | `INFRA / GRID` |
-| `TIGHT` (line 50) | `1e-3` | `0.5x / 2.0x` | EM tol | EM tol | EM tol | 0 / 0 | `INFRA / NUMERICAL` (fixed-point EM stopping tolerance in `two_phases.hpp`) |
-| `2^(1/6)` / `2^(1/7)` (line 655) | `6.0` / `7.0` | exact dim | derived | derived | derived | 0 / 0 | `DERIVED` (dimensional-analysis exponent compensating 50% moat-stripe thinning: `s^4 * s^d`) |
-| `1048576.0` (line 1000) | `2^20` | exact quant | fixed-point | fixed-point | fixed-point | 0 / 0 | `INFRA / NUMERICAL` (order-invariant fixed-point quantization of `_own_share`) |
-| `1e-6` SF floor (line 1962) | `1e-6` | SF clip floor | SF posterior | SF posterior | SF posterior | 0 / 0 | `INFRA / FLOOR` (`HARMLESS_FLAT`: strictly positive floor on rare outermost stain-free valley pixels where both split-half agreement and hill own-share vanish; `0` effect on `cell_id`) |
+| `TIGHT` (line 49) | `1e-3` | `0.5x / 2.0x` | EM tol | EM tol | EM tol | 0 / 0 | `INFRA / NUMERICAL` (fixed-point EM stopping tolerance in `two_phases.hpp`) |
+| `2^(1/6)` / `2^(1/7)` (line 667) | `6.0` / `7.0` | exact dim | derived | derived | derived | 0 / 0 | `DERIVED` (dimensional-analysis exponent compensating 50% moat-stripe thinning: `s^4 * s^d`) |
+| `1048576.0` (line 1163) | `2^20` | exact quant | fixed-point | fixed-point | fixed-point | 0 / 0 | `INFRA / NUMERICAL` (order-invariant fixed-point quantization of `_own_share`) |
+| `1e-6` SF floor (line 2087) | `1e-6` | SF clip floor | SF posterior | SF posterior | SF posterior | 0 / 0 | `INFRA / FLOOR` (`HARMLESS_FLAT`: strictly positive floor on rare outermost stain-free valley pixels where both split-half agreement and hill own-share vanish; `0` effect on `cell_id`) |
 
 ### 1b. Live `0.5x / 2.0x` Perturbation Sweep for `DOUBT = 4.0` (`solver.py` line 45)
 
@@ -51,7 +50,7 @@ Halving `DOUBT` to `2.0` drops MERSCOPE 7C fg ARI by `-80.4 pp` and Ovary Shallo
 
 ### 1d. Version `0.24.0` AST Additions & Empirical Constant Audit (Total Open Empirical Constants: **12**)
 
-Programmatically verified `src/septum/solver.py` line citations for version `0.24.0`: `COARSE` (line 34), `FINE` (line 35), `STEP` (line 36), `GRID` (line 37), `RING` (line 38), `BLOCK` (line 39), `MU` (line 40), `SHARED` (line 41), `RATES` (line 42), `NAT` (line 43), `FAR` (line 44), `DOUBT` (line 45), `POPULATION` (line 46), `_WEIGHT_SCALE` (line 47), `TILE` (line 48), `HOOD` (line 49), `TIGHT` (line 50), `2.0 * math.log(M)` (lines 488, 575, 1219, 1569, 1613), `2.0 * math.log(STEP)` (line 1473), `2^(1/6)`/`2^(1/7)` (line 655), `2.01 * first` (lines 806, 810), `1048576.0` (line 1000), `(0.1, 0.9)` (line 1464), `_places` (line 1714), `_faded` certainty threshold `gain[k] <= math.log(...)` (line 1789), `_claimed` (line 1795), `0.5 * (least + most)` (line 1888), and stain-free `1e-6` floor `np.clip(..., 1e-6, 1.0)` (line 1962).
+Historical `0.24.0` `src/septum/solver.py` line citations (see Section 1e for `0.25.0` verified citations): `COARSE` (line 34), `FINE` (line 35), `STEP` (line 36), `GRID` (line 37), `RING` (line 38), `BLOCK` (line 39), `MU` (line 40), `SHARED` (line 41), `RATES` (line 42), `NAT` (line 43), `FAR` (line 44), `DOUBT` (line 45), `POPULATION` (line 46), `_WEIGHT_SCALE` (line 47), `TILE` (line 48), `HOOD` (line 49), `TIGHT` (line 50), `2.0 * math.log(M)` (lines 500, 587, 792, 1382, 1586, 1630), `2.0 * math.log(STEP)` (line 1473), `2^(1/6)`/`2^(1/7)` (line 655), `2.01 * first` (lines 806, 810), `1048576.0` (line 1000), `(0.1, 0.9)` (line 1464), `_places` (line 1714), `_faded` certainty threshold `gain[k] <= math.log(...)` (line 1789), `_claimed` (line 1795), `0.5 * (least + most)` (line 1888), and stain-free `1e-6` floor `np.clip(..., 1e-6, 1.0)` (line 1962).
 
 - **Added Python AST literals (`v0.23.0 -> v0.24.0`):**
   - `src/septum/solver.py`: `38 -> 41`, adding `[1e-300, 0.1, 0.9]` (`1e-300` IEEE-754 underflow/zero-division guard -> `INFRA / NUMERICAL`; `(0.1, 0.9)` inter-decile heterogeneity quantile at line 1464 -> **`HARMLESS_FLAT`**, proven live across `(0.05, 0.95)`, `(0.1, 0.9)`, `(0.2, 0.8)` with 0.0000 delta on heteroscedastic Part A [0.9920], global-rate erasure [0.9869], Open-6 [0.4655/0.6854], MERSCOPE 7M [0.6585/0.9097], all nulls [0/0/0], and <= 0.0009 spread on 144 U-2 OS [0.6729/0.6729/0.6720]). Reused literal `1e-6` at line 1962 provides a strictly positive numerical floor on rare outermost stain-free valley pixels (`138 / 10.61M` Open-6, `2,187` across `144` U-2 OS fields, `40` on Ileum, `21` on MERSCOPE `7M/7C`; `INFRA / FLOOR`, zero effect on `cell_id`).
@@ -62,16 +61,16 @@ Programmatically verified `src/septum/solver.py` line citations for version `0.2
 
 | Choice | Location | Runs with another reach (0.5x, 2x) | Largest mean fg ARI loss in a tissue kind | Classification |
 |---|---|---:|---:|---|
-| Places half a width apart (`4 * step`) | `solver.py` line 1714 | 0, 0 | 0.000, 0.000 | `HARMLESS_FLAT` |
-| One place per molecule (`Lx*Ly / f.n`) | `solver.py` line 1714 | 5, 12 | -0.002, -0.003 | `HARMLESS_FLAT` |
-| First dyadic ring (`16 * pitch`) | `solver.py` line 1714 | 0, 0 | 0.000, 0.000 | `HARMLESS_FLAT` |
+| Places half a width apart (`4 * step`) | `solver.py` line 1733 | 0, 0 | 0.000, 0.000 | `HARMLESS_FLAT` |
+| One place per molecule (`Lx*Ly / f.n`) | `solver.py` line 1733 | 5, 12 | -0.002, -0.003 | `HARMLESS_FLAT` |
+| First dyadic ring (`16 * pitch`) | `solver.py` line 1733 | 0, 0 | 0.000, 0.000 | `HARMLESS_FLAT` |
 | **Open constant #11:** density fall certainty `1 * log(n)` | `solver.py` line 1789 | 4, 13 | 0.000, -0.098 | **OPEN EMPIRICAL CONSTANT** |
 | **Open constant #12:** midway `1/2` between `least` and `most` (tested at `1/4` and `1`) | `solver.py` line 1888 | 0, 151 | 0.000, -0.240 | **OPEN EMPIRICAL CONSTANT** |
 
 ## 2. Infrastructure, Numerical Guard, and Export Constants (`INFRA / NUMERICAL`)
 
-- `NAT = 1000` (line 43), `PART = 64` (`_core.cpp`), `_WEIGHT_SCALE = 256.0` (line 47), `1048576.0` (`2^20`, line 1000): fixed-point integer quantization for exact max-flow, subpixel deposition, optional weights, and order-invariant `_own_share`.
-- `FAR = 4096` (line 44), `TILE = 32` (line 48), `HOOD = 8` (line 49), tile sizes `32` / `64` / `256`, and `64 MiB` concurrent 3D `climb_forest` scratch budget (`field_accel.hpp`): cache-tiled streaming and memory-bound infrastructure constants (100% output-invariant).
+- `NAT = 1000` (line 43), `PART = 64` (`_core.cpp`), `_WEIGHT_SCALE = 256.0` (line 47), `1048576.0` (`2^20`, line 1163): fixed-point integer quantization for exact max-flow, subpixel deposition, optional weights, and order-invariant `_own_share`.
+- `FAR = 4096` (line 44), `TILE = 32` (line 48), tile sizes `32` / `64` / `256`, and `64 MiB` concurrent 3D `climb_forest` scratch budget (`field_accel.hpp`): cache-tiled streaming and memory-bound infrastructure constants (100% output-invariant).
 - `5.0 * sig` Gaussian kernel truncation (`solver.py`), `16` iterations & `0.95..1.05` convergence band in `_spacing_and_dense_mask`, `5 / 95` robust inter-percentile span initialization, `1e-9` / `1e-30` / `1e-300` zero-division guards.
 
 ## 3. Open Empirical Cliffs in `stainmap.py` (5 Preserved Cliffs + `0.24.0` Flat Pyramid Step `1.5`)
@@ -86,4 +85,37 @@ Five open empirical cliffs remain in `src/septum/stainmap.py` (`locate_stain` / 
 | `_even` local-mean blur width (`SIDE`, line 249) | `16` (`1 sq`) | **OPEN CLIFF #9** | Local mean/variance smoothing width (`1` voting square); doubling (`2 sq`) can drop weak-pancreas turned recall (`0.0%` false moves). |
 | `_MAX_FIRST_SCAN` (`_first_places`, lines 59, 528, 529) | `16` | **OPEN CLIFF #10** | Candidate tiles scanned per scale in descending `says` order; halving to `8` misses `64x` random-nuclei noise seeds, while removing it slows hopeless whole slides `5–10x`. |
 
-**Total open empirical constants in SEPTUM 0.24.0: 12** (7 core solver: `#1 2.01`, `#2 POPULATION = 16`, `#3 0.5` pass height, `#4 RING = 3`, `#5 DOUBT = 4.0`, `#11 1 * log(n)` density-fall certainty, `#12 1/2` midway posterior interpolation; plus 5 `stainmap.py` cliffs `#6–#10`; down from 29 in 0.13.0).
+**Total open empirical constants in SEPTUM 0.25.0: 10** (`5` core solver: `#1 k <= 4` 1-octave boundary, `#2 POPULATION = 16`, `#3 0.5` pass height, `#4 RING = 3`, `#5 DOUBT = 4.0`; plus `5` `stainmap.py` cliffs `#6–#10`; down from `29` in `0.13.0` and `12` in `0.24.0` after retiring `#11` and `#12` below).
+### 1e. Version `0.25.0` Canonicalization Update (Total Open Empirical Constants: **10**, Down From **12**)
+
+- **Open constant `#12` (`0.5` midway posterior interpolation) ELIMINATED:** Replaced `0.5 * (least + most)` with the zero-constant data-driven nuclear-hill visibility mixture `vis * least + (1.0 - vis) * most` (`vis = clip(base, 0, 1)` where `base` is the empirical fraction of nuclear molecule mass rising above hill rims). Across 9 real-tissue cohorts (CosMx 3, Xenium 3, MERSCOPE 6, Brain 3D, Ovary 10, Prostate 10, and 144 held-out U-2 OS Full/Half/10%-depth), this reduces guided calibration error (ECE) in **9 / 9 cohorts** (`-0.13` to `-1.81` pp) and lifts AUROC in **7 / 9 cohorts** with `0.0000` F1/`fg_ARI` drift, `0` zero-posterior calls, `11/11` Tier-1 pass, and `0/16` null false calls.
+- **Open constant `#11` (`_faded` certainty threshold `1 * log(n)`) ELIMINATED:** `_faded` is gone. The density around the nuclei is now a third reading of how likely a molecule is the cell's, `1 - density(end) / density(d)`, and the reach with the greatest expected F1 holds (`METHOD.md`). No number of its own.
+- **Open constant `#1` cleanup (`2.01 * first` -> exact integer 1-octave rung `k <= 4`):** Eliminated the floating-point rounding fudge `2.01` (`STEP ** 4 == 2.0` is exactly 4 rungs), keeping the 1-octave fast-path boundary itself honestly tracked as Open Constant `#1` (`ALWAYS_APART` without the 1-octave path drops CosMx/U-2 OS SF to `0.0`).
+- **Updated open empirical constants in SEPTUM 0.25.0: 10** (`5` core solver `#1–#5` + `5` `stainmap.py` `#6–#10`; down from `29` in `0.13.0` and `12` in `0.24.0`). `HOOD` and the rule `2 * log(STEP)` of the removed split `_kinds` are gone, too.
+
+### 1f. The Judge of Cells Without a Given Nucleus (`0.25.0`): Every Number Halved and Doubled
+
+Change of mean F1 over all cells for half / twice each number (44 sets of 12 kinds of tissue; for `STEP`, a quarter octave, an eighth and half an octave). No number moves the mean of a condition by more than 0.007. The kernels `nuclear_tops` and `missed_fit` of 1c, with their 13 numbers, are gone.
+
+| Number | All nuclei | Half missing | Three quarters missing | All, a tenth of the depth | Half | Three quarters | Worst single set | Classification |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Half a nuclear radius: width of the hills in the first pass | 0.000 / -0.002 | -0.002 / +0.001 | -0.004 / -0.006 | 0.000 / 0.000 | -0.001 / 0.000 | -0.005 / -0.006 | -0.09 / -0.10 | `DERIVED` bound (two touching discs keep a peak each up to 0.8 radii); half a radius is a choice |
+| `+ 1` in the log odds of a gene | -0.001 / 0.000 | 0.000 / -0.003 | +0.001 / -0.003 | -0.007 / +0.003 | -0.001 / -0.002 | +0.001 / -0.005 | -0.05 / -0.06 | `DERIVED` (Laplace's rule) |
+| `+ 1` in the trust in a gene | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | +0.001 / -0.001 | 0.000 / -0.001 | -0.001 / +0.001 | -0.01 / -0.02 | `DERIVED` (Laplace's rule) |
+| `16` nearest given cells (`POPULATION`) | 0.000 / 0.000 | -0.001 / +0.002 | -0.001 / +0.002 | 0.000 / -0.001 | +0.001 / +0.001 | 0.000 / 0.000 | -0.02 / -0.05 | second use of open constant `#2` |
+| Price of one more background law | 0.000 / 0.000 | 0.000 / 0.000 | -0.001 / +0.001 | 0.000 / 0.000 | -0.002 / +0.001 | -0.002 / 0.000 | -0.04 / 0.00 | `DERIVED` (Schwarz) |
+| Step of the ladder on which the pixels stay (`STEP`) | 0.000 / 0.000 | +0.001 / +0.001 | 0.000 / +0.001 | 0.000 / +0.001 | 0.000 / 0.000 | -0.001 / -0.001 | -0.01 / -0.02 | `INFRA / GRID` |
+| `+ 0.5` in a rank | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | -0.01 / -0.03 | `DERIVED` (middle of a rank) |
+| First step of the search for the number of witnesses (`STEP`) | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.00 / 0.00 | `INFRA / NUMERICAL` |
+| `0.01` nat: when the mixture is good enough | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.00 / 0.00 | `INFRA / NUMERICAL` |
+| `1e-9` ridge in Newton's method | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.00 / 0.00 | `INFRA / NUMERICAL` |
+| `2^24` steps of a doubt (exact sums) | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 | 0.00 / 0.00 | `INFRA / NUMERICAL` |
+
+`700` keeps `exp` finite, `1e-300`, `1e-12` and `1e-9` guard divisions, and `1e-6` ends a bisection. No open constant is added: the count stands at **10**. The one number here that is a choice within a derived bound is half a nuclear radius.
+
+### Version 0.25.0 Verified Line Citations & Constant Retirement Summary (`12 -> 10` Open Empirical Constants)
+- **Verified `0.25.0` `src/septum/solver.py` citations:** `COARSE` (line 34), `FINE` (line 35), `STEP` (line 36), `GRID` (line 37), `RING` (line 38), `BLOCK` (line 39), `MU` (line 40), `SHARED` (line 41), `RATES` (line 42), `NAT` (line 43), `FAR` (line 44), `DOUBT` (line 45), `POPULATION` (line 46), `_WEIGHT_SCALE` (line 47), `TILE` (line 48), `TIGHT` (line 49), `2.0 * math.log(...)` (lines 500, 587, 792, 1382, 1586, 1630), `2^(1/6)`/`2^(1/7)` (line 667), `k <= 4` (lines 963, 965), `1048576.0` (line 1163), `_places` (line 1733), `_claimed` (line 1753), `above(end)` (line 2001), `vis * least + (1.0 - vis) * most` (line 2014), and stain-free `1e-6` floor (line 2087).
+- **Retired `#12` (`0.5` midway posterior weight):** Replaced by zero-constant empirical nuclear visibility mix `vis * least + (1 - vis) * most` (`vis = clip(base, 0, 1)`).
+- **Retired `#11` (`1.0 * log(n)` `_faded` BIC density-step cutoff):** Deleted `_faded()` entirely and replaced it with the zero-constant density-excess F1 reach `above(doubtful) = max(1 - density(doubtful) / density(d), 0)` evaluated through `_reach(..., doubt=1.0)`.
+- **Retired magic float `2.01`:** Replaced `2.01 * first` with exact first-octave integer rung `k <= 4` (`STEP ** 4 == 2.0`), preserving the 1-octave boundary itself as Open Cliff `#1`.
+- **Active open empirical constants in `0.25.0`: `10` total** (`5` core solver + `5` `stainmap.py`), zero new cliffs added.

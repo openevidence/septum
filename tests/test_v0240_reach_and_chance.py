@@ -12,23 +12,38 @@ def _rings(rng, density, area):
     return rng.poisson(density * area).astype(np.float64)
 
 
-def test_faded_finds_where_density_stops_falling():
-    area = np.full(400, 60.0)
-    step = np.where(np.arange(400) < 40, 1.0, 0.05)
-    slope = np.maximum(1.0 - np.arange(400) / 60.0, 0.0) + 0.05
-    for seed in range(20):
-        rng = np.random.default_rng(seed)
-        assert sv._faded(_rings(rng, 0.3, area), area) == 0  # even ground: nothing falls
-        assert abs(sv._faded(_rings(rng, step, area), area) - 40) <= 3
-        assert 45 <= sv._faded(_rings(rng, slope, area), area) <= 66
-        assert sv._faded(_rings(rng, np.exp(-np.arange(400) / 80.0) + 1e-3, area), area) > 200  # falls to the end
+def test_density_f1_reach_caps_isolated_cells_with_0_and_100um_margin():
+    """Zero-constant density-F1 reach caps isolated cells on even background at both 0 um and 100 um margin."""
+    rng = np.random.default_rng(7)
+    xs, ys, gs, prs = [], [], [], []
+    cid = 0
+    for ix in range(6):
+        for iy in range(6):
+            cid += 1
+            cx, cy = 20.0 + ix * 26.0, 20.0 + iy * 26.0
+            a = rng.uniform(0, 2 * math.pi, 50)
+            r = 2.0 * np.sqrt(rng.random(50))
+            xs.append(cx + r * np.cos(a)); ys.append(cy + r * np.sin(a))
+            gs.append(rng.integers(0, 30, 50)); prs.append(np.full(50, cid, np.int64))
+            a2 = rng.uniform(0, 2 * math.pi, 80)
+            r2 = np.sqrt(rng.uniform(4.0, 36.0, 80))
+            xs.append(cx + r2 * np.cos(a2)); ys.append(cy + r2 * np.sin(a2))
+            gs.append(rng.integers(0, 30, 80)); prs.append(np.zeros(80, np.int64))
+    xs.append(rng.uniform(0, 180, 3000)); ys.append(rng.uniform(0, 180, 3000))
+    gs.append(rng.integers(0, 30, 3000)); prs.append(np.zeros(3000, np.int64))
+    x = np.concatenate(xs); y = np.concatenate(ys); g = np.concatenate(gs).astype(np.int32); p = np.concatenate(prs)
 
+    r0 = septum.segment(x, y, g, prior_cell_id=p, n_threads=2)
+    assert float(r0.diagnostics["reach"]) <= 9.5
+    assert int(np.sum((r0.cell_id > 0) & (r0.posterior <= 0.0))) == 0
 
-def test_faded_needs_no_places_near_and_no_molecules_far():
-    m, area = np.zeros(50), np.zeros(50)
-    assert sv._faded(m, area) == 0
-    m[0], area[30:] = 500.0, 100.0
-    assert 1 <= sv._faded(m, area) <= 31
+    xm = np.concatenate([x, [x.min() - 100.0, x.max() + 100.0]])
+    ym = np.concatenate([y, [y.min() - 100.0, y.max() + 100.0]])
+    gm = np.concatenate([g, np.array([0, 0], dtype=np.int32)])
+    pm = np.concatenate([p, np.array([0, 0], dtype=np.int64)])
+    r100 = septum.segment(xm, ym, gm, prior_cell_id=pm, n_threads=2)
+    assert float(r100.diagnostics["reach"]) <= 9.5
+    assert int(np.sum((r100.cell_id > 0) & (r100.posterior <= 0.0))) == 0
 
 
 @pytest.mark.parametrize("deep", [False, True])
