@@ -976,5 +976,69 @@ def near_mean(at, value, point, ask, k, threads):
     return out
 
 
+def near_points(at, point, k, threads):
+    """Exact pure-NumPy reference for accel::near_points: the k points nearest to every point, from near to far; ties go to the
+    lower index, and -1 stands where there are fewer or where the place itself is none of the points."""
+    at, point = np.asarray(at, dtype=np.float64), np.asarray(point, dtype=np.bool_)
+    if at.ndim != 2 or point.ndim != 1 or at.shape[1] != 3 or at.shape[0] != point.size or int(k) < 1 or int(threads) < 1:
+        raise ValueError("invalid near_points support")
+    points = np.nonzero(point)[0]
+    out = np.full((point.size, int(k)), -1, dtype=np.int32)
+    for a in points:
+        others = points[points != a]
+        d = at[others] - at[a]
+        best = others[np.lexsort((others, d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]))[:int(k)]]
+        out[a, :best.size] = best
+    return out
+
+
+def foreign_rna(gene, hill, mark, low, mass, near, ask, held, grain, unit, threads):
+    """Exact pure-NumPy reference for accel::foreign_rna: what is missing in likeness to the core on the opposite side among the
+    molecules suspected to be foreign, what would be missing were all suspicions right, and the mass at every step of suspicion."""
+    gene, hill, mark = np.asarray(gene, dtype=np.int32), np.asarray(hill, dtype=np.int32), np.asarray(mark, dtype=np.uint8)
+    low, mass, near = np.asarray(low, dtype=np.int32), np.asarray(mass, dtype=np.float64), np.asarray(near, dtype=np.int32)
+    ask, held, grain, unit, n = np.asarray(ask, dtype=np.int64), np.asarray(held, dtype=np.float64), int(grain), float(unit), gene.size
+    if (gene.ndim != 1 or hill.size != n or mark.size != n or low.size != n or mass.size not in (0, n) or near.ndim != 2
+            or held.ndim != 1 or ask.ndim != 1 or grain < 1 or not unit > 0.0 or int(threads) < 1):
+        raise ValueError("invalid foreign_rna support")
+    if ask.size and (int(ask.min()) < 0 or int(ask.max()) >= near.shape[0]):
+        raise ValueError("hill out of range in foreign_rna")
+    if near.size and int(near.max()) >= near.shape[0]:
+        raise ValueError("neighbour out of range in foreign_rna")
+    on = hill >= 0
+    if np.any(on & ((hill >= near.shape[0]) | (gene < 0) | (gene >= held.size) | (mark > 7) | (low < 0) | (low > grain))):
+        raise ValueError("molecule out of range in foreign_rna")
+    units = np.ones(n, dtype=np.int64) if mass.size == 0 else np.rint(mass * unit).astype(np.int64)
+    core, side, whole, step = mark > 3, mark & 3, float(held.sum()), float(grain) * unit
+    missing, most, steps = np.zeros(ask.size), np.zeros(ask.size), np.zeros(grain + 1, dtype=np.int64)
+    total = lambda pick, v: int(v[pick].sum())
+    for j, h in enumerate(ask):
+        mine = hill == h
+        np.add.at(steps, low[mine], units[mine])
+        beside = core & np.isin(hill, near[h][near[h] >= 0])
+        cores = [total(mine & core & (side == s), units) for s in range(4)]
+        alike = found = own = inside = 0.0
+        squares = 0.0
+        for s in range(4):
+            if cores[3 - s] > 0:
+                squares += float(sum(int(u) * int(v) * int(v) for u, v in zip(units[mine & (side == s)], low[mine & (side == s)])))
+        for g in np.unique(gene[mine]):
+            its = mine & (gene == g)
+            usual = float(total(beside & (gene == g), units)) / float(total(beside, units)) if beside.any() else 0.0
+            for s in range(4):
+                if cores[3 - s] <= 0:
+                    continue
+                like = (float(total(its & core & (side == 3 - s), units)) / float(cores[3 - s]) - usual) * math.sqrt(whole / float(held[g]))
+                here, suspected = float(total(its & core & (side == s), units)), float(total(its & (side == s), units * low))
+                alike += here * like
+                own += here
+                found += suspected * like
+                inside += suspected
+        if own > 0.0 and beside.any():
+            missing[j] = (alike / own * inside - found) / step
+            most[j] = alike / own * squares / (step * float(grain))
+    return missing, most, steps.astype(np.float64) / unit
+
+
 def trim_heap():
     return None

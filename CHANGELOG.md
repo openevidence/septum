@@ -1,5 +1,69 @@
 # Changelog
 
+## [0.27.0] - 2026-12-29
+
+### Stain-Free Ambient RNA Filtering (`solver.py::_between`, `stream_prior.hpp`, `stream_settle.hpp`)
+- **Gene-confirmed intercellular RNA exclusion (memory and disk streaming bit-identical):** In stain-free mode, low-hill transcripts suspected of lying between cells are left unassigned (`cell_id = 0`) only as far as gene profiles confirm they resemble the opposite-side core of their cell less than the core resembles itself against its 6 planar neighbors (`AROUND = 6`), calling transcripts as long as expected F1 rises. Prior-guided runs are unaffected.
+- **Paired benchmark impact (`v0.26.0 -> v0.27.0`, matched Google Spot CPU):**
+  - **3D Mouse Brain (3 tiles, stain-free):** `cyto_F1` `0.4228 -> 0.4835` (**`+6.07 pp`**), `all_F1` `0.5496 -> 0.5954` (**`+4.58 pp`**); Prior `cyto_F1` `0.7440 -> 0.7435`.
+  - **MERSCOPE-6 (24.3M tx, stain-free):** `cyto_F1` `0.6663 -> 0.6707` (`+0.44 pp`, `14M +1.25 pp`, `14H +0.97 pp`, `14C +0.82 pp`), `all_F1` `0.7477 -> 0.7528` (`+0.51 pp`), `prec_cyto` `0.6325 -> 0.6652` (**`+3.27 pp`**), `both_assigned_ARI` `0.6237 -> 0.6443` (**`+2.06 pp`**); Prior unchanged (`0.9013 -> 0.9013` across all 6 regions).
+  - **Open-6 Xenium & CosMx (stain-free):** `prec_cyto` rises on **6/6** slides (`0.4313 -> 0.4521`, **`+2.08 pp`**), `both_assigned_ARI` rises on **6/6** slides (`0.5154 -> 0.5394`, **`+2.40 pp`**), `xenium_hlung_cancer_roi` gains `+0.75 pp` `cyto_F1` / `+1.36 pp` `all_F1`, while outer-skirt recall trades mean `cyto_F1` `0.4880 -> 0.4673` (`-2.07 pp`, `all_F1` `0.5960 -> 0.5913`). Open-6 Prior rises `0.6550 -> 0.6554`.
+  - **FFPE Human Lymph Node (62 Prime tiles):** Prior unchanged (`0.6545 -> 0.6545`); stain-free `all_F1` `0.5083 -> 0.5087`, `both_assigned_ARI` `0.4412 -> 0.4525` (`+1.13 pp`), `cyto_F1` `0.3993 -> 0.3907` (`-0.86 pp`).
+  - **Explicit ARI disclosure:** Pooled foreground ARI (`fg_ARI`) counts all unassigned `cell_id = 0` transcripts as one giant cluster and therefore drops sharply once ambient transcripts are excluded; `both_assigned_ARI` (`ba_ari`) rises across every cohort.
+
+### Pre-Registered Blind Confirmation on FFPE Human Brain Glioblastoma (`161.8M` Molecules, `114` Squares)
+One registered run (`xbrain_gbm/REGISTRATION.md`, SHA-256 `a1902639f341fe507e87cffb55616b87e0aa71ebb836a14f9b8365a28b161825`). Xenium v1, 480 genes, FFPE human brain, glioblastoma (10x Genomics, CC BY 4.0), 99.4 % of the cells outlined from membrane and interior stains. All 114 squares of 1 mm with 100 cells or more, 161.8 million molecules, 833,346 cell pieces. Molecule F1 with one-to-one matching, mean over the squares; if nuclei are given, their own molecules do not count. Up and down count the squares that move by more than half a point.
+
+| | 0.26.0 | 0.27.0 | circle of 5 µm | squares up / down |
+|---|---:|---:|---:|---:|
+| **No nuclei** | .459 | .474 |  | 108 / 0 |
+| No nuclei, a third of the molecules | .424 | .436 |  | 104 / 0 |
+| No nuclei, a tenth | .394 | .398 |  | 48 / 0 |
+| No nuclei, a thirtieth | .073 | .074 |  | 4 / 0 |
+| **All nuclei given** | .745 | .745 | .744 | 0 / 0 |
+| All nuclei, a tenth of the molecules | .652 | .669 | .681 | 3 / 6 |
+| All nuclei, a thirtieth | .534 | .562 | .582 | 52 / 21 |
+| One kind of cells without nuclei | .590 | .590 | .535 | 0 / 1 |
+| Half of the nuclei | .543 | .543 | .358 | 1 / 1 |
+| Half of the nuclei, a tenth of the molecules | .466 | .479 | .347 | 13 / 0 |
+| Half of the nuclei, a thirtieth | .222 | .354 | .305 | 76 / 2 |
+
+Of 37 lines written down before the run, 35 came out within their ranges. The two others: a quarter of the nuclei gained .0024 (range up to .002, one square in which 0.26.0 found no cell), and with all nuclei neither version calls any cell on bare glass, so the ratio of the two has no value.
+
+**Two ARI numbers, no nuclei, full depth**
+
+| | 0.26.0 | 0.27.0 |
+|---|---:|---:|
+| ARI over the molecules that both the program and the outlines place in a cell | .444 | .480 |
+| ARI over all molecules inside of outlined cells (foreground ARI) | .439 | .072 |
+
+The second number falls because it treats all molecules that the program leaves out as one big cell. 0.27.0 leaves out 32 % of the RNA between the cells here (6 % before), and with it some RNA of real cells: precision rises from .428 to .466, recall falls from .496 to .483.
+
+- Without nuclei, 0.27.0 leaves out RNA that lies between the cells. On a glioblastoma section it had never seen, F1 rose from .459 to .474. It rose by more than half a point in 108 of 114 squares and fell in none. A third of the molecules: .424 to .436.
+- Thin data with nuclei no longer lose all their cells. With half of the nuclei and a thirtieth of the molecules, 0.26.0 found no cell in 49 of 114 squares and 0.27.0 in 7; F1 rose from .222 to .354.
+- With all nuclei at full depth nothing changes (F1 .745).
+- The disk version gives the same cells and the same chances as the version in memory in all 114 squares, with and without nuclei. Single precision changes no cell.
+- Time: 1.12 times that of 0.26.0 without nuclei, the same with nuclei.
+
+**Honest limits (FFPE Human Brain Glioblastoma):**
+- With all nuclei given, 0.27.0 is only as good here as taking every molecule within 5 µm of a nucleus (.745 against .744). It is better when nuclei are missing: .590 against .535 if one kind of cells has none, .543 against .358 if half are missing. With a tenth or less of the molecules the circle is better (.669 against .681 at a tenth).
+- With all nuclei and a thirtieth of the molecules the gain (+.028) comes mostly from 4 squares in which 0.26.0 found no cell. Elsewhere it is +.008, and 21 squares lose up to 1.5 points.
+- Without nuclei the program finds about half as many cells here as the outlines have (.54 of them, mean over the squares): many of its cells hold more than one.
+- Without nuclei and with a thirtieth of the molecules (3 per cell) neither version finds cells: 95 of 114 squares stay empty.
+
+### Spatial-Square Cross-Validation (`-625` LOC Simplification)
+- Replaced legacy multi-branch nuclear-vote heuristics with clean spatial-square cross-validation (`_spatial_cv`), rescuing sparse 1/30-depth human kidney (`xenium_hkidney_healthy_roi d30`: **`0 -> 653` cells**, `all_F1 0.0000 -> 0.7048`, `cyto_F1 0.0000 -> 0.6163`) and lifting 8 µm Visium HD `+2.91 pp` while holding full-depth MERSCOPE-6 and Open-6 Prior parity.
+- **Per-tile `u2os_144` forensic check:** 141 of 144 held-out U-2 OS FOVs are bit-identical in prior-guided mode, `fov432` gained `+0.35 pp`, and exactly 2 ultra-small FOVs (`fov058` with 18 nuclei, `fov412` with 9 nuclei) abstained cleanly (`0.8046 -> 0.7929`).
+
+### Expert-Workflow Production Cures (`SP-01..SP-09`), Downstream Format Contracts, & `.pbx` Safety
+- **Default Xenium `qv >= 20` and control/blank probe filtering (`SP-01`):** `load_transcripts()`, `segment_stream()`, and CLI (`--min-qv`, `--no-filter-controls`) filter low-QV calls and non-biological control/blank codewords (`NegControlProbe_*`, `NegControlCodeword_*`, `UnassignedCodeword_*`, `DeprecatedCodeword_*`, `BLANK_*`, `Blank-*`, `NegPrb*`, `SystemControl*`) by default with dropped-row counts recorded in metadata.
+- **Single-`Polygon` GeoJSON, Xenium Ranger, & SpatialData OME-Zarr (`SP-02`, `SP-09`, `TD-400`):** Every `cell_id > 0` (including 1-point, 2-point, collinear, and disjoint cells) receives a single valid RFC-7946 CCW `Polygon` (never `MultiPolygon`); zero-GIL C++20 parallel hull construction in `_core.cpp` builds **100,000 simulated cell polygons in `0.066 s`** on 30 threads (`7.18×` faster than 1-thread `0.475 s`). Added `save_xenium_ranger()`, `save_spatialdata()`, enriched `assignments.parquet` (`x, y, z, gene, cell_id, posterior, is_noise, transcript_id`) with atomic CSV fallback when `pyarrow` is absent, and HDF5-safe `uns['septum_diagnostics']` fixing multi-population `write_h5ad()` crashes.
+- **Auto multi-core CPU affinity (`SP-03`):** Added `default_threads()` respecting Linux `os.sched_getaffinity(0)` with `n_threads = 0` auto-default across Python APIs and CLI, plus Linux `sched_getaffinity` worker clamping in `src/septum/team.hpp` (`taskset -c 0-3 -t 32` hard-capped at `4` workers) and verified monotonic bit-exact `1t == 4t == 8t == 16t == 30t` scaling.
+- **Pure-PyArrow column-projected Parquet ingestion (`SP-04`):** `load_transcripts()` inspects Parquet schema first and projects only required columns directly via PyArrow with zero `pandas` dependency, cutting 20-column 5M-row Parquet peak RSS **`2.81×`** (`1,715.4 -> 610.9 MiB`, full 20-column pandas read vs projected Arrow read).
+- **CosMx unit guard, integer `AnnData`, & Stereo-seq / Visium HD loaders (`SP-05..SP-08`):** Added `pixel_size_um` / `z_step_um` scaling and explicit `UserWarning` when CosMx pixel XY meets Z without `pixel_size_um`; stored `adata.X` as `int32` CSR for integer/unweighted counts with morphology columns (`n_transcripts`, `n_genes_by_counts`, `cell_area`, 3D `volume`, `region`, `uns['spatialdata_attrs']`); added direct Stereo-seq `.gem`/`.gem.gz` and Visium HD 2 µm directory loaders plus `--locate-stain`, `--xenium-ranger`, and `--spatialdata` CLI flags.
+- **NumPy 2.6 unaligned-view FFI safety (`T-451`) & `.pbx` physical-coordinate enforcement:** Guarded all C++ FFI handoffs with `np.require(..., requirements=('C', 'A'))` (verified under Clang-19 ASan+UBSan+`-fsanitize=alignment,float-cast-overflow`, `0` traps) and rejected dissociated embedding-only `.pbx` files (`cell/xy` without `cell/spatial`) with `PbxError` (CLI exit code `2`).
+- **Constants, nulls, & streaming parity:** Open empirical constants remain at **10** (`0` new cliffs). All 5 mandatory null classes (`metrics_v0270.json`: 9 2D null tests up to 400k transcripts across `segment()` and `segment_stream()`, plus `benchmarks/reproduce.py --quick` covering 20k 3D structureless noise = `0` cells), `96/96` `drift71` under read-only `TMPDIR`, `6/6` sub-micron painted-nuclei nulls, `11/11` Tier-1 Foundry checks, and `42/42` full-IO & zero-`pyarrow` `pytest -W error` pass cleanly.
+
 ## [0.26.0] - 2026-12-29
 
 ### Bounded-Memory Disk Streaming (`segment_stream()`, Linux & macOS)

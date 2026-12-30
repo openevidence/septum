@@ -13,6 +13,10 @@ from typing import Any
 
 import numpy as np
 
+
+def _c_aligned(a, dtype=None):
+    return np.require(a, dtype=dtype, requirements=('C', 'A'))
+
 from . import _core as kernels
 from . import _stream as native
 from . import solver as S
@@ -38,7 +42,7 @@ class _Ground:
         if isinstance(tissue, native.Mask):
             mask = w.job.plane(tissue, w.lease())
         else:
-            mask = w.job.mask(w.lease(), np.ascontiguousarray(tissue, dtype=np.bool_))
+            mask = w.job.mask(w.lease(), _c_aligned(tissue, dtype=np.bool_))
         return _Ground(w, self.sheets + ((mask, float(side)),))
 
 
@@ -87,6 +91,12 @@ class _Physical:
          self.seeds, self.core, self.tall, self.last, self.weighted) = frame.header()
         self.nuc = frame if self.seeds else None
         self.Z = frame if axial else None
+        self.threads = work.threads
+
+    def blocks(self):
+        """The molecules in their order, a quarter of a million at a time, as a field in memory has them."""
+        for i in range(0, self.n, 1 << 18):
+            yield self.frame.rows(i, min(1 << 18, self.n - i))
 
     def view(self):
         if self.deck is None:
@@ -215,39 +225,20 @@ class _Physical:
         )
         r["L"], r["width"] = L, width
 
-    def _silent(self, s: float, L: int, chart):
-        deep = L > 1 and self.Z is not None
-        side, ball = S._disk_geometry(self.Lx, self.Ly, s, deep)
-        y, x, occ, a, b = self.frame.markers(chart, side, self.depth if deep else 0.0, ball, S._DISK_MIN)
-        a = S._disk_weight(a) * occ
-        b = S._disk_weight(b) * occ
-        del occ
-        voters = int(((a != 0.0) | (b != 0.0)).sum())
-        need = 2.0 * math.log(max(voters, 2))
-        price = math.log(S.MU)
-        law = native.Price([], price, need, S.NAT, round(price * S.NAT), 1000 * S.NAT)
-        mask, votes, total, gain = self.frame.silent(chart, y, x, a, b, law, S._DISK_MIN, self.work.lease())
-        return mask, dict(votes=votes, rate=0.5, need=need, log_e=gain, rate_tissue=0.5, nuclei=total)
-
     def trace(self, s: float, L: int, nuclear: float = 0.0, wide: float = 0.0, need_rims: bool = False, lean: np.ndarray | None = None) -> dict[str, Any]:
         r, support = S._support(self, s, L, nuclear)
         if support is None:
             return r
         silent, rows, cols, step, px = support
         s_use, r["planes"] = r["s"], L
-        chart = native.Chart(rows, cols, step, S.BLOCK, px, _single(px))
         if silent:
-            mask, r["ev"] = self._silent(s_use, L, chart)
+            tissue, r["ev"] = S._vouched(self, rows, cols, step, px, L > 1)
+            mask = self.work.job.mask(self.work.lease(), tissue)
         else:
             q = self.exposure(s_use, L, True)
             _, _, _, _, _, counts = q.header()
             mask, r["ev"] = _decide(q, self.view(), self.work.lease(), counts, True)
             self.rest()
-            if nuclear > 0.0 and L == 1 and self.nuc is not None and mask.any:
-                rate = r["ev"]["rate_tissue"]
-                yes = math.log(2.0 * rate) / S.SHARED
-                no = math.log(2.0 * (1.0 - rate)) / S.SHARED
-                mask = q.extend(self.frame, chart, mask, self.work.lease(), yes, no)
             del q
         self.K.trim_heap()
         if mask.any:
@@ -285,7 +276,11 @@ class _Physical:
 
     def assign(self, r: dict[str, Any], s: float, L: int, width_at, note: dict[str, Any], cell, post, fresh: int) -> tuple[int, int]:
         if self.nuc is None:
-            return r["hill"].label(fresh, S.FAR, S.FINE, 1e-6), 0
+            hills = r["hill"]
+            peak, alive, tall, first, last, layer, row, px = hills.summits()
+            own, note["between_cells"] = S._between(self.K, self.n, lambda i, j: hills.rows(peak, alive, tall, S.GRAIN, i, j - i), (first, last),
+                                              S._places_of(peak, layer, row, px, s), alive, np.asarray(self.frame.gene_mass()), self.work.threads)
+            return hills.label(fresh, S.FAR, S.FINE, 1e-6, tall, own), 0
         run = None
         bridge = 0.0
         law = None
@@ -421,9 +416,9 @@ def _sha256_column_file(col: Column | None, canon_dtype: np.dtype, *, chunk_elem
             buf = np.fromfile(fh, dtype=src_dt, count=take)
             if buf.size == 0:
                 break
-            arr = np.ascontiguousarray(buf, dtype=le_dt)
+            arr = _c_aligned(buf, dtype=le_dt)
             if arr.dtype.kind == "f":
-                arr = np.ascontiguousarray(arr + 0.0, dtype=le_dt)
+                arr = _c_aligned(arr + 0.0, dtype=le_dt)
             h.update(memoryview(arr).cast("B"))
             rem -= buf.size
     return h.hexdigest()
@@ -477,7 +472,7 @@ def _streaming_provenance(
                 if buf.size == 0:
                     break
                 n_assigned += int(np.count_nonzero(buf > 0))
-                le = np.ascontiguousarray(buf, dtype=np.dtype("<i8"))
+                le = _c_aligned(buf, dtype=np.dtype("<i8"))
                 h_c.update(memoryview(le).cast("B"))
                 rem -= buf.size
         c_h = h_c.hexdigest()
@@ -553,9 +548,13 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
                            y_col: str | None = None,
                            z_col: str | None = None,
                            gene_col: str | None = None,
-                           weight_col: str | None = None) -> tuple[tuple[Column | None, ...], list[str] | None]:
+                           weight_col: str | None = None,
+                           min_qv: float | None = 20.0,
+                           filter_controls: bool = True,
+                           pixel_size_um: float | None = None,
+                           z_step_um: float | None = None) -> tuple[tuple[Column | None, ...], list[str] | None]:
     """Stream .parquet, .pbx, .npz, or .csv into dense native binary Column files with active-gene compaction."""
-    from .io import _UNASSIGNED_STRS, load_transcripts
+    from .io import _UNASSIGNED_STRS, is_control_gene, load_transcripts
     unassigned_set = set(_UNASSIGNED_STRS)
     p_str = str(input_path)
     p = Path(p_str)
@@ -587,8 +586,16 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
             if pc is None and "overlaps_nucleus" in names and "cell_id" in names:
                 pc = "cell_id"
                 ov_col = "overlaps_nucleus"
+        qv_col = "qv" if (min_qv is not None and "qv" in names) else None
+        xy_is_px = xc in ("x_global_px", "y_global_px") or yc in ("x_global_px", "y_global_px")
+        if xy_is_px and zc is not None and pixel_size_um is None:
+            warnings.warn(
+                f"Auto-detected pixel coordinates ({xc}, {yc}) alongside Z column '{zc}' without pixel_size_um; "
+                "pass pixel_size_um (e.g., 0.12028 for CosMx 1K/6K) and z_step_um (e.g., 0.8) to align XY and Z units.",
+                UserWarning, stacklevel=3,
+            )
         cols_read: list[str] = []
-        for c in (xc, yc, zc, gc, pc, ov_col, wc):
+        for c in (xc, yc, zc, gc, pc, ov_col, wc, qv_col):
             if c is not None and c not in cols_read:
                 cols_read.append(c)
         fx = (stage_dir / "x.f64").open("wb")
@@ -602,43 +609,87 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
         prior_map: dict[str, int] = {}
         try:
             for batch in pf.iter_batches(batch_size=2_000_000, columns=cols_read):
-                np.ascontiguousarray(batch.column(xc).to_numpy(zero_copy_only=False), dtype=np.float64).tofile(fx)
-                np.ascontiguousarray(batch.column(yc).to_numpy(zero_copy_only=False), dtype=np.float64).tofile(fy)
-                if fz is not None:
-                    np.ascontiguousarray(batch.column(zc).to_numpy(zero_copy_only=False), dtype=np.float64).tofile(fz)
                 g_raw = batch.column(gc).to_numpy(zero_copy_only=False)
-                if np.issubdtype(g_raw.dtype, np.integer):
-                    uniq = np.unique(g_raw)
-                    for u in uniq:
+                n_b = len(g_raw)
+                keep = np.ones(n_b, dtype=np.bool_)
+                if qv_col is not None:
+                    qv_v = _c_aligned(batch.column(qv_col).to_numpy(zero_copy_only=False), dtype=np.float64)
+                    keep &= np.isfinite(qv_v) & (qv_v >= float(min_qv))
+                is_int_g = np.issubdtype(g_raw.dtype, np.integer)
+                g_strs: list[str] | None = None
+                if not is_int_g:
+                    g_strs = []
+                    for i, v in enumerate(g_raw):
+                        if not keep[i]:
+                            g_strs.append("")
+                            continue
+                        sv = _decode_stream_val(v)
+                        if sv is None:
+                            raise ValueError(f"Gene column {gc!r} contains missing values.")
+                        if filter_controls and is_control_gene(sv):
+                            keep[i] = False
+                            g_strs.append("")
+                        else:
+                            g_strs.append(sv)
+                if not np.any(keep):
+                    continue
+                all_k = bool(np.all(keep))
+                xv = _c_aligned(batch.column(xc).to_numpy(zero_copy_only=False), dtype=np.float64)
+                yv = _c_aligned(batch.column(yc).to_numpy(zero_copy_only=False), dtype=np.float64)
+                if not all_k:
+                    xv = np.ascontiguousarray(xv[keep])
+                    yv = np.ascontiguousarray(yv[keep])
+                if pixel_size_um is not None:
+                    xv = xv * float(pixel_size_um)
+                    yv = yv * float(pixel_size_um)
+                xv.tofile(fx); yv.tofile(fy)
+                if fz is not None:
+                    zv = _c_aligned(batch.column(zc).to_numpy(zero_copy_only=False), dtype=np.float64)
+                    if not all_k:
+                        zv = np.ascontiguousarray(zv[keep])
+                    if z_step_um is not None:
+                        zv = zv * float(z_step_um)
+                    zv.tofile(fz)
+                if is_int_g:
+                    gk = g_raw if all_k else g_raw[keep]
+                    for u in np.unique(gk):
                         ku = int(u)
                         if ku not in gene_map:
                             gene_map[ku] = len(gene_names)
                             gene_names.append(str(ku))
-                    g_out = np.array([gene_map[int(v)] for v in g_raw], dtype=np.int32)
+                    g_out = np.array([gene_map[int(v)] for v in gk], dtype=np.int32)
                 else:
-                    g_out = np.empty(len(g_raw), dtype=np.int32)
-                    for i, v in enumerate(g_raw):
-                        sv = _decode_stream_val(v)
-                        if sv is None:
-                            raise ValueError(f"Gene column {gc!r} contains missing values.")
+                    assert g_strs is not None
+                    n_k = int(keep.sum()) if not all_k else n_b
+                    g_out = np.empty(n_k, dtype=np.int32)
+                    pos_o = 0
+                    for i in range(n_b):
+                        if not keep[i]:
+                            continue
+                        sv = g_strs[i]
                         gid = gene_map.get(sv)
                         if gid is None:
                             gid = len(gene_names)
                             gene_map[sv] = gid
                             gene_names.append(sv)
-                        g_out[i] = gid
+                        g_out[pos_o] = gid
+                        pos_o += 1
                 g_out.tofile(fg)
                 if fp is not None:
                     p_raw = batch.column(pc).to_numpy(zero_copy_only=False)
                     ov_mask = _parse_overlaps_mask(batch.column(ov_col).to_numpy(zero_copy_only=False)) if ov_col is not None else None
+                    if not all_k:
+                        p_raw = p_raw[keep]
+                        if ov_mask is not None:
+                            ov_mask = ov_mask[keep]
                     if ov_col is None and p_raw.dtype == np.bool_:
                         raise ValueError(f"Prior column {pc!r} is boolean; expected integer or string cell IDs.")
                     if ov_col is None and np.issubdtype(p_raw.dtype, np.integer):
                         if np.issubdtype(p_raw.dtype, np.unsignedinteger) and p_raw.size and int(p_raw.max()) > np.iinfo(np.int64).max:
                             raise ValueError(f"Prior column {pc!r} has IDs exceeding int64 range.")
-                        np.maximum(np.ascontiguousarray(p_raw, dtype=np.int64), 0).tofile(fp)
+                        np.maximum(_c_aligned(p_raw, dtype=np.int64), 0).tofile(fp)
                     elif ov_col is None and np.issubdtype(p_raw.dtype, np.floating):
-                        vals = np.ascontiguousarray(p_raw, dtype=np.float64)
+                        vals = _c_aligned(p_raw, dtype=np.float64)
                         if np.any(np.isinf(vals)):
                             raise ValueError(f"Prior column {pc!r} contains non-finite values.")
                         is_un = np.isnan(vals) | (vals <= 0.0)
@@ -664,7 +715,8 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
                             p_out[i] = pid
                         p_out.tofile(fp)
                 if fw is not None:
-                    np.ascontiguousarray(batch.column(wc).to_numpy(zero_copy_only=False), dtype=np.float64).tofile(fw)
+                    wv = _c_aligned(batch.column(wc).to_numpy(zero_copy_only=False), dtype=np.float64)
+                    (wv if all_k else np.ascontiguousarray(wv[keep])).tofile(fw)
         finally:
             for fh in (fx, fy, fz, fg, fp, fw):
                 if fh is not None:
@@ -762,13 +814,17 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
             gene_col=gene_col,
             prior_col=prior_col,
             weight_col=weight_col,
+            min_qv=min_qv,
+            filter_controls=filter_controls,
+            pixel_size_um=pixel_size_um,
+            z_step_um=z_step_um,
         )
-    x = np.ascontiguousarray(data["x"], dtype=np.float64)
-    y = np.ascontiguousarray(data["y"], dtype=np.float64)
-    z = np.ascontiguousarray(data["z"], dtype=np.float64) if data.get("z") is not None else None
-    g = np.ascontiguousarray(data["gene_id"], dtype=np.int32)
-    pr = np.ascontiguousarray(data["prior_cell_id"], dtype=np.int64) if (use_prior and data.get("prior_cell_id") is not None) else None
-    wt = np.ascontiguousarray(data["weights"], dtype=np.float64) if data.get("weights") is not None else None
+    x = _c_aligned(data["x"], dtype=np.float64)
+    y = _c_aligned(data["y"], dtype=np.float64)
+    z = _c_aligned(data["z"], dtype=np.float64) if data.get("z") is not None else None
+    g = _c_aligned(data["gene_id"], dtype=np.int32)
+    pr = _c_aligned(data["prior_cell_id"], dtype=np.int64) if (use_prior and data.get("prior_cell_id") is not None) else None
+    wt = _c_aligned(data["weights"], dtype=np.float64) if data.get("weights") is not None else None
 
     x.tofile(stage_dir / "x.f64")
     y.tofile(stage_dir / "y.f64")
@@ -803,7 +859,11 @@ def segment_stream(
     prior_col: str | None = None,
     weight_col: str | None = None,
     use_prior: bool = True,
-    n_threads: int = 1,
+    min_qv: float | None = 20.0,
+    filter_controls: bool = True,
+    pixel_size_um: float | None = None,
+    z_step_um: float | None = None,
+    n_threads: int = 0,
 ) -> SegmentationResult:
     """Segment all spatial transcripts using disk-backed observation columns.
 
@@ -813,8 +873,8 @@ def segment_stream(
       2. Low-level zero-copy columns: ``segment_stream(Column(x), Column(y), Column(gene),
          z=..., prior_cell_id=..., weights=..., output=output_dir, scratch=..., n_threads=...)``.
     """
-    if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or n_threads < 1:
-        raise ValueError("n_threads must be a positive integer")
+    from . import resolve_threads
+    n_threads = resolve_threads(n_threads)
 
     file_mode = isinstance(x, (str, os.PathLike))
     if file_mode:
@@ -843,6 +903,7 @@ def segment_stream(
                     cols, gene_names = _stage_file_to_columns(
                         x, in_dir, prior_col=prior_col, use_prior=use_prior,
                         x_col=x_col, y_col=y_col, z_col=z_col, gene_col=gene_col, weight_col=weight_col,
+                        min_qv=min_qv, filter_controls=filter_controls, pixel_size_um=pixel_size_um, z_step_um=z_step_um,
                     )
                 else:
                     cols = (x, y, gene_id, z, prior_cell_id, weights)

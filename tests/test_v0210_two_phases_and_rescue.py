@@ -2,7 +2,7 @@
   1. Two-phase nuclear-gene whole-cell scale & contrast weighting (stain-free)
   2. L=40 (> zside=32) multi-z-brick two_phases CPU == reference.py exact parity & 1t == 8t
   3. Multi-width _apart() deep hollow-cell recovery (0 on v0.20.0 -> recovered on v0.21.0)
-  4. P2_patch_logK BLOCK=2 (2x2-pooled) satellite rescue + 0/200 fake nuclei on 40 um noise box
+  4. Satellite of lower density kept + 0/200 fake nuclei on 40 um noise box
   5. B2_bridge_rms packed multi-foci guided reach rescue (fails on v0.20.0)
   6. 40 um smoothed separated-tissue null (0 false cells SF & FP)."""
 from __future__ import annotations
@@ -80,8 +80,15 @@ def test_v0210_deep_hollow_cells_multiwidth_apart_recovery():
 
 
 def test_v0210_patch_vote_satellite_rescue_and_fake_noise_box_safety():
-    """P2_patch_logK must rescue a separate lower-density nuclear satellite (fails on v0.20.0) while admitting 0/200 fake nuclei on noise."""
+    """A separate satellite of lower density is kept (fails on v0.20.0), and none of 200 fake nuclei on noise.
+
+    The cells have genes that lean to the nucleus or away from it, as in every tissue: since 0.27.0 that is what tells true nuclei."""
     kept = []
+
+    def genes(rng, inside):
+        """60 of 120 genes prevail in the nucleus, two to one."""
+        return (rng.integers(0, 60, inside.size) + 60 * (rng.random(inside.size) > np.where(inside, 2 / 3, 1 / 3))).astype(np.int32)
+
     for seed in range(881, 889):
         # Whether a patch this thin counts as tissue depends a little on where the pixels fall, so eight draws are asked.
         rng = np.random.default_rng(seed)
@@ -90,15 +97,15 @@ def test_v0210_patch_vote_satellite_rescue_and_fake_noise_box_safety():
         for i in range(26):
             for j in range(26):
                 cx, cy = (i + 0.5) * 12.0 + rng.uniform(-1.5, 1.5), (j + 0.5) * 12.0 + rng.uniform(-1.5, 1.5)
-                pts = rng.normal(0.0, 2.3, (250, 2))
-                xs.append(cx + pts[:, 0]); ys.append(cy + pts[:, 1]); gs.append(rng.integers(0, 120, 250, np.int32))
-                prs.append(np.where(np.hypot(pts[:, 0], pts[:, 1]) <= 2.0, cid, 0).astype(np.int64)); cid += 1
+                pts = rng.normal(0.0, 2.3, (250, 2)); inside = np.hypot(pts[:, 0], pts[:, 1]) <= 2.0
+                xs.append(cx + pts[:, 0]); ys.append(cy + pts[:, 1]); gs.append(genes(rng, inside))
+                prs.append(np.where(inside, cid, 0).astype(np.int64)); cid += 1
         for i in range(14):
             for j in range(7):
                 cx, cy = 400.0 + (i + 0.5) * 8.2, 100.0 + (j + 0.5) * 9.5
-                pts = rng.normal(0.0, 2.2, (40, 2))
-                xs.append(cx + pts[:, 0]); ys.append(cy + pts[:, 1]); gs.append(rng.integers(0, 120, 40, np.int32))
-                prs.append(np.where(np.hypot(pts[:, 0], pts[:, 1]) <= 2.0, cid, 0).astype(np.int64)); cid += 1
+                pts = rng.normal(0.0, 2.2, (40, 2)); inside = np.hypot(pts[:, 0], pts[:, 1]) <= 2.0
+                xs.append(cx + pts[:, 0]); ys.append(cy + pts[:, 1]); gs.append(genes(rng, inside))
+                prs.append(np.where(inside, cid, 0).astype(np.int64)); cid += 1
         n_c = sum(a.size for a in xs); n_amb = n_c // 20
         xs.append(rng.uniform(0, 520, n_amb)); ys.append(rng.uniform(0, 320, n_amb))
         gs.append(rng.integers(0, 120, n_amb, np.int32)); prs.append(np.zeros(n_amb, np.int64))

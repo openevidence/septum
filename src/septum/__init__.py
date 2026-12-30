@@ -1,6 +1,7 @@
 """SEPTUM: Zero-tuning spatial transcript-to-cell segmentation."""
 from __future__ import annotations
 
+import os
 from typing import Sequence
 
 import numpy as np
@@ -9,10 +10,11 @@ from ._blas_guard import single_thread_blas
 from .result import SegmentationResult, _cell_polygons_geojson
 from .solver import segment_field
 
-__version__ = "0.26.0"
+__version__ = "0.27.0"
 __all__ = [
     "__version__",
     "SegmentationResult",
+    "default_threads",
     "is_pbx_source",
     "load_pbx", "segment_stream", "Column",
     "load_transcripts",
@@ -24,6 +26,28 @@ __all__ = [
 _VALID_BACKENDS = {"auto", "cpu", "reference"}
 
 
+def default_threads() -> int:
+    """Return available CPU worker count, respecting Linux sched_getaffinity cgroup/taskset limits."""
+    try:
+        aff = os.sched_getaffinity(0)
+        if aff:
+            return max(1, len(aff))
+    except (AttributeError, OSError):
+        pass
+    return max(1, int(os.cpu_count() or 1))
+
+
+def resolve_threads(n_threads: int) -> int:
+    """Resolve n_threads (0 = auto-detect available cores; >= 1 clamped to sched_getaffinity; < 0 invalid)."""
+    if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)):
+        raise ValueError(f"n_threads must be a non-negative integer (0 = auto), got {n_threads!r}")
+    nt = int(n_threads)
+    if nt < 0:
+        raise ValueError(f"n_threads must be >= 0 (0 = auto), got {n_threads!r}")
+    avail = default_threads()
+    return avail if nt == 0 else min(nt, avail)
+
+
 def segment(
     x,
     y,
@@ -32,7 +56,7 @@ def segment(
     prior_cell_id=None,
     weights=None,
     backend: str = "auto",
-    n_threads: int = 1,
+    n_threads: int = 0,
     gene_names: Sequence[str] | None = None,
     compute_polygons: bool = False,
 ) -> SegmentationResult:
@@ -66,8 +90,7 @@ def segment(
     """
     if backend not in _VALID_BACKENDS:
         raise ValueError(f"Unsupported backend {backend!r}; expected one of {sorted(_VALID_BACKENDS)}")
-    if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or int(n_threads) < 1:
-        raise ValueError(f"n_threads must be a positive integer, got {n_threads!r}")
+    workers = resolve_threads(n_threads)
 
     x_arr = np.asarray(x, dtype=np.float64)
     y_arr = np.asarray(y, dtype=np.float64)
@@ -129,9 +152,9 @@ def segment(
             post = np.empty(0, dtype=np.float64)
             diag = {"n_tx": 0, "n_cells": 0, "dim": 2, "backend": ("reference" if backend == "reference" else "cpu"), "converged": True, "nan_count": 0}
         else:
-            cid, post, diag = segment_field(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, int(n_threads), backend=backend)
+            cid, post, diag = segment_field(x_arr, y_arr, g_arr, z_arr, pr_arr, w_arr, workers, backend=backend)
 
-    polys = _cell_polygons_geojson(x_arr, y_arr, cid) if compute_polygons else None
+    polys = _cell_polygons_geojson(x_arr, y_arr, cid, n_threads=workers) if compute_polygons else None
     return SegmentationResult(
         cell_id=cid,
         posterior=post,

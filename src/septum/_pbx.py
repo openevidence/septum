@@ -539,9 +539,10 @@ def iter_pbx_chunks(
     try:
         coords = reader.spatial()
         if coords is None:
-            coords = reader.xy()
-        if coords is None:
-            raise ValueError(f"PBX file {src!r} contains neither 'cell/spatial' nor 'cell/xy'.")
+            raise PbxError(
+                f"PBX file {src!r} lacks physical spatial coordinates (cell/spatial); "
+                "dissociated embedding-only cell/xy files cannot be segmented."
+            )
         coords = np.asarray(coords, dtype=np.float64)
         if coords.ndim != 2 or coords.shape[0] != reader.n_cells or coords.shape[1] < 2:
             raise ValueError(

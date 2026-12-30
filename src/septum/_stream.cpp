@@ -85,13 +85,11 @@ void expose(py::module_& m){
         .def(py::init<FieldRef,py::object>())
         .def_property_readonly("own",[](const Ruler& r){return r.groups.own;})
         .def("measure",&Ruler::measure);
-    py::class_<extent::Grid>(m,"Chart").def(py::init<L,L,L,L,D,bool>());
     py::class_<Frame,FieldRef>(m,"Frame")
         .def("header",&Frame::header,Unlocked{})
         .def("restrict",&Frame::restrict,Unlocked{})
         .def("compare",&compare,Unlocked{})
-        .def("markers",&markers)
-        .def("silent",&silent)
+        .def("rows",&rows)
         .def("survey_map",&survey_map,Unlocked{})
         .def("corners_map",&corners_map,Unlocked{})
         .def("gene_mass",&Frame::gene_mass,Unlocked{})
@@ -113,7 +111,6 @@ void expose(py::module_& m){
         .def(py::init<Optical,Lens,bool,Layers,D,I,I,bool,File>(),Unlocked{})
         .def("header",&Image::header)
         .def("power",&power)
-        .def("extend",&extend,Unlocked{})
         .def("measure",[](Survey chart,Optical view,const cut::Rules& prices,File dst){
             Score s(view,chart,prices,dst);return std::make_tuple(s.mask,s.value,s.winner,s.hits);
         },Unlocked{});
@@ -124,6 +121,8 @@ void expose(py::module_& m){
              py::arg("gene_score")=vector<L>{},py::arg("shape")=vector<D>{},Unlocked{})
         .def("expression",&expression)
         .def("propose",&propose)
+        .def("summits",&summits)
+        .def("rows",&hill_rows)
         .def("label",&Trace::label,Unlocked{});
 }
 } // namespace septum_stream::atlas

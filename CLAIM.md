@@ -183,3 +183,63 @@ Known limits of 0.25.0:
 - Without nuclei, noise beside such tissue can be cut into cells. It happened in one of the 48 squares, in both versions (`1,707 -> 1,724` cells).
 - Where the RNA by itself shows no cells, cells without a given nucleus are no longer called. In thin tissue with many nuclei missing this costs real cells: with half of the nuclei and a third of the molecules, F1 fell from 0.434 to 0.424, by up to 16 points in single squares.
 - Without nuclei, the nuclear-gene map improves ~5,000-gene Prime and CosMx panels (`+4.72 pp` on 55 held-out FFPE Lymph Node tiles, `+6.33 pp` on CosMx Lung 6), is roughly neutral on ~400-gene Xenium v1 panels, and trades `-1.24 pp` on sparse cultured U-2 OS monolayers (`144` held-out fields: `0.6761 -> 0.6637`).
+
+## Version 0.27.0 Addendum (Known Limit: the Size of a Cell Without a Stain)
+
+Without nuclei, one constant width of 1.8 um does better than the program's own choice in ordinary human and mouse tissue: F1 0.488 against 0.456, as the mean of seven tissues (146 sets) at three depths. With the true distance between cells it would be 0.493. The loss is greatest in thin colon (0.244 against 0.375 at a tenth of the depth) and in thin ileum (0.210 against 0.410). In cultured cells that lie 21 um apart the constant fails (0.43 against 0.72).
+
+We keep the program free of units all the same. It gives the same cells whatever the unit of the coordinates is, and no size of a cell is built in. With nuclei, even with some of them, the size is known, and this limit does not hold. `METHOD.md` ("How well is the width known without a stain?") tells what was tried and why the density of the RNA does not hold the size.
+
+## Version 0.27.0 Addendum (RNA Between the Cells, Without a Stain)
+
+Without nuclei, SEPTUM now leaves out RNA that the genes show to lie between the cells (`cell_id` 0). On 155 sets of eight kinds of tissue F1 rises from 0.540 to 0.552 at full depth and from 0.426 to 0.435 at a tenth of it; most in brain (0.555 to 0.613). `METHOD.md` ("RNA between the cells, without a stain") has the law and all numbers. With nuclei given, nothing changes.
+
+**Limits**
+1. **An ARI that counts all molecules without a cell as one cell falls a lot:** from 0.58 to 0.26 at full depth and from 0.43 to 0.30 at a tenth. Before, nearly every molecule in tissue had a cell; now 9 % of them have none at full depth. Among the molecules that both the program and the outlines give to a cell, the ARI rises, from 0.584 to 0.600 and from 0.476 to 0.485.
+2. **Cells keep a little less of their own RNA.** At full depth recall falls from 0.636 to 0.617 while precision rises from 0.479 to 0.510. Cells with thin or spread-out cytoplasm pay most: recall in lung (CosMx) goes from 0.668 to 0.623, in cultured cells from 0.761 to 0.733. The worst set loses 3.9 points of F1 (cultured cells at a third of the depth).
+3. **Much of the RNA outside of the outlines still gets a cell:** 65 % in brain, 79 % in ovary, 95 % in ileum. Only as much is left out as raises the F1 to be expected.
+4. **Thin data tell little.** At a thirtieth of the depth F1 rises in brain only by more than half a point. In bins of 8 um nothing changes (+0.001).
+5. **False cells in noise beside thin tissue remain.** Without nuclei, even noise beside the tissue can be taken for cells, in this version as before: at a tenth of the depth in 18 of 155 sets, at full depth in 6 (with 29 cells in all).
+
+## Blind Confirmation & Honest Limits (`v0.27.0`, FFPE Human Brain Glioblastoma)
+
+### Summary on FFPE Human Brain Glioblastoma (`161.8M` Molecules, `114` Squares)
+One registered run (`xbrain_gbm/REGISTRATION.md`, SHA-256 `a1902639f341fe507e87cffb55616b87e0aa71ebb836a14f9b8365a28b161825`). Xenium v1, 480 genes, FFPE human brain, glioblastoma (10x Genomics, CC BY 4.0), 99.4 % of the cells outlined from membrane and interior stains. All 114 squares of 1 mm with 100 cells or more, 161.8 million molecules, 833,346 cell pieces. Molecule F1 with one-to-one matching, mean over the squares; if nuclei are given, their own molecules do not count. Up and down count the squares that move by more than half a point.
+
+| | 0.26.0 | 0.27.0 | circle of 5 µm | squares up / down |
+|---|---:|---:|---:|---:|
+| **No nuclei** | .459 | .474 |  | 108 / 0 |
+| No nuclei, a third of the molecules | .424 | .436 |  | 104 / 0 |
+| No nuclei, a tenth | .394 | .398 |  | 48 / 0 |
+| No nuclei, a thirtieth | .073 | .074 |  | 4 / 0 |
+| **All nuclei given** | .745 | .745 | .744 | 0 / 0 |
+| All nuclei, a tenth of the molecules | .652 | .669 | .681 | 3 / 6 |
+| All nuclei, a thirtieth | .534 | .562 | .582 | 52 / 21 |
+| One kind of cells without nuclei | .590 | .590 | .535 | 0 / 1 |
+| Half of the nuclei | .543 | .543 | .358 | 1 / 1 |
+| Half of the nuclei, a tenth of the molecules | .466 | .479 | .347 | 13 / 0 |
+| Half of the nuclei, a thirtieth | .222 | .354 | .305 | 76 / 2 |
+
+Of 37 lines written down before the run, 35 came out within their ranges. The two others: a quarter of the nuclei gained .0024 (range up to .002, one square in which 0.26.0 found no cell), and with all nuclei neither version calls any cell on bare glass, so the ratio of the two has no value.
+
+**Two ARI numbers, no nuclei, full depth**
+
+| | 0.26.0 | 0.27.0 |
+|---|---:|---:|
+| ARI over the molecules that both the program and the outlines place in a cell | .444 | .480 |
+| ARI over all molecules inside of outlined cells (foreground ARI) | .439 | .072 |
+
+The second number falls because it treats all molecules that the program leaves out as one big cell. 0.27.0 leaves out 32 % of the RNA between the cells here (6 % before), and with it some RNA of real cells: precision rises from .428 to .466, recall falls from .496 to .483.
+
+- Without nuclei, 0.27.0 leaves out RNA that lies between the cells. On a glioblastoma section it had never seen, F1 rose from .459 to .474. It rose by more than half a point in 108 of 114 squares and fell in none. A third of the molecules: .424 to .436.
+- Thin data with nuclei no longer lose all their cells. With half of the nuclei and a thirtieth of the molecules, 0.26.0 found no cell in 49 of 114 squares and 0.27.0 in 7; F1 rose from .222 to .354.
+- With all nuclei at full depth nothing changes (F1 .745).
+- The disk version gives the same cells and the same chances as the version in memory in all 114 squares, with and without nuclei. Single precision changes no cell.
+- Time: 1.12 times that of 0.26.0 without nuclei, the same with nuclei.
+
+**Honest limits (FFPE Human Brain Glioblastoma):**
+- With all nuclei given, 0.27.0 is only as good here as taking every molecule within 5 µm of a nucleus (.745 against .744). It is better when nuclei are missing: .590 against .535 if one kind of cells has none, .543 against .358 if half are missing. With a tenth or less of the molecules the circle is better (.669 against .681 at a tenth).
+- With all nuclei and a thirtieth of the molecules the gain (+.028) comes mostly from 4 squares in which 0.26.0 found no cell. Elsewhere it is +.008, and 21 squares lose up to 1.5 points.
+- Without nuclei the program finds about half as many cells here as the outlines have (.54 of them, mean over the squares): many of its cells hold more than one.
+- Without nuclei and with a thirtieth of the molecules (3 per cell) neither version finds cells: 95 of 114 squares stay empty.
+

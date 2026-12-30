@@ -21,7 +21,7 @@ def test_zero_tuning_knob_signature():
 
 
 def test_version_string():
-    assert septum.__version__ == "0.26.0"
+    assert septum.__version__ == "0.27.0"
 
 
 def test_empty_and_tiny_inputs():
@@ -59,7 +59,7 @@ def test_hostile_inputs_raise_value_error():
     with pytest.raises(ValueError):
         septum.segment([0.0, 1.0], [0.0, 1.0], [0, 0], backend="nonexistent")
     with pytest.raises(ValueError):
-        septum.segment([0.0, 1.0], [0.0, 1.0], [0, 0], n_threads=0)
+        septum.segment([0.0, 1.0], [0.0, 1.0], [0, 0], n_threads=-1)
     with pytest.raises(ValueError):
         septum.segment([0.0, 1.0], [0.0, 1.0], [0, 5], gene_names=["A", "B"])
 

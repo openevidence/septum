@@ -5,6 +5,8 @@ import math
 
 import numpy as np
 import pytest
+import pytest
+pytest.importorskip('scipy')
 import scipy.sparse as sp
 from scipy.integrate import quad
 from scipy.sparse.csgraph import maximum_flow
@@ -232,7 +234,7 @@ def test_fix_s4_large_nuclear_radius_scale_and_input_validation():
     with pytest.raises(ValueError):
         septum.locate_stain(X_BASE[:, 0], X_BASE[:, 1], GENE_BASE, np.array(["a"] * len(X_BASE)))
     with pytest.raises(ValueError):
-        septum.locate_stain(X_BASE[:, 0], X_BASE[:, 1], GENE_BASE, NUC_BASE, n_threads=0)
+        septum.locate_stain(X_BASE[:, 0], X_BASE[:, 1], GENE_BASE, NUC_BASE, n_threads=-1)
     # relabel_stain with radius <= 0 returns untouched copy
     rep0 = septum.relabel_stain(X_BASE[:, 0], X_BASE[:, 1], GIVEN_BASE, np.ones_like(X_BASE), 0.0)
     assert np.array_equal(rep0, GIVEN_BASE)

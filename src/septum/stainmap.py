@@ -18,12 +18,15 @@ import time
 from typing import Any
 
 import numpy as np
+
+def _c_aligned(a, dtype=None):
+    return np.require(a, dtype=dtype, requirements=('C', 'A'))
+
 import scipy.sparse as sp
 from scipy.fft import irfft2, next_fast_len, rfft2
 from scipy.special import ndtri
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull, QhullError, cKDTree
-from scipy.special import ndtri
 
 from ._blas_guard import single_thread_blas
 
@@ -47,9 +50,9 @@ SLOTS = (GROUP // 2) ** 2  # 16 proposal slots per group
 ROOM = 2 * (REACH // SIDE) + 4  # 12 empty squares retained between disjoint tissue pieces
 STEP = float(np.log(2.638))  # 2D square-lattice self-avoiding border penalty per step (nats)
 BINS = 128  # quantile curve points stored per voting square
-SCORE = np.ascontiguousarray(ndtri(1.0 - (np.arange(S) + 0.5) / S), dtype=np.float64)
+SCORE = _c_aligned(ndtri(1.0 - (np.arange(S) + 0.5) / S), dtype=np.float64)
 RING = np.array([[p, q] for p in range(-2, 3) for q in range(-2, 3)], dtype=np.int64)
-SURFACE = np.ascontiguousarray(
+SURFACE = _c_aligned(
     np.linalg.pinv(
         np.c_[np.ones(25), RING, RING[:, 0] ** 2 / 2, RING[:, 0] * RING[:, 1], RING[:, 1] ** 2 / 2]
     ).T,
@@ -80,7 +83,7 @@ def _codes(v: np.ndarray) -> tuple[int, np.ndarray]:
 
 
 def _sorted(k: np.ndarray, m: int) -> tuple[np.ndarray, np.ndarray]:
-    return _require_core().stain_sorted(np.ascontiguousarray(k, dtype=np.int64), int(m))
+    return _require_core().stain_sorted(_c_aligned(k, dtype=np.int64), int(m))
 
 
 def _evidence(a: float, b: float) -> float:
@@ -88,25 +91,25 @@ def _evidence(a: float, b: float) -> float:
 
 
 def _beside(pairs: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
-    return _require_core().stain_beside(np.ascontiguousarray(pairs, dtype=np.int64), int(n))
+    return _require_core().stain_beside(_c_aligned(pairs, dtype=np.int64), int(n))
 
 
 def _flow(end: np.ndarray, cap: np.ndarray, near: np.ndarray, back: np.ndarray) -> np.ndarray:
     return _require_core().stain_flow(
-        np.ascontiguousarray(end, dtype=np.int64),
-        np.ascontiguousarray(cap, dtype=np.int64),
-        np.ascontiguousarray(near, dtype=np.int64),
-        np.ascontiguousarray(back, dtype=np.int64),
+        _c_aligned(end, dtype=np.int64),
+        _c_aligned(cap, dtype=np.int64),
+        _c_aligned(near, dtype=np.int64),
+        _c_aligned(back, dtype=np.int64),
     )
 
 
 def _cut(cost: np.ndarray, lab: np.ndarray, new: int, near: np.ndarray, back: np.ndarray) -> np.ndarray:
     return _require_core().stain_cut(
-        np.ascontiguousarray(cost, dtype=np.float64),
-        np.ascontiguousarray(lab, dtype=np.int64),
+        _c_aligned(cost, dtype=np.float64),
+        _c_aligned(lab, dtype=np.int64),
         int(new),
-        np.ascontiguousarray(near, dtype=np.int64),
-        np.ascontiguousarray(back, dtype=np.int64),
+        _c_aligned(near, dtype=np.int64),
+        _c_aligned(back, dtype=np.int64),
     )
 
 
@@ -208,11 +211,11 @@ def _blur(P: np.ndarray, s: float, workers: int) -> np.ndarray:
     core = _require_core()
     x = np.arange(int(4 * s + 0.5) + 1)
     w = np.exp(-x * x / (2.0 * s * s))
-    w = np.ascontiguousarray(w / (2.0 * w.sum() - 1.0), dtype=np.float32)
-    P32 = np.ascontiguousarray(P, dtype=np.float32)
+    w = _c_aligned(w / (2.0 * w.sum() - 1.0), dtype=np.float32)
+    P32 = _c_aligned(P, dtype=np.float32)
     t1 = core.stain_taps(P32, w, workers)
-    t2 = core.stain_taps(np.ascontiguousarray(t1.T, dtype=np.float32), w, workers)
-    return np.ascontiguousarray(t2.T, dtype=np.float32)
+    t2 = core.stain_taps(_c_aligned(t1.T, dtype=np.float32), w, workers)
+    return _c_aligned(t2.T, dtype=np.float32)
 
 
 def _count(at: np.ndarray, w: np.ndarray | None, shape: tuple[int, int]) -> np.ndarray:
@@ -242,7 +245,7 @@ def _whiten(F: np.ndarray, full: tuple[int, int], power: np.ndarray, workers: in
     at = np.arange(len(power))
     k = power > 0
     v = np.interp(at, at[k], power[k]) if k.any() else np.ones(len(power), dtype=np.float64)
-    divided = core.stain_divide(F, int(full[0]), int(full[1]), np.ascontiguousarray(v, dtype=np.float64), workers)
+    divided = core.stain_divide(F, int(full[0]), int(full[1]), _c_aligned(v, dtype=np.float64), workers)
     return irfft2(divided, full, workers=workers)
 
 
@@ -258,7 +261,7 @@ def _split(P: np.ndarray, before: int = 0) -> np.ndarray:
     h, w = (REACH + n - before + REACH + SIDE + (before - n) % EVERY for n in P.shape)
     o = np.zeros((h, w), np.float32)
     o[REACH - before : REACH - before + P.shape[0], REACH - before : REACH - before + P.shape[1]] = P
-    return np.ascontiguousarray(o.reshape(h // EVERY, EVERY, w // EVERY, EVERY).transpose(1, 3, 0, 2))
+    return _c_aligned(o.reshape(h // EVERY, EVERY, w // EVERY, EVERY).transpose(1, 3, 0, 2))
 
 
 def _patches(P: np.ndarray) -> np.ndarray:
@@ -285,7 +288,7 @@ def _every_gene(M: np.ndarray, ij: np.ndarray, g: np.ndarray, G: int, power: np.
     shape = M.shape
     full = tuple(next_fast_len(max(s, REACH) + REACH + 1, real=True) for s in shape)
     o, start = _sorted(g, G)
-    I, J = np.ascontiguousarray(ij[o, 0], dtype=np.int64), np.ascontiguousarray(ij[o, 1], dtype=np.int64)
+    I, J = _c_aligned(ij[o, 0], dtype=np.int64), _c_aligned(ij[o, 1], dtype=np.int64)
     N = np.diff(start)
     genes = np.flatnonzero(N > 1)
     if len(genes) == 0:
@@ -308,7 +311,7 @@ def _every_gene(M: np.ndarray, ij: np.ndarray, g: np.ndarray, G: int, power: np.
     n = _count(I * shape[1] + J, None, shape)
     see = _covered(n, workers)
     K, _ = _even(_whiten(F(M - M.mean()), full, power, workers)[: shape[0], : shape[1]], see, workers)
-    K_pad = np.ascontiguousarray(np.pad(K, REACH), dtype=np.float32)
+    K_pad = _c_aligned(np.pad(K, REACH), dtype=np.float32)
     T = core.stain_all_places(K_pad, I, J, start, REACH, workers)[::-1].reshape(WIDE, WIDE)
     m2, m4 = (
         np.roll(irfft2(np.conj(F(p)) * F(n), full, workers=workers), (REACH, REACH), (0, 1))[:WIDE, :WIDE]
@@ -548,15 +551,15 @@ def _first_places(t: _Tissue, size: int, facts: dict[str, Any], workers: int):
 def _preferences(t: _Tissue, K: np.ndarray, maps, lab: np.ndarray, heard: np.ndarray, share, workers: int) -> np.ndarray:
     core = _require_core()
     v = core.stain_under(
-        np.ascontiguousarray(K, dtype=np.float32),
-        np.ascontiguousarray(t.Y, dtype=np.float64),
-        np.ascontiguousarray(t.Z, dtype=np.float64),
-        np.ascontiguousarray(t.mid, dtype=np.float64),
+        _c_aligned(K, dtype=np.float32),
+        _c_aligned(t.Y, dtype=np.float64),
+        _c_aligned(t.Z, dtype=np.float64),
+        _c_aligned(t.mid, dtype=np.float64),
         float(t.half),
-        np.ascontiguousarray(maps, dtype=np.float64),
-        np.ascontiguousarray(lab, dtype=np.int64),
-        np.ascontiguousarray(t.square, dtype=np.int64),
-        np.ascontiguousarray(heard, dtype=bool),
+        _c_aligned(maps, dtype=np.float64),
+        _c_aligned(lab, dtype=np.int64),
+        _c_aligned(t.square, dtype=np.int64),
+        _c_aligned(heard, dtype=bool),
         workers,
     )
     r = np.array(share, dtype=np.float64)[lab] * heard
@@ -578,8 +581,8 @@ def _sharpest(t: _Tissue, K: np.ndarray, seen: np.ndarray, known: np.ndarray, ow
         ears = _heard(_blur(K[window], s, workers), seen[window], t.n[window], workers)
         r, _, _, _, _, o = core.stain_listen(
             *ears,
-            np.ascontiguousarray(I - corner[0], dtype=np.int64),
-            np.ascontiguousarray(J - corner[1], dtype=np.int64),
+            _c_aligned(I - corner[0], dtype=np.int64),
+            _c_aligned(J - corner[1], dtype=np.int64),
             *own[2:],
             first_k,
             member_k,
@@ -814,7 +817,7 @@ def locate_stain(
     gene,
     nucleus,
     field=None,
-    n_threads: int = 4,
+    n_threads: int = 0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Locate 2D nuclear-stain misregistration directly from transcripts and nuclear labels.
 
@@ -855,15 +858,14 @@ def _locate_stain_impl(
     gene,
     nucleus,
     field=None,
-    n_threads: int = 4,
+    n_threads: int = 0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     _require_core()
-    if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or int(n_threads) < 1:
-        raise ValueError("n_threads must be a positive integer")
-    workers = int(n_threads)
+    from . import resolve_threads
+    workers = resolve_threads(n_threads)
 
-    x_arr = np.asarray(x, dtype=np.float64).ravel()
-    y_arr = np.asarray(y, dtype=np.float64).ravel()
+    x_arr = _c_aligned(np.asarray(x, dtype=np.float64).ravel(), dtype=np.float64)
+    y_arr = _c_aligned(np.asarray(y, dtype=np.float64).ravel(), dtype=np.float64)
     gene_arr = np.asarray(gene).ravel()
     nuc_arr = np.asarray(nucleus).ravel()
     if not (len(x_arr) == len(y_arr) == len(gene_arr) == len(nuc_arr)):
@@ -978,7 +980,7 @@ def relabel_stain(
     labels,
     displacement,
     radius: float,
-    n_threads: int = 4,
+    n_threads: int = 0,
 ) -> np.ndarray:
     """Transfer recorded 2D nuclear labels along a recovered stain displacement field.
 
@@ -986,14 +988,13 @@ def relabel_stain(
     or stray outlier transcripts never allocate a dense extent grid.
     """
     core = _require_core()
-    if isinstance(n_threads, bool) or not isinstance(n_threads, (int, np.integer)) or int(n_threads) < 1:
-        raise ValueError("n_threads must be a positive integer")
-    workers = int(n_threads)
+    from . import resolve_threads
+    workers = resolve_threads(n_threads)
 
-    x_arr = np.asarray(x, dtype=np.float64).ravel()
-    y_arr = np.asarray(y, dtype=np.float64).ravel()
+    x_arr = _c_aligned(np.asarray(x, dtype=np.float64).ravel(), dtype=np.float64)
+    y_arr = _c_aligned(np.asarray(y, dtype=np.float64).ravel(), dtype=np.float64)
     lab_arr = np.asarray(labels).ravel()
-    u_arr = np.asarray(displacement, dtype=np.float64)
+    u_arr = _c_aligned(displacement, dtype=np.float64)
     if len(x_arr) != len(y_arr) or len(x_arr) != len(lab_arr):
         raise ValueError("x, y, and labels must be equally long")
     if u_arr.ndim != 2 or u_arr.shape != (len(x_arr), 2):
@@ -1009,8 +1010,8 @@ def relabel_stain(
     if len(t) == 0 or not (math.isfinite(rad) and rad > 0.0):
         return out
     X = np.c_[x_arr, y_arr]
-    X = np.ascontiguousarray(X - X.min(0), dtype=np.float64)
-    u_c = np.ascontiguousarray(u_arr, dtype=np.float64)
+    X = _c_aligned(X - X.min(0), dtype=np.float64)
+    u_c = _c_aligned(u_arr, dtype=np.float64)
     name = _codes(lab_arr)[1]
     j = core.stain_nearest_alike_sparse(X, u_c, t, name, rad, workers)
     out[t] = np.where(j >= 0, lab_arr[j], 0)

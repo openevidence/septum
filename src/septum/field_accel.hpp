@@ -1713,9 +1713,80 @@ inline py::tuple hill_genes(Buf<i32> gene, Buf<i32> hill, Buf<bool> inner, Buf<d
 }
 
 
-// --- Mean of some values over the k nearest points of a place, its own left out ---
+// --- The points nearest to a point, its own left out ---
 // The points lie in bins of about four.  Rings of bins are read until none beyond them can be nearer.  Ties go to the lower
-// index.  Without any other point, the value of the place itself is given.
+// index.
+struct Nearby {
+    using Hit = std::pair<double, i64>;
+    const double* p;
+    i64 m = 0, nx = 1, ny = 1;
+    double x0 = std::numeric_limits<double>::infinity(), y0 = x0, side = 1.0;
+    std::vector<i64> start, of;
+    i64 bin(double x, double lo, i64 size) const {
+        if (size <= 1 || !(x > lo)) return 0;
+        const double t = std::floor((x - lo) / side);
+        return t >= static_cast<double>(size - 1) ? (size - 1) : static_cast<i64>(t);
+    }
+    Nearby(const double* at, const bool* on, i64 all) : p(at) {
+        double x1 = -x0, y1 = -x0;
+        for (i64 i = 0; i < all; ++i) if (on[i]) {
+            ++m;
+            x0 = std::min(x0, p[i * 3]); x1 = std::max(x1, p[i * 3]);
+            y0 = std::min(y0, p[i * 3 + 1]); y1 = std::max(y1, p[i * 3 + 1]);
+        }
+        const double wide = m ? x1 - x0 : 0.0, tall = m ? y1 - y0 : 0.0, some = 4.0 / std::max<double>(static_cast<double>(m), 1.0);
+        side = std::max(std::sqrt(wide * tall * some), std::max(wide, tall) * some);
+        if (!(side > 0.0) || !std::isfinite(side)) side = 1.0;
+        nx = static_cast<i64>(wide / side) + 1;
+        ny = static_cast<i64>(tall / side) + 1;
+        start.assign(static_cast<size_t>(nx * ny) + 1, 0);
+        of.resize(static_cast<size_t>(m));
+        const auto cell = [&](i64 i) { return static_cast<size_t>(bin(p[i * 3], x0, nx) * ny + bin(p[i * 3 + 1], y0, ny)); };
+        for (i64 i = 0; i < all; ++i) if (on[i]) ++start[cell(i) + 1];
+        std::partial_sum(start.begin(), start.end(), start.begin());
+        std::vector<i64> next(start.begin(), start.end() - 1);
+        for (i64 i = 0; i < all; ++i) if (on[i]) of[static_cast<size_t>(next[cell(i)]++)] = i;
+    }
+    // Fills `best` with the k nearest, from near to far, and returns how many there are.
+    i32 find(i64 self, i32 k, Hit* best) const {
+        const double x = p[self * 3], y = p[self * 3 + 1], z = p[self * 3 + 2];
+        const i64 bx = m > 0 ? bin(x, x0, nx) : 0, by = m > 0 ? bin(y, y0, ny) : 0;
+        i32 have = 0;
+        const auto read = [&](i64 cx, i64 cy) {
+            const size_t c = static_cast<size_t>(cx * ny + cy);
+            for (i64 s = start[c]; s < start[c + 1]; ++s) {
+                const i64 j = of[static_cast<size_t>(s)];
+                if (j == self) continue;
+                const double dx = p[j * 3] - x, dy = p[j * 3 + 1] - y, dz = p[j * 3 + 2] - z;
+                const Hit got{dx * dx + dy * dy + dz * dz, j};
+                if (have == k && !(got < best[k - 1])) continue;
+                i32 t = have < k ? have++ : k - 1;
+                for (; t > 0 && got < best[t - 1]; --t) best[t] = best[t - 1];
+                best[t] = got;
+            }
+        };
+        for (i64 r = 0; m > 0; ++r) {
+            const i64 xa = bx - r, xb = bx + r, ya = by - r, yb = by + r;
+            for (i64 cx = std::max<i64>(xa, 0); cx <= std::min(xb, nx - 1); ++cx) {
+                if (cx == xa || cx == xb) {
+                    for (i64 cy = std::max<i64>(ya, 0); cy <= std::min(yb, ny - 1); ++cy) read(cx, cy);
+                } else {
+                    if (ya >= 0) read(cx, ya);
+                    if (yb < ny) read(cx, yb);
+                }
+            }
+            double room = std::numeric_limits<double>::infinity();
+            if (xa > 0) room = std::min(room, x - (x0 + static_cast<double>(xa) * side));
+            if (xb < nx - 1) room = std::min(room, x0 + static_cast<double>(xb + 1) * side - x);
+            if (ya > 0) room = std::min(room, y - (y0 + static_cast<double>(ya) * side));
+            if (yb < ny - 1) room = std::min(room, y0 + static_cast<double>(yb + 1) * side - y);
+            if (std::isinf(room) || (have == k && room > 0.0 && room * room * (1.0 - 1e-9) > best[k - 1].first)) break;
+        }
+        return have;
+    }
+};
+
+// Mean of some values over the k nearest points.  Without any other point, the value of the place itself is given.
 inline py::array_t<double> near_mean(
     Buf<double> at, Buf<double> value, Buf<bool> point, Buf<i64> ask, i32 k, int nt
 ) {
@@ -1724,84 +1795,160 @@ inline py::array_t<double> near_mean(
         throw std::invalid_argument("invalid near_mean support");
     }
     const i64 all = at.shape(0), q = value.shape(1), n = ask.size();
-    const double* p = at.data();
     const double* v = value.data();
     const i64* a = ask.data();
-    const bool* on = point.data();
     for (i64 i = 0; i < n; ++i) if (a[i] < 0 || a[i] >= all) throw std::invalid_argument("near_mean query out of range");
-    i64 m = 0;
-    double x0 = std::numeric_limits<double>::infinity(), y0 = x0, x1 = -x0, y1 = -x0;
-    for (i64 i = 0; i < all; ++i) if (on[i]) {
-        ++m;
-        x0 = std::min(x0, p[i * 3]); x1 = std::max(x1, p[i * 3]);
-        y0 = std::min(y0, p[i * 3 + 1]); y1 = std::max(y1, p[i * 3 + 1]);
-    }
-    const double wide = m ? x1 - x0 : 0.0, tall = m ? y1 - y0 : 0.0, some = 4.0 / std::max<double>(static_cast<double>(m), 1.0);
-    double side = std::max(std::sqrt(wide * tall * some), std::max(wide, tall) * some);
-    if (!(side > 0.0) || !std::isfinite(side)) side = 1.0;
-    const i64 nx = static_cast<i64>(wide / side) + 1, ny = static_cast<i64>(tall / side) + 1;
-    const auto bin = [&](double x, double lo, i64 size) -> i64 {
-        if (size <= 1 || !(x > lo)) return 0;
-        const double t = std::floor((x - lo) / side);
-        return t >= static_cast<double>(size - 1) ? (size - 1) : static_cast<i64>(t);
-    };
-    std::vector<i64> start(static_cast<size_t>(nx * ny) + 1, 0), of(static_cast<size_t>(m));
-    for (i64 i = 0; i < all; ++i) if (on[i]) ++start[static_cast<size_t>(bin(p[i * 3], x0, nx) * ny + bin(p[i * 3 + 1], y0, ny)) + 1];
-    std::partial_sum(start.begin(), start.end(), start.begin());
-    {
-        std::vector<i64> next(start.begin(), start.end() - 1);
-        for (i64 i = 0; i < all; ++i) if (on[i]) of[static_cast<size_t>(next[static_cast<size_t>(bin(p[i * 3], x0, nx) * ny + bin(p[i * 3 + 1], y0, ny))]++)] = i;
-    }
+    const Nearby search(at.data(), point.data(), all);
     py::array_t<double> out({n, q});
     double* o = out.mutable_data();
     {
         py::gil_scoped_release nogil;
         septum_mt::slices(nt, 0, n, [&](int64_t from, int64_t to) {
-            std::vector<std::pair<double, i64>> best(static_cast<size_t>(k));
+            std::vector<Nearby::Hit> best(static_cast<size_t>(k));
             for (i64 i = from; i < to; ++i) {
-                const i64 self = a[i];
-                const double x = p[self * 3], y = p[self * 3 + 1], z = p[self * 3 + 2];
-                const i64 bx = m > 0 ? bin(x, x0, nx) : 0, by = m > 0 ? bin(y, y0, ny) : 0;
-                i32 have = 0;
-                const auto read = [&](i64 cx, i64 cy) {
-                    const size_t c = static_cast<size_t>(cx * ny + cy);
-                    for (i64 s = start[c]; s < start[c + 1]; ++s) {
-                        const i64 j = of[static_cast<size_t>(s)];
-                        if (j == self) continue;
-                        const double dx = p[j * 3] - x, dy = p[j * 3 + 1] - y, dz = p[j * 3 + 2] - z;
-                        const std::pair<double, i64> got{dx * dx + dy * dy + dz * dz, j};
-                        if (have == k && !(got < best[static_cast<size_t>(k) - 1])) continue;
-                        i32 t = have < k ? have++ : k - 1;
-                        for (; t > 0 && got < best[static_cast<size_t>(t) - 1]; --t) best[static_cast<size_t>(t)] = best[static_cast<size_t>(t) - 1];
-                        best[static_cast<size_t>(t)] = got;
-                    }
-                };
-                for (i64 r = 0; m > 0; ++r) {
-                    const i64 xa = bx - r, xb = bx + r, ya = by - r, yb = by + r;
-                    for (i64 cx = std::max<i64>(xa, 0); cx <= std::min(xb, nx - 1); ++cx) {
-                        if (cx == xa || cx == xb) {
-                            for (i64 cy = std::max<i64>(ya, 0); cy <= std::min(yb, ny - 1); ++cy) read(cx, cy);
-                        } else {
-                            if (ya >= 0) read(cx, ya);
-                            if (yb < ny) read(cx, yb);
-                        }
-                    }
-                    double room = std::numeric_limits<double>::infinity();
-                    if (xa > 0) room = std::min(room, x - (x0 + static_cast<double>(xa) * side));
-                    if (xb < nx - 1) room = std::min(room, x0 + static_cast<double>(xb + 1) * side - x);
-                    if (ya > 0) room = std::min(room, y - (y0 + static_cast<double>(ya) * side));
-                    if (yb < ny - 1) room = std::min(room, y0 + static_cast<double>(yb + 1) * side - y);
-                    if (std::isinf(room) || (have == k && room > 0.0 && room * room * (1.0 - 1e-9) > best[static_cast<size_t>(k) - 1].first)) break;
-                }
+                const i32 have = search.find(a[i], k, best.data());
                 for (i64 d = 0; d < q; ++d) {
                     double sum = 0.0;
                     for (i32 s = 0; s < have; ++s) sum += v[best[static_cast<size_t>(s)].second * q + d];
-                    o[i * q + d] = have ? sum / have : v[self * q + d];
+                    o[i * q + d] = have ? sum / have : v[a[i] * q + d];
                 }
             }
         });
     }
     return out;
+}
+
+// Which are the k nearest?  From near to far, and -1 where there are fewer or where the place itself is none of the points.
+inline py::array_t<i32> near_points(Buf<double> at, Buf<bool> point, i32 k, int nt) {
+    if (at.ndim() != 2 || point.ndim() != 1 || at.shape(1) != 3 || at.shape(0) != point.shape(0) ||
+        at.shape(0) > std::numeric_limits<i32>::max() || k < 1 || nt < 1) {
+        throw std::invalid_argument("invalid near_points support");
+    }
+    const i64 all = at.shape(0);
+    const bool* on = point.data();
+    const Nearby search(at.data(), on, all);
+    py::array_t<i32> out({all, static_cast<i64>(k)});
+    i32* o = out.mutable_data();
+    {
+        py::gil_scoped_release nogil;
+        septum_mt::slices(nt, 0, all, [&](int64_t from, int64_t to) {
+            std::vector<Nearby::Hit> best(static_cast<size_t>(k));
+            for (i64 i = from; i < to; ++i) {
+                const i32 have = on[i] ? search.find(i, k, best.data()) : 0;
+                for (i32 s = 0; s < k; ++s) o[i * k + s] = s < have ? static_cast<i32>(best[static_cast<size_t>(s)].second) : -1;
+            }
+        });
+    }
+    return out;
+}
+
+
+// --- How far do genes confirm that RNA low on a hill is not its cell's? ---
+// `low` tells for every molecule how much of the density around it is suspected to be foreign, in steps of `grain`.  A molecule
+// is alike the core of its hill where the core holds its gene more often than the cores around do.  It is held against the core
+// on the opposite side only, so that RNA in clumps does not vouch for itself.  What is suspected shares nothing with the core;
+// what is the cell's shares as much as the core's own.  `mark` holds the side (two bits) and whether a molecule is the core's.
+// Returns for every hill in `ask` what is missing in likeness, and what would be missing were all suspicions right; and the
+// mass of these hills at every step of suspicion.  All molecules of these hills and of the hills around them must be there.
+inline py::tuple foreign_rna(Buf<i32> gene, Buf<i32> hill, Buf<u8> mark, Buf<i32> low, Buf<double> mass, Buf<i32> near,
+                             Buf<i64> ask, Buf<double> held, i64 grain, double unit, int nt) {
+    const i64 n = gene.size(), G = held.size(), m = ask.size();
+    if (gene.ndim() != 1 || hill.size() != n || mark.size() != n || low.size() != n || (mass.size() != 0 && mass.size() != n) ||
+        near.ndim() != 2 || held.ndim() != 1 || ask.ndim() != 1 || n > std::numeric_limits<i32>::max() || grain < 1 || !(unit > 0.0) || nt < 1) {
+        throw std::invalid_argument("invalid foreign_rna support");
+    }
+    const i32 *gp = gene.data(), *hp = hill.data(), *lp = low.data(), *np = near.data();
+    const u8* kp = mark.data();
+    const double *wp = mass.size() ? mass.data() : nullptr, *held_ = held.data();
+    const i64 *a = ask.data(), nh = near.shape(0), around = near.shape(1);
+    double all = 0.0;
+    for (i64 g = 0; g < G; ++g) all += held_[g];
+    for (i64 j = 0; j < m; ++j) if (a[j] < 0 || a[j] >= nh) throw std::invalid_argument("hill out of range in foreign_rna");
+    for (i64 i = 0; i < nh * around; ++i) if (np[i] >= nh) throw std::invalid_argument("neighbour out of range in foreign_rna");
+    // The molecules hill by hill, those of the core first.
+    std::vector<i64> first(static_cast<size_t>(2 * nh) + 1, 0);
+    for (i64 i = 0; i < n; ++i) {
+        if (hp[i] < 0) continue;
+        if (hp[i] >= nh || gp[i] < 0 || gp[i] >= G || kp[i] > 7 || lp[i] < 0 || lp[i] > grain) throw std::invalid_argument("molecule out of range in foreign_rna");
+        ++first[static_cast<size_t>(2 * static_cast<i64>(hp[i]) + (kp[i] < 4)) + 1];
+    }
+    std::partial_sum(first.begin(), first.end(), first.begin());
+    std::unique_ptr<i32[]> at(new i32[static_cast<size_t>(std::max<i64>(first.back(), 1))]);
+    {
+        std::vector<i64> next(first.begin(), first.end() - 1);
+        for (i64 i = 0; i < n; ++i) if (hp[i] >= 0) at[static_cast<size_t>(next[static_cast<size_t>(2 * static_cast<i64>(hp[i]) + (kp[i] < 4))]++)] = static_cast<i32>(i);
+    }
+    py::array_t<double> missing(static_cast<py::ssize_t>(m)), most(static_cast<py::ssize_t>(m)), steps(static_cast<py::ssize_t>(grain + 1));
+    double *out = missing.mutable_data(), *top = most.mutable_data(), *sp = steps.mutable_data();
+    std::vector<i64> held_at(static_cast<size_t>(grain) + 1, 0);
+    {
+        py::gil_scoped_release go;
+        constexpr i64 span = 64;
+        std::mutex lock;
+        septum_mt::dynamic_pool(nt, (m + span - 1) / span, [&](std::atomic<i64>& cursor) {
+            __extension__ using wide = __int128;
+            struct Sum { std::array<i64, 4> core{}, low{}; i64 beside = 0; bool has = false; };
+            std::vector<Sum> of(static_cast<size_t>(G));
+            std::vector<i64> here(static_cast<size_t>(grain) + 1, 0);
+            std::vector<i32> seen;
+            const auto units = [&](i64 i) { return wp ? static_cast<i64>(std::nearbyint(wp[i] * unit)) : i64{1}; };
+            for (i64 b; (b = cursor.fetch_add(1) * span) < m;) {
+                for (i64 j = b; j < std::min(m, b + span); ++j) {
+                    const size_t h = static_cast<size_t>(2 * a[j]);
+                    std::array<i64, 4> core{};
+                    std::array<wide, 4> square{};
+                    seen.clear();
+                    for (i64 s = first[h]; s < first[h + 2]; ++s) {
+                        const i64 i = at[static_cast<size_t>(s)], u = units(i), v = lp[i];
+                        const size_t side = kp[i] & 3;
+                        Sum& q = of[static_cast<size_t>(gp[i])];
+                        if (!q.has) {
+                            q = Sum{};
+                            q.has = true;
+                            seen.push_back(gp[i]);
+                        }
+                        if (s < first[h + 1]) { q.core[side] += u; core[side] += u; }
+                        q.low[side] += u * v;
+                        here[static_cast<size_t>(v)] += u;
+                        square[side] += static_cast<wide>(u) * v * v;
+                    }
+                    i64 beside = 0;
+                    for (i64 k = 0; k < around; ++k) {
+                        const i64 o = np[a[j] * around + k];
+                        if (o < 0) break;
+                        for (i64 s = first[static_cast<size_t>(2 * o)]; s < first[static_cast<size_t>(2 * o) + 1]; ++s) {
+                            const i64 i = at[static_cast<size_t>(s)], u = units(i);
+                            beside += u;
+                            if (of[static_cast<size_t>(gp[i])].has) of[static_cast<size_t>(gp[i])].beside += u;
+                        }
+                    }
+                    std::sort(seen.begin(), seen.end());
+                    double alike = 0.0, found = 0.0, own = 0.0, in = 0.0, squares = 0.0;
+                    for (size_t side = 0; side < 4; ++side) if (core[3 - side] > 0) squares += static_cast<double>(square[side]);
+                    for (const i32 g : seen) {
+                        Sum& q = of[static_cast<size_t>(g)];
+                        const double usual = beside > 0 ? static_cast<double>(q.beside) / static_cast<double>(beside) : 0.0, rare = std::sqrt(all / held_[g]);
+                        for (size_t side = 0; side < 4; ++side) {
+                            if (core[3 - side] <= 0) continue;
+                            const double like = (static_cast<double>(q.core[3 - side]) / static_cast<double>(core[3 - side]) - usual) * rare;
+                            alike += static_cast<double>(q.core[side]) * like;
+                            own += static_cast<double>(q.core[side]);
+                            found += static_cast<double>(q.low[side]) * like;
+                            in += static_cast<double>(q.low[side]);
+                        }
+                        q.has = false;
+                    }
+                    const double like = own > 0.0 && beside > 0 ? alike / own : 0.0, step = static_cast<double>(grain) * unit;
+                    out[j] = own > 0.0 && beside > 0 ? (like * in - found) / step : 0.0;
+                    top[j] = like * squares / (step * static_cast<double>(grain));
+                }
+            }
+            const std::lock_guard<std::mutex> hold(lock);
+            for (size_t v = 0; v < here.size(); ++v) held_at[v] += here[v];
+        });
+    }
+    for (i64 v = 0; v <= grain; ++v) sp[v] = static_cast<double>(held_at[static_cast<size_t>(v)]) / unit;
+    return py::make_tuple(missing, most, steps);
 }
 
 

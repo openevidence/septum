@@ -12,12 +12,27 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 namespace septum_mt {
 
+inline unsigned available_hardware_threads() noexcept {
+#ifdef __linux__
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    if (::sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+        const int n = CPU_COUNT(&cpuset);
+        if (n > 0) return static_cast<unsigned>(n);
+    }
+#endif
+    return std::thread::hardware_concurrency();
+}
+
 inline int effective_threads(int requested, int64_t items) noexcept {
     if (items <= 1 || requested <= 1) return 1;
-    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned hw = available_hardware_threads();
     int64_t nt = std::min<int64_t>(requested, items);
     if (hw != 0) nt = std::min<int64_t>(nt, static_cast<int64_t>(hw));
     return static_cast<int>(std::max<int64_t>(nt, 1));
@@ -130,7 +145,7 @@ class Team {
 
 public:
     explicit Team(int workers) {
-        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned hw = available_hardware_threads();
         nt = std::min(std::max(workers, 1), hw > 0 ? static_cast<int>(hw) : std::max(workers, 1));
         errors.resize(static_cast<size_t>(nt));
         group.reserve(static_cast<size_t>(nt - 1));

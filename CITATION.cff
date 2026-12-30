@@ -1,12 +1,11 @@
 cff-version: 1.2.0
-message: "If you use SEPTUM in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
-title: "SEPTUM: Zero-tuning spatial transcript-to-cell segmentation"
+title: "SEPTUM: Zero-Tuning Spatial Transcriptomics Cell Segmentation"
+message: "If you use SEPTUM, please cite it using the metadata below."
 type: software
-version: "0.24.0"
-date-released: "2026-12-27"
+version: "0.27.0"
+date-released: "2026-12-29"
 license: Apache-2.0
 repository-code: "https://github.com/openevidence/septum"
-url: "https://github.com/openevidence/septum"
 authors:
   - family-names: Tarashansky
     given-names: Alexander
@@ -15,11 +14,3 @@ authors:
 contact:
   - name: OpenEvidence
     website: "https://www.openevidence.com"
-keywords:
-  - spatial transcriptomics
-  - cell segmentation
-  - Xenium
-  - CosMx
-  - MERFISH
-  - Visium HD
-  - empirical Bayes

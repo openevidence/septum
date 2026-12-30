@@ -474,6 +474,241 @@ static py::tuple distinct(In<i64> at_) {
     return py::make_tuple(u_, rank_);
 }
 
+
+namespace hulls {
+
+struct Pt2 { double x, y; };
+
+static inline double cross2(const Pt2& o, const Pt2& a, const Pt2& b) noexcept {
+    return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+static inline void build_one_ring(
+    const double* sx, const double* sy, int64_t s, int64_t e, double fallback_r,
+    std::vector<Pt2>& scratch, std::vector<Pt2>& ring, double& out_area, double& out_cx, double& out_cy
+) {
+    const int64_t n = e - s;
+    double sum_x = 0.0, sum_y = 0.0;
+    double min_x = sx[s], max_x = sx[s], min_y = sy[s], max_y = sy[s];
+    scratch.resize(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        const double x = sx[s + i], y = sy[s + i];
+        sum_x += x; sum_y += y;
+        if (x < min_x) min_x = x;
+        if (x > max_x) max_x = x;
+        if (y < min_y) min_y = y;
+        if (y > max_y) max_y = y;
+        scratch[static_cast<size_t>(i)] = {x, y};
+    }
+    out_cx = sum_x / static_cast<double>(n);
+    out_cy = sum_y / static_cast<double>(n);
+
+    std::sort(scratch.begin(), scratch.end(), [](const Pt2& a, const Pt2& b) noexcept {
+        return a.x < b.x || (a.x == b.x && a.y < b.y);
+    });
+    auto end_u = std::unique(scratch.begin(), scratch.end(), [](const Pt2& a, const Pt2& b) noexcept {
+        return a.x == b.x && a.y == b.y;
+    });
+    scratch.erase(end_u, scratch.end());
+
+    ring.clear();
+    double area = 0.0;
+    if (scratch.size() >= 3) {
+        const size_t m = scratch.size();
+        ring.reserve(m + 2);
+        // Lower hull (CCW)
+        for (size_t i = 0; i < m; ++i) {
+            while (ring.size() >= 2 && cross2(ring[ring.size() - 2], ring.back(), scratch[i]) <= 0.0) {
+                ring.pop_back();
+            }
+            ring.push_back(scratch[i]);
+        }
+        // Upper hull (CCW)
+        const size_t t = ring.size() + 1;
+        for (size_t i = m - 1; i > 0; --i) {
+            const Pt2& p = scratch[i - 1];
+            while (ring.size() >= t && cross2(ring[ring.size() - 2], ring.back(), p) <= 0.0) {
+                ring.pop_back();
+            }
+            ring.push_back(p);
+        }
+        if (ring.size() >= 4) {
+            double a2 = 0.0;
+            for (size_t i = 0; i + 1 < ring.size(); ++i) {
+                a2 += ring[i].x * ring[i + 1].y - ring[i + 1].x * ring[i].y;
+            }
+            area = 0.5 * a2;
+        }
+    }
+    if (area <= 1e-12 || ring.size() < 4) {
+        // Fallback: guaranteed valid, closed, CCW 12-gon single Polygon for 1-pt / 2-pt / collinear cells!
+        ring.clear();
+        const double span = 0.5 * std::hypot(max_x - min_x, max_y - min_y);
+        const double rad = std::max(std::max(fallback_r, span), 0.25);
+        constexpr int NV = 12;
+        constexpr double TWO_PI = 6.283185307179586476925286766559;
+        ring.reserve(NV + 1);
+        for (int k = 0; k < NV; ++k) {
+            const double ang = TWO_PI * static_cast<double>(k) / static_cast<double>(NV);
+            ring.push_back({out_cx + rad * std::cos(ang), out_cy + rad * std::sin(ang)});
+        }
+        ring.push_back(ring.front());
+        double a2 = 0.0;
+        for (size_t i = 0; i + 1 < ring.size(); ++i) {
+            a2 += ring[i].x * ring[i + 1].y - ring[i + 1].x * ring[i].y;
+        }
+        area = 0.5 * a2;
+    }
+    out_area = area;
+}
+
+static void validate_hull_spans(
+    const In<double>& sx_in, const In<double>& sy_in,
+    const In<i64>& starts_in, const In<i64>& ends_in
+) {
+    if (sx_in.ndim() != 1 || sy_in.ndim() != 1 || sx_in.size() != sy_in.size()) {
+        throw py::value_error("sx and sy must be 1D arrays of equal length");
+    }
+    if (starts_in.ndim() != 1 || ends_in.ndim() != 1 || starts_in.size() != ends_in.size()) {
+        throw py::value_error("starts and ends must be 1D arrays of equal length");
+    }
+    const int64_t n_pts = static_cast<int64_t>(sx_in.size());
+    const int64_t nc = static_cast<int64_t>(starts_in.size());
+    const i64* starts = starts_in.data();
+    const i64* ends = ends_in.data();
+    for (int64_t k = 0; k < nc; ++k) {
+        if (starts[k] < 0 || ends[k] <= starts[k] || ends[k] > n_pts) {
+            throw py::value_error("cell span [starts[k], ends[k]) out of bounds");
+        }
+    }
+}
+
+static py::tuple cell_hulls(
+    In<double> sx_in, In<double> sy_in, In<i64> starts_in, In<i64> ends_in,
+    double fallback_r, int threads
+) {
+    validate_hull_spans(sx_in, sy_in, starts_in, ends_in);
+    const double* sx = sx_in.data();
+    const double* sy = sy_in.data();
+    const i64* starts = starts_in.data();
+    const i64* ends = ends_in.data();
+    const int64_t nc = static_cast<int64_t>(starts_in.size());
+    py::array_t<i64> offsets_arr(nc + 1);
+    py::array_t<double> areas_arr(nc), cx_arr(nc), cy_arr(nc);
+    i64* offsets = offsets_arr.mutable_data();
+    double* areas = areas_arr.mutable_data();
+    double* cxs = cx_arr.mutable_data();
+    double* cys = cy_arr.mutable_data();
+
+    std::vector<std::vector<Pt2>> rings(static_cast<size_t>(nc));
+    {
+        py::gil_scoped_release nogil;
+        septum_mt::slices(threads, 0, nc, [&](int64_t lo, int64_t hi) {
+            std::vector<Pt2> scratch;
+            for (int64_t k = lo; k < hi; ++k) {
+                build_one_ring(sx, sy, starts[k], ends[k], fallback_r, scratch, rings[static_cast<size_t>(k)], areas[k], cxs[k], cys[k]);
+            }
+        });
+    }
+    int64_t total_v = 0;
+    offsets[0] = 0;
+    for (int64_t k = 0; k < nc; ++k) {
+        total_v += static_cast<int64_t>(rings[static_cast<size_t>(k)].size());
+        offsets[k + 1] = total_v;
+    }
+    py::array_t<double> vx_arr(total_v), vy_arr(total_v);
+    double* vx = vx_arr.mutable_data();
+    double* vy = vy_arr.mutable_data();
+    {
+        py::gil_scoped_release nogil;
+        septum_mt::slices(threads, 0, nc, [&](int64_t lo, int64_t hi) {
+            for (int64_t k = lo; k < hi; ++k) {
+                const auto& r = rings[static_cast<size_t>(k)];
+                int64_t pos = offsets[k];
+                for (size_t i = 0; i < r.size(); ++i) {
+                    vx[pos + static_cast<int64_t>(i)] = r[i].x;
+                    vy[pos + static_cast<int64_t>(i)] = r[i].y;
+                }
+            }
+        });
+    }
+    return py::make_tuple(offsets_arr, vx_arr, vy_arr, areas_arr, cx_arr, cy_arr);
+}
+
+static py::bytes geojson_bytes(
+    In<double> sx_in, In<double> sy_in, In<i64> starts_in, In<i64> ends_in,
+    In<i64> cell_ids_in, double fallback_r, int threads
+) {
+    validate_hull_spans(sx_in, sy_in, starts_in, ends_in);
+    if (cell_ids_in.ndim() != 1 || cell_ids_in.size() != starts_in.size()) {
+        throw py::value_error("cell_ids must be a 1D array matching starts length");
+    }
+    const double* sx = sx_in.data();
+    const double* sy = sy_in.data();
+    const i64* starts = starts_in.data();
+    const i64* ends = ends_in.data();
+    const i64* cids = cell_ids_in.data();
+    const int64_t nc = static_cast<int64_t>(starts_in.size());
+    if (nc == 0) {
+        return py::bytes("{\"type\":\"FeatureCollection\",\"features\":[]}\n");
+    }
+    const int nt = septum_mt::effective_threads(threads, nc);
+    std::vector<std::string> chunks(static_cast<size_t>(nt));
+    {
+        py::gil_scoped_release nogil;
+        const int64_t width = nc / nt;
+        const int64_t tail = nc % nt;
+        septum_mt::slices(nt, 0, nt, [&](int64_t t_lo, int64_t t_hi) {
+            std::vector<Pt2> scratch, ring;
+            char num[256];
+            auto append_checked = [&](std::string& out, int len) {
+                if (len <= 0 || static_cast<size_t>(len) >= sizeof(num)) {
+                    throw std::runtime_error("GeoJSON numeric formatting buffer overflow");
+                }
+                out.append(num, static_cast<size_t>(len));
+            };
+            for (int64_t t = t_lo; t < t_hi; ++t) {
+                const int64_t lo = t * width + std::min(t, tail);
+                const int64_t hi = lo + width + (t < tail ? 1 : 0);
+                std::string& out = chunks[static_cast<size_t>(t)];
+                out.reserve(static_cast<size_t>((hi - lo) * 320));
+                for (int64_t k = lo; k < hi; ++k) {
+                    double area = 0.0, cx = 0.0, cy = 0.0;
+                    build_one_ring(sx, sy, starts[k], ends[k], fallback_r, scratch, ring, area, cx, cy);
+                    if (k > 0) out.push_back(',');
+                    const long long cid = static_cast<long long>(cids[k]);
+                    const long long ntx = static_cast<long long>(ends[k] - starts[k]);
+                    append_checked(out, std::snprintf(
+                        num, sizeof(num),
+                        "{\"type\":\"Feature\",\"id\":%lld,\"properties\":{\"cell_id\":%lld,\"cell\":%lld,\"n_transcripts\":%lld,",
+                        cid, cid, cid, ntx
+                    ));
+                    append_checked(out, std::snprintf(
+                        num, sizeof(num),
+                        "\"area\":%.6g,\"x_centroid\":%.6g,\"y_centroid\":%.6g},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[",
+                        area, cx, cy
+                    ));
+                    for (size_t i = 0; i < ring.size(); ++i) {
+                        if (i > 0) out.push_back(',');
+                        append_checked(out, std::snprintf(num, sizeof(num), "[%.6g,%.6g]", ring[i].x, ring[i].y));
+                    }
+                    out.append("]]}}");
+                }
+            }
+        });
+    }
+    size_t total = 44;
+    for (const auto& s : chunks) total += s.size();
+    std::string final_s;
+    final_s.reserve(total);
+    final_s.append("{\"type\":\"FeatureCollection\",\"features\":[");
+    for (const auto& s : chunks) final_s.append(s);
+    final_s.append("]}\n");
+    return py::bytes(final_s);
+}
+
+} // namespace hulls
+
 PYBIND11_MODULE(_core, m) {
     m.doc() = "SEPTUM v0.15.0 hardened C++20 spatial field kernels.";
     auto nc = [](const char* s) { return py::arg(s).noconvert(); };
@@ -594,6 +829,9 @@ PYBIND11_MODULE(_core, m) {
     m.def("nuclear_bridge_half", &accel::nuclear_bridge_half, nc("cx"), nc("cy"), nc("cz"), nc("rms"), py::arg("threads"));
     m.def("hill_genes", &accel::hill_genes, nc("gene"), nc("hill"), nc("inner"), nc("mass"), py::arg("nh"), py::arg("threads"));
     m.def("near_mean", &accel::near_mean, nc("at"), nc("value"), nc("point"), nc("ask"), py::arg("k"), py::arg("threads"));
+    m.def("near_points", &accel::near_points, nc("at"), nc("point"), py::arg("k"), py::arg("threads"));
+    m.def("foreign_rna", &accel::foreign_rna, nc("gene"), nc("hill"), nc("mark"), nc("low"), nc("mass"), nc("near"), nc("ask"), nc("held"),
+          py::arg("grain"), py::arg("unit"), py::arg("threads"));
     m.def("trim_heap", &accel::trim_heap);
     m.def("label_2d", &accel::label_2d, nc("mask"));
     py::class_<volcut::Tape, volcut::Surface>(m, "VolumeTape", py::module_local())
@@ -625,4 +863,6 @@ PYBIND11_MODULE(_core, m) {
           nc("k"), nc("kz"), py::arg("step"), py::arg("rad"), py::arg("tile"), py::arg("threads"),
           py::arg("pool"), py::arg("projected"), py::arg("gone") = py::tuple());
     m.def("distinct", &distinct, nc("at"));
+    m.def("cell_hulls", &hulls::cell_hulls, nc("sx"), nc("sy"), nc("starts"), nc("ends"), py::arg("fallback_r"), py::arg("threads"));
+    m.def("geojson_bytes", &hulls::geojson_bytes, nc("sx"), nc("sy"), nc("starts"), nc("ends"), nc("cell_ids"), py::arg("fallback_r"), py::arg("threads"));
 }

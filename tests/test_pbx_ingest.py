@@ -631,3 +631,45 @@ def test_readonly_0555_installed_package_dir_runs_cleanly(tmp_path: Path):
             os.chmod(root, 0o755)
             for fn in files:
                 os.chmod(Path(root) / fn, 0o644)
+
+
+def test_pbx_embedding_only_cell_xy_without_spatial_raises_pbx_error(tmp_path: Path):
+    """Dissociated scRNA-seq .pbx files with only embedding cell/xy (no cell/spatial) must be rejected."""
+    import json, struct, zlib
+    import septum
+    from septum._pbx import HEADER, HEADER_LENGTH, PbxError, PbxReader, iter_pbx_chunks
+    from septum.cli import main as cli_main
+    from septum.io import load_pbx
+
+    p = _make_clustered_spatial_pbx(tmp_path / "src_spatial.pbx", dim=2)
+    with PbxReader(p) as r0:
+        directory = json.loads(json.dumps(r0.directory))
+    for blk in directory["blocks"]:
+        if blk["name"] == "cell/spatial":
+            blk["name"] = "cell/xy"
+            blk["arrays"][0]["name"] = "xy"
+    directory["meta"] = {"modality": "rna"}
+    data = bytearray(p.read_bytes())
+    h = list(struct.unpack_from(HEADER.format, data, 0))
+    new_dir_raw = json.dumps(directory).encode("utf-8")
+    co = zlib.compressobj(level=6, wbits=-15)
+    new_dir_packed = co.compress(new_dir_raw) + co.flush()
+    new_dir_off = len(data)
+    data.extend(new_dir_packed)
+    h[6], h[7], h[8], h[9] = new_dir_off, len(new_dir_packed), len(new_dir_raw), zlib.crc32(new_dir_packed) & 0xFFFFFFFF
+    body = struct.pack(HEADER.format, *h)[: HEADER_LENGTH - 4]
+    h[13] = zlib.crc32(body) & 0xFFFFFFFF
+    data[:HEADER_LENGTH] = struct.pack(HEADER.format, *h)
+    pbx_path = tmp_path / "dissociated_umap_only.pbx"
+    pbx_path.write_bytes(bytes(data))
+
+    with pytest.raises(PbxError, match="cell/spatial"):
+        next(iter_pbx_chunks(pbx_path))
+    with pytest.raises(PbxError, match="cell/spatial"):
+        load_pbx(pbx_path)
+    with pytest.raises(PbxError, match="cell/spatial"):
+        septum.load_transcripts(pbx_path)
+    with pytest.raises(PbxError, match="cell/spatial"):
+        septum.segment_stream(pbx_path, tmp_path / "st_out", n_threads=1)
+    assert cli_main([str(pbx_path), "-o", str(tmp_path / "cli_out"), "-t", "1"]) == 2
+    assert cli_main([str(pbx_path), "-o", str(tmp_path / "cli_st_out"), "--stream", "-t", "1"]) == 2

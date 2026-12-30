@@ -253,11 +253,11 @@ struct Trace {
         auto held_vec=frame->gene_mass();
         return std::make_tuple(fit.rounds,fit.size,std::exp(fit.r1-fit.r0),fit.nu,std::move(lean_vec),std::move(held_vec));
     }
-    L label(L fresh,I far,I fine,D floor){
+    L label(L fresh,I far,I fine,D floor,const vector<D>& tall,const vector<D>& mine){
         auto& job=*frame->run;
         require(grid.paired&&grid.rims&&job.answers,"incomplete held-out comparison");
         Arena::Scope scope(frame->temp());
-        auto d=settle::assign(frame->physical(),grid,paths,alive,fresh,{far,fine,floor},*job.answers,frame->temp(),job.team);
+        auto d=settle::assign(frame->physical(),grid,paths,alive,fresh,{far,fine,floor},tall,mine,*job.answers,frame->temp(),job.team);
         return fresh+d.live;
     }
 };

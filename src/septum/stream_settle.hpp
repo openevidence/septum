@@ -10,6 +10,8 @@ struct Budget {
     L summaries=24LL<<20,summits=48LL<<20;
 };
 struct Law {I far,fine;D minimum;};
+// How much of the RNA around a molecule may lie between the cells?  As `_suspected` in solver.py.
+inline I suspected(F level,D tall,F share,L grain){return I(std::nearbyint((1.-D(level)/tall)*(1.-D(share))*D(grain)));}
 struct Row {L site;I number;};
 struct Map {
     Array<Row> values;
@@ -114,24 +116,27 @@ inline void distances(const Field& physical,const Plan& p,const Roots& roots,con
     }
     out.fit.calibrate();
 }
+// `mine` holds for every step of suspicion the chance that a molecule is its cell's, or less than 0 where it is left out.
 inline Decision assign(const Field& physical,const Plan& p,const Roots& roots,const Column& alive,L fresh,const Law& law,
-                     publish::Answers& result,Arena& temp,Team& team,Budget cap={}){
-    require(law.far>=0&&law.far<=INT16_MAX&&law.fine>0&&fresh>0&&roots.again.n==physical.n&&
-            roots.own.n==physical.n&&roots.hill.n==physical.n,"incomplete posterior law");
+                     const vector<D>& tall,const vector<D>& mine,publish::Answers& result,Arena& temp,Team& team,Budget cap={}){
+    require(law.far>=0&&law.far<=INT16_MAX&&law.fine>0&&fresh>0&&roots.again.n==physical.n&&mine.size()>1&&L(tall.size())==alive.n&&
+            roots.own.n==physical.n&&roots.level.n==physical.n&&roots.hill.n==physical.n,"incomplete posterior law");
     Decision d(law.far);Map labels(temp,roots,alive,cap.summits);d.live=labels.live;
     require(d.live<=INT64_MAX-fresh,"too many cell IDs");d.watch.measure();
     d.far.create(temp,physical.n,2);
     distances(physical,p,roots,labels,law,cap,team,d);d.watch.measure();
     result.insert(team,physical.n,[&](L lo,L hi,int,auto send){
         Look<Row> ranks(labels.values);L m=min(hi-lo,row_block);
-        vector<I> hill(m),row(m);vector<F> own(m);vector<int16_t> bin(m);
+        vector<I> hill(m),row(m);vector<F> own(m),level(m);vector<int16_t> bin(m);
         for(L at=lo;at<hi;at+=row_block){
             L n=min(hi-at,row_block);roots.hill.read(hill.data(),at,n);physical.order.read(row.data(),at,n);
-            d.far.read(bin.data(),at,n);roots.own.read(own.data(),at,n);
+            d.far.read(bin.data(),at,n);roots.own.read(own.data(),at,n);roots.level.read(level.data(),at,n);
             for(L j=0;j<n;++j)if(bin[j]>=0){
                 L rank=ranks.read(hill[j]).number;
                 require(rank>0,"unsupported summit");
-                D p0=.5*(d.fit.chance[bin[j]]+D(own[j]));
+                const D q=mine[suspected(level[j],tall[hill[j]],own[j],L(mine.size())-1)];
+                if(q<0.)continue;
+                D p0=.5*(d.fit.chance[bin[j]]+D(own[j]))*q;
                 send(row[j],fresh-1+rank,std::clamp(p0,law.minimum,1.));
             }
         }
