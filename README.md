@@ -101,3 +101,15 @@ Known limits:
 - Formal numerical and safety contracts: [CLAIM.md](CLAIM.md)
 - Empirical constant audit: [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)
 - License: Apache-2.0 ([LICENSE](LICENSE)) · Citation: [CITATION.cff](CITATION.cff)
+
+## Citation
+
+```bibtex
+@software{tarashansky2026septum,
+  author  = {Tarashansky, Alexander and {OpenEvidence}},
+  title   = {SEPTUM: Zero-tuning spatial transcript-to-cell segmentation},
+  year    = {2026},
+  url     = {https://github.com/openevidence/septum},
+  note    = {Corresponding author: OpenEvidence}
+}
+```
