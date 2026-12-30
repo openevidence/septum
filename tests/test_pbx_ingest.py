@@ -485,3 +485,149 @@ def test_pbx_rejects_negative_cell_chunk_values_before_alloc(tmp_path):
         rdr.directory["counts"]["cells"]["values"] = [-5]
         with pytest.raises(PbxError):
             rdr.read_counts_coo()
+
+
+def test_pbx_zip_bomb_deflate_ratio_and_oversized_stream_raises_pbx_error():
+    """RFC-1951 1032x pre-check and streaming cap reject hostile deflate bombs as PbxError without MemoryError."""
+    import zlib
+    from septum._pbx import CODEC_DEFLATE, PbxError, _decompress
+
+    # 1. Hostile directory declaring raw_size > 1032x compressed bytes (zero decompression work!)
+    co = zlib.compressobj(level=9, wbits=-15)
+    tiny = co.compress(b"\x00" * 1024) + co.flush()
+    with pytest.raises(PbxError, match="RFC-1951"):
+        _decompress(tiny, CODEC_DEFLATE, 10**12)
+
+    # 2. Real zip-bomb payload (512 KiB of zeros compressed to ~520 B) declaring small raw_size=64
+    co2 = zlib.compressobj(level=9, wbits=-15)
+    bomb = co2.compress(b"\x00" * (512 * 1024)) + co2.flush()
+    with pytest.raises(PbxError, match="exceeds directory size"):
+        _decompress(bomb, CODEC_DEFLATE, 64)
+
+    # 3. Also guard raw_size == 0 (Python zlib max_length=0 footgun!)
+    with pytest.raises(PbxError, match="exceeds directory size"):
+        _decompress(bomb, CODEC_DEFLATE, 0)
+
+
+def test_pbx_bogus_nnz_exceeding_wire_bound_raises_pbx_error_without_alloc():
+    """Bogus huge nnz exceeding pre-decompression shard wire bound raises PbxError before np.empty(total_nnz)."""
+    from septum._pbx import CODEC_DEFLATE, PbxError, _validate_counts_table
+
+    bad_table = {
+        "start": [0, 10],
+        "offset": [0],
+        "size": [64],
+        "raw": [256],
+        "values": [10**12],  # would attempt a 20 TB allocation if unchecked!
+        "crc": [0],
+        "index_width": 2,
+        "codec": CODEC_DEFLATE,
+    }
+    with pytest.raises(PbxError, match="minimum shard wire size"):
+        _validate_counts_table(bad_table, 10, "cell")
+
+
+def test_pbx_duplicate_gene_ids_raises_pbx_error(tmp_path: Path):
+    """Duplicate gene/id entries in a PBX file must raise PbxError rather than silently overwriting."""
+    import json, struct, zlib
+    from septum._pbx import CODEC_DEFLATE, HEADER, HEADER_LENGTH, PbxError, PbxReader
+
+    p = _make_clustered_spatial_pbx(tmp_path / "dup_gid.pbx")
+    with PbxReader(p) as r0:
+        directory = json.loads(json.dumps(r0.directory))
+        n_g = int(r0.n_genes)
+    data = bytearray(p.read_bytes())
+    h = list(struct.unpack_from(HEADER.format, data, 0))
+    dup_ids = ["ENSG_DUP", "ENSG_DUP"] + [f"ENSG_{i}" for i in range(2, n_g)]
+    raw_ids = "\n".join(dup_ids).encode("utf-8")
+    co = zlib.compressobj(level=6, wbits=-15)
+    packed_ids = co.compress(raw_ids) + co.flush()
+    blk_off = len(data)
+    data.extend(packed_ids)
+    directory["blocks"] = [b for b in directory["blocks"] if b["name"] != "gene/id"] + [{
+        "name": "gene/id",
+        "offset": blk_off - int(h[10]),
+        "size": len(packed_ids),
+        "raw": len(raw_ids),
+        "crc": zlib.crc32(packed_ids) & 0xFFFFFFFF,
+        "codec": CODEC_DEFLATE,
+        "arrays": [{"name": "id", "dtype": "utf8", "shape": [n_g], "at": 0, "bytes": len(raw_ids)}],
+    }]
+    new_dir_raw = json.dumps(directory).encode("utf-8")
+    co2 = zlib.compressobj(level=6, wbits=-15)
+    new_dir_packed = co2.compress(new_dir_raw) + co2.flush()
+    new_dir_off = len(data)
+    data.extend(new_dir_packed)
+    h[6], h[7], h[8], h[9] = new_dir_off, len(new_dir_packed), len(new_dir_raw), zlib.crc32(new_dir_packed) & 0xFFFFFFFF
+    body = struct.pack(HEADER.format, *h)[: HEADER_LENGTH - 4]
+    h[13] = zlib.crc32(body) & 0xFFFFFFFF
+    data[:HEADER_LENGTH] = struct.pack(HEADER.format, *h)
+    out_p = tmp_path / "dup_gid_bad.pbx"
+    out_p.write_bytes(bytes(data))
+    with PbxReader(out_p) as r:
+        with pytest.raises(PbxError, match="duplicate gene/id"):
+            r.gene_ids()
+    # When gene/name is absent, gene_names() & load_pbx() must still delegate to gene_ids() and reject duplicates!
+    directory["blocks"] = [b for b in directory["blocks"] if b["name"] != "gene/name"]
+    raw_dir3 = json.dumps(directory).encode("utf-8")
+    co3 = zlib.compressobj(level=6, wbits=-15)
+    packed_dir3 = co3.compress(raw_dir3) + co3.flush()
+    data3 = bytearray(bytes(data))
+    dir3_off = len(data3)
+    data3.extend(packed_dir3)
+    h3 = list(h)
+    h3[6], h3[7], h3[8], h3[9] = dir3_off, len(packed_dir3), len(raw_dir3), zlib.crc32(packed_dir3) & 0xFFFFFFFF
+    h3[13] = zlib.crc32(struct.pack(HEADER.format, *h3)[: HEADER_LENGTH - 4]) & 0xFFFFFFFF
+    data3[:HEADER_LENGTH] = struct.pack(HEADER.format, *h3)
+    out_noname = tmp_path / "dup_gid_noname.pbx"
+    out_noname.write_bytes(bytes(data3))
+    with PbxReader(out_noname) as r2:
+        with pytest.raises(PbxError, match="duplicate gene/id"):
+            r2.gene_names()
+    with pytest.raises(PbxError, match="duplicate gene/id"):
+        load_pbx(out_noname)
+
+
+def test_readonly_0555_installed_package_dir_runs_cleanly(tmp_path: Path):
+    """Importing and running segment() + segment_stream() from a 0555 read-only site-packages tree must succeed."""
+    import os, shutil, subprocess, sys
+    import septum
+
+    src_pkg = Path(septum.__file__).resolve().parent
+    ro_site = tmp_path / "ro_site"
+    ro_pkg = ro_site / "septum"
+    shutil.copytree(src_pkg, ro_pkg, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    # Lock all files 0444 and all directories 0555!
+    for root, dirs, files in os.walk(ro_site, topdown=False):
+        for fn in files:
+            os.chmod(Path(root) / fn, 0o444)
+        for dn in dirs:
+            os.chmod(Path(root) / dn, 0o555)
+    os.chmod(ro_site, 0o555)
+    try:
+        code = (
+            "import sys, tempfile, numpy as np\n"
+            f"sys.path.insert(0, {str(ro_site)!r})\n"
+            "import septum\n"
+            f"assert str(septum.__file__).startswith({str(ro_pkg)!r}), septum.__file__\n"
+            "rng = np.random.default_rng(7)\n"
+            "x = rng.uniform(0, 60, 400); y = rng.uniform(0, 60, 400); g = rng.integers(0, 10, 400, dtype=np.int32)\n"
+            "r1 = septum.segment(x, y, g, n_threads=1)\n"
+            "assert r1.n_cells == 0\n"
+            "with tempfile.TemporaryDirectory() as td:\n"
+            "    from pathlib import Path\n"
+            "    td = Path(td); (td/'in').mkdir()\n"
+            "    def col(n, a):\n"
+            "        p = td/'in'/f'{n}.bin'; np.ascontiguousarray(a).tofile(p); return septum.Column(p, a.dtype)\n"
+            "    r2 = septum.segment_stream(col('x', x), col('y', y), col('g', g), output=td/'o', scratch=td/'s', n_threads=1)\n"
+            "    assert r2.n_cells == 0\n"
+        )
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        p = subprocess.run([sys.executable, "-I", "-c", code], env=env, capture_output=True, text=True)
+        assert p.returncode == 0, f"RC={p.returncode}\nSTDOUT:{p.stdout}\nSTDERR:{p.stderr}"
+    finally:
+        for root, dirs, files in os.walk(ro_site, topdown=True):
+            os.chmod(root, 0o755)
+            for fn in files:
+                os.chmod(Path(root) / fn, 0o644)

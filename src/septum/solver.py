@@ -47,6 +47,9 @@ POPULATION = 16    # fewer than sixteen equal bodies are no population of cells
 _WEIGHT_SCALE = 256.0  # fixed-point sub-unit quantization for optional molecule weights
 TILE = 32          # votes are counted, and kept for parts of a field, by squares this many places wide
 TIGHT = 1e-3       # gene weights have settled once they move by less than a thousandth of their size
+SCORE = 1024       # steps per nat in which the map of the nuclei counts the scores of genes
+MOST = 3.0         # where genes say nothing, a place is this many spreads of the score above those without any nucleus
+WIDER = 4.0        # what surrounds a place is seen through a window this many times as wide
 
 
 def _axis(v: np.ndarray, K=None, threads: int = 1) -> tuple[np.ndarray, float, int]:
@@ -252,6 +255,7 @@ class _Field:
     ):
         f.K = kernels
         f.gone = _Ground()                                # where tissue has been found already
+        f.forget_nuclei()                                 # there is a map of the nuclei once their genes are known
         X64, ax, _, s_x = _axis(x, f.K, threads)
         Y64, ay, _, s_y = _axis(y, f.K, threads)
         if ay > ax:
@@ -378,7 +382,8 @@ class _Field:
 
         f.core = 0.0
         if f.nuc is not None:
-            f.core = float(math.sqrt(2.0) * np.median(np.hypot(f.spread(f.X), f.spread(f.Y))))
+            _r_c = np.hypot(f.spread(f.X), f.spread(f.Y))
+            f.core = float(math.sqrt(2.0) * np.median(_r_c[_r_c > 0.0])) if np.any(_r_c > 0.0) else 0.0
 
     def weigh(f, w: np.ndarray | None) -> None:
         """Let every molecule count w (None: one), and deal the genes into two halves that count alike."""
@@ -391,6 +396,51 @@ class _Field:
         # Two halves of the molecules that both see every kind of cell; a duplicate stays in the half of its original.
         f.half = f.K.deal(f.gene, f.Wq, f.start, f.nx, f.ny, often)
         f.K.by_place(f.half, f.X, f.Y, f.gene, f.start, f.side, f.nx, f.ny, 4.0 * f.gap, f.threads)
+
+    # Both in-memory and column-backed fields return the same physical
+    # observations to the scan and to the population loop.
+    def rest(f):
+        pass
+
+    def summary(f, s, L, sparse, defer):
+        return _array_summary(f, s, L, sparse, defer)
+
+    def stripes(f, s, L, is_3d, pitch, sparse):
+        return _array_stripes(f, s, L, is_3d, pitch, sparse)
+
+    def passages(f, s, L):
+        return _array_passages(f, s, L)
+
+    def nuclear_depth(f):
+        return _array_nuclear_depth(f)
+
+    def nuclear_pairs(f):
+        return _array_nuclear_pairs(f)
+
+    def without(f, ground):
+        return _without(f, ground)
+
+    def trace(f, s, L, **kwargs):
+        return _hills(f, s, L, **kwargs)
+
+    def reweight(f, r, w: float):
+        lean, phases = _lean(f, r, w)
+        if phases["spread"] > 0.0:
+            f._orig_weights = (f.Wq, f.w_f64, f.half)
+            likely = np.exp(lean)[f.gene]
+            f.weigh(likely if f.mass is None else likely * f.mass)
+        return lean, phases
+
+    def restore_weights(f) -> None:
+        saved = getattr(f, "_orig_weights", None)
+        if saved is not None:
+            f.Wq, f.w_f64, f.half = saved
+            f._orig_weights = None
+        else:
+            f.weigh(f.mass)
+
+    def assign(f, r, s, L, width_at, note, cell, post, fresh):
+        return _deal(f, r, s, L, width_at, note, cell, post, fresh)
 
     def spread(f, v: np.ndarray) -> np.ndarray:
         inside = f.nuc >= 0
@@ -437,19 +487,38 @@ class _Field:
             px, h, w, L, k, kz, GRID * COARSE, RING * COARSE, TILE, f.threads, BLOCK, f.gone.sheets, survey,
         )
 
-    def tally(f, s: float, L: int, load: np.ndarray) -> tuple[int, int]:
-        """Votes for tops and for passes over the whole field, with the molecules carrying `load` (of either sign)."""
-        own, f.Wq = f.Wq, load
-        try:
-            _, _, h, w, _, _ = f.grid(s, COARSE, L)
-            step = GRID * COARSE
-            if hasattr(f.K, "volume_sample") and (L > 1 or ((h + step - 1) // step) * ((w + step - 1) // step) > 4 * f.n):
-                up, dn, _ = f.volume_tape(s, L, BLOCK, projected=True).ledger()
-            else:
-                up, dn = (v.sum(dtype=np.int64) for v in f.votes_pooled(s, L)[:2])
-            return int(up), int(dn)
-        finally:
-            f.Wq = own
+    def look_for_nuclei(f, lean: np.ndarray, s: float, L: int) -> tuple[int, int]:
+        """The map of the nuclei at width s: where there is RNA, and where the genes of nuclei prevail in it."""
+        layer, px, h, w, k, kz = f.grid(s, COARSE, L)
+        unit = _WEIGHT_SCALE if f.Wq.size else 1.0
+        held = np.bincount(f.gene, weights=f.mass, minlength=lean.size).astype(np.float64)
+        lean = lean - float(held @ lean) / float(held.sum())
+        f.score = np.rint(lean * SCORE).astype(np.int64)[f.gene]
+        if f.Wq.size:
+            f.score *= f.Wq
+        at = (f.X, f.Y, layer, f.half, f.Wq, f.score, f.start, f.side, f.nx, f.ny)
+        by = (256 if L == 1 else 64, f.threads)
+        count, area, square, chance = f.K.survey(*at, 1.0 / SCORE, unit, px, h, w, L, k, kz, *by)
+        one = 4096.0 * unit * (k[0] ** 2 + 2.0 * float((k[1:] ** 2).sum())) ** 2 * (kz[0] ** 2 + 2.0 * float((kz[1:] ** 2).sum()))
+        bulge, cave = f.K.corners(*at, one, px, h, w, L, k, _kernel(WIDER * s / px), kz, *by)
+        var = float(held @ (lean * lean)) / float(held.sum())
+        spread = (square - var * chance) / count
+        if spread > 0.0:
+            sure = math.erf(max(bulge - cave, 0) / math.sqrt(2.0 * max(bulge + cave, 1)))
+            f.shape = (4096.0 * unit * count / area / px ** 2, MOST, sure / (math.sqrt(spread) * SCORE), var / spread * one / px ** 2)
+        else:
+            f.forget_nuclei()
+        return int(bulge), int(cave)
+
+    def forget_nuclei(f) -> None:
+        f.score, f.shape = np.empty(0, dtype=np.int64), ()
+
+    def height(f, px: float, share: float = 1.0) -> tuple[np.ndarray, list[float]]:
+        """The scores and the shape of the map on pixels of this size, for all molecules or for a share of them."""
+        if not f.score.size:
+            return f.score, []
+        usual, most, gain, trust = f.shape
+        return f.score, [usual * px * px * share, most, gain, trust * px * px]
 
     def volume_tape(f, s: float, L: int, pool: int, projected: bool):
         layer, px, h, w, k, kz = f.grid(s, COARSE, L)
@@ -622,14 +691,12 @@ def _layers(f: _Field, s: float) -> int:
     return L if (lo <= L <= _most(f, s)) else 1
 
 
-def _depth(f: _Field, s: float) -> float:
-    if f.nuc is not None:
+def _array_nuclear_depth(f):
+    sp_z = f.spread(f.Z)
+    tall = float(np.median(sp_z[sp_z > 0.0])) if np.any(sp_z > 0.0) else 0.0
+
+    def count(depth):
         inside = f.nuc >= 0
-        sp_z = f.spread(f.Z)
-        tall = float(np.median(sp_z[sp_z > 0.0])) if np.any(sp_z > 0.0) else 0.0
-        if tall <= 0.0:
-            return 0.0
-        depth = f.core / (2.0 * tall)
         if hasattr(f.K, "nearest_joint"):
             _, _, _, _, flat, deep = f.K.nearest_joint(
                 f.X, f.Y, (f.Z * depth).astype(np.float32), f.nuc, inside,
@@ -639,6 +706,18 @@ def _depth(f: _Field, s: float) -> float:
         else:
             flat = int((f.nearest(np.zeros(0, np.float32), inside, other=True)[1][inside] == f.nuc[inside]).sum())
             deep = int((f.nearest((f.Z * depth).astype(np.float32), inside, other=True)[1][inside] == f.nuc[inside]).sum())
+        return flat, deep
+
+    return tall, count
+
+
+def _depth(f: _Field, s: float) -> float:
+    if f.nuc is not None:
+        tall, count = f.nuclear_depth()
+        if tall <= 0.0:
+            return 0.0
+        depth = f.core / (2.0 * tall)
+        flat, deep = count(depth)
         return depth if deep > flat else 0.0
     best, depth, L = 0.0, 0.0, float(2 * RING + 1)
     lim = _most(f, s)
@@ -650,6 +729,10 @@ def _depth(f: _Field, s: float) -> float:
             depth = int(L) * s if (2 * paired > up + dn + no) else 0.0
         L *= math.sqrt(2.0)
     return depth
+
+
+def _lattice_shape(f, pitch):
+    return int((f.Ly + pitch) / pitch) + 1, int((f.Lx + pitch) / pitch) + 1
 
 
 def _spatial_ok(f: _Field, s: float, L: int) -> bool:
@@ -666,14 +749,21 @@ def _spatial_ok(f: _Field, s: float, L: int) -> bool:
     # for them exactly there, and for less than them wherever anything is sharper.
     s *= 2.0 ** (1.0 / (7.0 if is_3d else 6.0))
     a = s / float(COARSE)
+    bonf = math.log(float(2 * (2 + int(is_3d))))
+    h_px, w_px = _lattice_shape(f, a)
+    n_sites = ((h_px + GRID * COARSE - 1) // (GRID * COARSE)) * ((w_px + GRID * COARSE - 1) // (GRID * COARSE))
+    sparse = hasattr(f.K, "volume_sample") and (L > 1 or n_sites > 4 * f.n)
+    from contextlib import closing
+    with closing(f.stripes(s, L, is_3d, a, sparse)) as evidence:
+        return any(v > bonf for v in evidence)
+
+
+def _array_stripes(f, s, L, is_3d, a, sparse):
     def axes():
         yield np.floor(f.X / a).astype(np.int64)
         yield np.floor(f.Y / a).astype(np.int64)
         if is_3d:
             yield np.floor((f.Z * f.depth) / a).astype(np.int64)
-    bonf = math.log(float(2 * (2 + int(is_3d))))
-    _, _, h_px, w_px, _, _ = f.grid(s, COARSE, L)
-    n_sites = ((h_px + GRID * COARSE - 1) // (GRID * COARSE)) * ((w_px + GRID * COARSE - 1) // (GRID * COARSE))
     old_half, old_wq = f.half, f.Wq
     try:
         for idx in axes():
@@ -683,7 +773,7 @@ def _spatial_ok(f: _Field, s: float, L: int) -> bool:
                     continue
                 f.half = (((idx - p) >> 1) & 1).astype(np.uint8)
                 f.Wq = (old_wq * keep.astype(np.int64)) if old_wq.size else keep.astype(np.int64)
-                if hasattr(f.K, "volume_sample") and (L > 1 or n_sites > 4 * f.n):
+                if sparse:
                     tape_sp = f.volume_tape(s, L, BLOCK, projected=True)
                     ev_sp = (
                         0.0
@@ -697,9 +787,7 @@ def _spatial_ok(f: _Field, s: float, L: int) -> bool:
                         if not some.any()
                         else float(_tissue(f.K, U, D, N, some, threads=f.threads, save=False, pooled=True)[1]["log_e"]) / float(L)
                     )
-                if ev_sp > bonf:
-                    return True
-        return False
+                yield ev_sp
     finally:
         f.half, f.Wq = old_half, old_wq
 
@@ -711,37 +799,8 @@ def _look(f: _Field, s: float, deep: bool) -> tuple[float, float, float] | None:
     structure that is certain, down to the inside of the cell.  Contrast says how strongly tops stand out of their
     surroundings and knows no depth, but nothing of certainty.  Power is how much two gene halves agree on the
     difference between a place and the places one width away, against the level."""
-    if not math.isfinite(s) or s <= 0.0 or s > max(f.Lx, f.Ly):
-        return None
-    L = _layers(f, s) if deep else 1
-    if deep and L == 1:
-        return None
-    px = s / float(COARSE)
-    h = int((f.Ly + px) / px) + 1
-    w_px = int((f.Lx + px) / px) + 1
-    if min(h, w_px) <= GRID * COARSE // 2:
-        return None
-    n_sites = ((h + GRID * COARSE - 1) // (GRID * COARSE)) * ((w_px + GRID * COARSE - 1) // (GRID * COARSE))
-    sparse = hasattr(f.K, "volume_sample") and (L > 1 or n_sites > 4 * f.n)
-    if sparse:
-        tape = f.volume_tape(s, L, BLOCK, projected=True)
-        if tape.size == 0:
-            return None
-        top, contrast = float(tape.top), float(tape.contrast)
-        _, sums, _ = tape.survey()
-    else:
-        U, D, N, some, top, contrast, sums, _ = f.votes_pooled(s, L, survey=True)
-        if not some.any():
-            return None
-    n_occ = int(tape.size) if sparse else int(some.sum())
-    if n_occ * (BLOCK ** 2) < POPULATION:
-        return None
-    if sparse:
-        ev = _tissue_volume(tape, f.K, f.threads, summary=True)[1]
-    else:
-        ev = _tissue(f.K, U, D, N, some, threads=f.threads, save=False, pooled=True)[1]
-    swell, stock = math.fsum(sums[:, 5]), math.fsum(sums[:, 6])
-    return ev["log_e"] / float(L), max(float(contrast), 0.0), (swell / stock if stock > 0.0 else 0.0)
+    entry = _open_scan_entry(f, s, deep, defer=False)
+    return None if entry is None else (entry[0], entry[1], entry[2])
 
 
 def _crest(w: np.ndarray, v: np.ndarray, i: int) -> float:
@@ -759,33 +818,50 @@ def _worth(e: float, c: float) -> float:
     return e * c
 
 
-def _open_scan_entry(f: _Field, s: float, deep: bool):
-    """Open width s: compute contrast/power + certified upper bound; defer rate_spectrum cuts in dense 2D."""
+def _open_scan_entry(f: _Field, s: float, deep: bool, defer: bool = True):
+    """One geometric support test for immediate and deferred evidence."""
     if not math.isfinite(s) or s <= 0.0 or s > max(f.Lx, f.Ly):
         return None
     L = _layers(f, s) if deep else 1
     if deep and L == 1:
         return None
     px = s / float(COARSE)
-    h = int((f.Ly + px) / px) + 1
-    w_px = int((f.Lx + px) / px) + 1
+    h, w_px = _lattice_shape(f, px)
     if min(h, w_px) <= GRID * COARSE // 2:
         return None
     n_sites = ((h + GRID * COARSE - 1) // (GRID * COARSE)) * ((w_px + GRID * COARSE - 1) // (GRID * COARSE))
     sparse = hasattr(f.K, "volume_sample") and (L > 1 or n_sites > 4 * f.n)
-    if sparse or not hasattr(f.K, "rate_bound"):
-        r = _look(f, s, deep)
-        if r is None:
+    return f.summary(s, L, sparse, defer)
+
+
+def _array_summary(f: _Field, s: float, L: int, sparse: bool, defer: bool):
+    """Return evidence, contrast, power, a certified bound and the deferred solve."""
+    # A deferred bound is defined on the pooled planar survey. Direct
+    # observations and volume tapes use the requested physical layers.
+    bounded = defer and not sparse and hasattr(f.K, "rate_bound")
+    if sparse:
+        tape = f.volume_tape(s, L, BLOCK, projected=True)
+        if tape.size == 0:
             return None
-        return [float(r[0]), float(r[1]), float(r[2]), float(r[0]), None]
-    U, D, N, some, top, contrast, sums, _ = f.votes_pooled(s, 1, survey=True)
-    if not some.any():
-        return None
-    if int(some.sum()) * (BLOCK ** 2) < POPULATION:
+        top, contrast = float(tape.top), float(tape.contrast)
+        _, sums, _ = tape.survey()
+    else:
+        U, D, N, some, top, contrast, sums, _ = f.votes_pooled(s, 1 if bounded else L, survey=True)
+        if not some.any():
+            return None
+    n_occ = int(tape.size) if sparse else int(some.sum())
+    if n_occ * (BLOCK ** 2) < POPULATION:
         return None
     swell, stock = math.fsum(sums[:, 5]), math.fsum(sums[:, 6])
     power = swell / stock if stock > 0.0 else 0.0
     c_val = max(float(contrast), 0.0)
+    if not bounded:
+        if sparse:
+            ev = _tissue_volume(tape, f.K, f.threads, summary=True)[1]
+        else:
+            ev = _tissue(f.K, U, D, N, some, threads=f.threads, save=False, pooled=True)[1]
+        score = float(ev["log_e"]) / float(L)
+        return [score, c_val, power, score, None]
     M = int(U.sum(dtype=np.int64)) + int(D.sum(dtype=np.int64)) + int(N.sum(dtype=np.int64))
     if M == 0:
         return [0.0, c_val, power, 0.0, None]
@@ -1019,12 +1095,7 @@ def _retune(f: _Field, s: float, deep: bool) -> float:
 
 
 ############################################################
-def _apart(f: _Field, s: float, L: int) -> bool:
-    """Do the hills seen at width s stand apart, as separate bodies do?
-
-    A landscape, a density that rises and falls alike around a mean level, has no peak higher than twice that level,
-    because density is never negative, and it hangs together at that level.  Separate bodies fall apart at half height.
-    They are a population if the pieces left are as many as sixteen equal ones."""
+def _array_passages(f: _Field, s: float, L: int):
     if f.gone.sheets:
         f = _part(f, ~f.gone.holds(f.Y, f.X))
     layer, px, h, w, k, kz = f.grid(s, COARSE, L)
@@ -1032,6 +1103,16 @@ def _apart(f: _Field, s: float, L: int) -> bool:
     pairs, low, pieces = f.K.passes(
         f.X, f.Y, layer, f.half, f.Wq, f.start, f.side, f.nx, f.ny, px, h, w, L, k, kz, float(COARSE), unit, f.threads,
     )
+    return pairs, low, pieces
+
+
+def _apart(f: _Field, s: float, L: int) -> bool:
+    """Do the hills seen at width s stand apart, as separate bodies do?
+
+    A landscape, a density that rises and falls alike around a mean level, has no peak higher than twice that level,
+    because density is never negative, and it hangs together at that level.  Separate bodies fall apart at half height.
+    They are a population if the pieces left are as many as sixteen equal ones."""
+    pairs, low, pieces = f.passages(s, L)
     return bool(2 * low > pairs and pieces >= POPULATION)
 
 
@@ -1100,14 +1181,7 @@ def _fades(far: np.ndarray, hit: np.ndarray, w: np.ndarray | None = None):
 
 
 
-def _nuclear_width(f: _Field, s: float, deep: bool, narrow: float) -> Callable[[float], float]:
-    """The width at which hills agree best with the nuclei (s, if no nucleus holds two molecules), given the share q
-    of all nuclei that is known.  It is looked for from `narrow` on.
-
-    Two molecules of one nucleus should stand on one hill, and two that stand on one hill should be of one nucleus.
-    Narrow hills break nuclei up and wide ones merge them.  Where both agreements are best together depends on the size
-    of the nuclei and on how far they lie apart, but neither on the depth of the data nor on the genes.  Of the pairs
-    that a hill merges only those are seen whose two nuclei are both given: one in q for every pair within a nucleus."""
+def _array_nuclear_pairs(f):
     inside = f.nuc >= 0
     who = f.nuc[inside].astype(np.int64)
     mass = None if f.mass is None else f.mass[inside]
@@ -1117,7 +1191,32 @@ def _nuclear_width(f: _Field, s: float, deep: bool, narrow: float) -> Callable[[
         held = np.bincount(label, weights=mass)
         return float(np.dot(held, held)) - alone
 
-    own = pairs(who)
+    def visit(w, L):
+        layer, px, h, w_px, kn, kz = f.grid(w, FINE, L)
+        top = ((f.Y[inside] + 0.5 * px) / px).astype(np.int64) * w_px
+        top += ((f.X[inside] + 0.5 * px) / px).astype(np.int64)
+        if L > 1:
+            top += layer[inside].astype(np.int64) * (h * w_px)
+        f.K.climb(
+            top, 2, f.X, f.Y, layer, f.half, f.Wq, f.start, f.side, f.nx, f.ny, px, h, w_px, L, kn, kz,
+            float(FINE), 256 if L == 1 else 64, 44, f.threads,
+        )
+        peak, hill = f.K.distinct(top)
+        both = f.K.distinct(who * peak.size + hill)[1]
+        return pairs(both), pairs(hill)
+
+    return pairs(who), visit
+
+
+def _nuclear_width(f: _Field, s: float, deep: bool, narrow: float) -> Callable[[float], float]:
+    """The width at which hills agree best with the nuclei (s, if no nucleus holds two molecules), given the share q
+    of all nuclei that is known.  It is looked for from `narrow` on.
+
+    Two molecules of one nucleus should stand on one hill, and two that stand on one hill should be of one nucleus.
+    Narrow hills break nuclei up and wide ones merge them.  Where both agreements are best together depends on the size
+    of the nuclei and on how far they lie apart, but neither on the depth of the data nor on the genes.  Of the pairs
+    that a hill merges only those are seen whose two nuclei are both given: one in q for every pair within a nucleus."""
+    own, visit = f.nuclear_pairs()
     if own <= 0.0 or f.core <= 0.0:
         return lambda q: s
     seen: dict[int, tuple[float, float]] = {}
@@ -1129,18 +1228,7 @@ def _nuclear_width(f: _Field, s: float, deep: bool, narrow: float) -> Callable[[
             # Smoothed by less than half their spacing, single molecules are hills.
             if 0.5 * f.gap <= w <= max(f.Lx, f.Ly):
                 L = _layers(f, w) if deep else 1
-                layer, px, h, w_px, kn, kz = f.grid(w, FINE, L)
-                top = ((f.Y[inside] + 0.5 * px) / px).astype(np.int64) * w_px
-                top += ((f.X[inside] + 0.5 * px) / px).astype(np.int64)
-                if L > 1:
-                    top += layer[inside].astype(np.int64) * (h * w_px)
-                f.K.climb(
-                    top, 2, f.X, f.Y, layer, f.half, f.Wq, f.start, f.side, f.nx, f.ny, px, h, w_px, L, kn, kz,
-                    float(FINE), 256 if L == 1 else 64, 44, f.threads,
-                )
-                peak, hill = f.K.distinct(top)
-                both = f.K.distinct(who * peak.size + hill)[1]
-                seen[k] = pairs(both), pairs(hill)
+                seen[k] = visit(w, L)
         same, hills = seen[k]
         return 2.0 * same / (own + same + (hills - same) / q)
 
@@ -1210,6 +1298,36 @@ def _reach(used: np.ndarray, m: np.ndarray, chance: np.ndarray, doubt: float = D
 
 
 ############################################################
+def _disk_weight(lead: np.ndarray) -> np.ndarray:
+    """One calibrated likelihood-ratio vote per center and gene half."""
+    U = lead.size
+    if float(lead.sum()) <= 0.0:
+        return np.zeros(U, dtype=np.float64)
+    nz = lead != 0.0
+    if not np.any(nz):
+        return np.zeros(U, dtype=np.float64)
+    unit = float(np.abs(lead[nz]).mean())
+    lo, hi = 0.0, 1.0
+    exp_lim = math.log(sys.float_info.max) - 1.0
+    gain = lambda k: float(np.sum(lead / (1.0 + np.exp(np.clip(k * lead / unit, -exp_lim, exp_lim)))))
+    while gain(hi) > 0.0 and hi < exp_lim:
+        hi *= 2.0
+    while hi - lo > 1e-9 * max(1.0, hi):
+        mid = 0.5 * (lo + hi)
+        if mid == lo or mid == hi:
+            break
+        lo, hi = (mid, hi) if gain(mid) > 0.0 else (lo, mid)
+    return np.where(nz, math.log(2.0) - np.logaddexp(0.0, -lo * lead / unit), 0.0)
+
+
+def _disk_geometry(lx: float, ly: float, s_grid: float, deep: bool) -> tuple[float, float]:
+    side = max(float(s_grid), float(lx) / 256.0, float(ly) / 256.0, 1e-6)
+    return side, 5.0 / 3.0 if deep else 2.0
+
+
+_DISK_MIN = 4
+
+
 def _spatial_disk_nuclear_votes(
     f: _Field, s_grid: float, deep: bool
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -1225,28 +1343,27 @@ def _spatial_disk_nuclear_votes(
     U = int(f.names.size)
     z0 = np.zeros(U, dtype=np.float64)
     zi = np.zeros(U, dtype=np.int64)
-    if U < 4 or not np.any(inside_tag):
+    if U < _DISK_MIN or not np.any(inside_tag):
         return zi, zi, z0, z0
 
     tag_u = f.nuc[inside_tag].astype(np.int64)
     n_tag = np.bincount(tag_u, minlength=U)
     valid_u = n_tag >= 2
-    if int(valid_u.sum()) < 4:
+    if int(valid_u.sum()) < _DISK_MIN:
         return zi, zi, z0, z0
 
     cx = np.bincount(tag_u, weights=f.X[inside_tag], minlength=U) / np.maximum(n_tag, 1)
     cy = np.bincount(tag_u, weights=f.Y[inside_tag], minlength=U) / np.maximum(n_tag, 1)
     d2_tag = (f.X[inside_tag] - cx[tag_u]) ** 2 + (f.Y[inside_tag] - cy[tag_u]) ** 2
     use_3d = bool(deep and f.Z is not None)
+    side_c, ball_scale = _disk_geometry(f.Lx, f.Ly, s_grid, use_3d)
     if use_3d:
         zm_all = (f.Z * f.depth).astype(np.float64)
         cz = np.bincount(tag_u, weights=zm_all[inside_tag], minlength=U) / np.maximum(n_tag, 1)
         d2_tag = d2_tag + (zm_all[inside_tag] - cz[tag_u]) ** 2
-        ball_scale = 5.0 / 3.0
     else:
         cz = None
         zm_all = None
-        ball_scale = 2.0
     r2_u = ball_scale * np.bincount(tag_u, weights=d2_tag, minlength=U) / np.maximum(n_tag, 1)
 
     _, px_c, h_g, w_g, _, _ = f.grid(s_grid, COARSE, 1)
@@ -1270,7 +1387,6 @@ def _spatial_disk_nuclear_votes(
     ids_a = np.concatenate((cu_ids, np.full(f.n, -1, dtype=np.int32)))
     live_a = np.ones(m_u + f.n, dtype=np.bool_)
 
-    side_c = max(float(s_grid), float(f.Lx) / 256.0, float(f.Ly) / 256.0, 1e-6)
     nx_c = max(int(math.floor(float(Xa.max()) / side_c)) + 1, 1)
     ny_c = max(int(math.floor(float(Ya.max()) / side_c)) + 1, 1)
     st_c, ord_c = f.K.cell_sort(Xa, Ya, side_c, nx_c, ny_c)
@@ -1301,7 +1417,7 @@ def _spatial_disk_nuclear_votes(
         n_in = np.bincount(a_who, minlength=U)
         n_out = np.bincount(b_who, minlength=U)
         even = np.minimum(n_in, n_out)
-        if int((even > 0).sum()) < 4:
+        if int((even > 0).sum()) < _DISK_MIN:
             return np.zeros(U, dtype=np.float64)
 
         def first_det(label, far, mask_m, gm, count):
@@ -1351,28 +1467,11 @@ def _spatial_disk_nuclear_votes(
 
         lead = np.bincount(aw, weights=sc_fn(ab_i, ag), minlength=U)
         lead -= np.bincount(bw, weights=sc_fn(bb_i, bg), minlength=U)
-        if float(lead.sum()) <= 0.0:
-            return np.zeros(U, dtype=np.float64)
-        nz = lead != 0.0
-        if not np.any(nz):
-            return np.zeros(U, dtype=np.float64)
-        unit = float(np.abs(lead[nz]).mean())
-        lo, hi = 0.0, 1.0
-        exp_lim = math.log(sys.float_info.max) - 1.0
-        gain = lambda k: float(np.sum(lead / (1.0 + np.exp(np.clip(k * lead / unit, -exp_lim, exp_lim)))))
-        while gain(hi) > 0.0 and hi < exp_lim:
-            hi *= 2.0
-        while hi - lo > 1e-9 * max(1.0, hi):
-            mid = 0.5 * (lo + hi)
-            if mid == lo or mid == hi:
-                break
-            lo, hi = (mid, hi) if gain(mid) > 0.0 else (lo, mid)
-        return np.where(nz, math.log(2.0) - np.logaddexp(0.0, -lo * lead / unit), 0.0)
+        return _disk_weight(lead)
 
-    # Majority self-label occupancy inside each nucleus's inner RMS core (0 when <= 50% self-occupied under blur).
-    sp_core = valid_m & (d2_m <= 0.5 * r2_u[np.maximum(who, 0)])
-    tot_core = np.bincount(who[sp_core], minlength=U).astype(np.float64)
-    own_core = np.bincount(who[sp_core & (f.nuc == who)], minlength=U).astype(np.float64)
+    # Majority self-label occupancy inside each nucleus's spatial disk (0 when <= 50% self-occupied under blur).
+    tot_core = np.bincount(who[sp_in], minlength=U).astype(np.float64)
+    own_core = np.bincount(who[sp_in & (f.nuc == who)], minlength=U).astype(np.float64)
     occ_w = np.maximum(2.0 * (own_core / np.maximum(tot_core, 1.0)) - 1.0, 0.0)
     return row_n, col_n, score_half(0) * occ_w, score_half(1) * occ_w
 
@@ -1382,7 +1481,7 @@ def _tissue_silent_vouch(K, extra0: np.ndarray, extra1: np.ndarray, seen_mol: np
     need = 2.0 * math.log(max(voters, 2))
     extra_sum = extra0 + extra1
     info: dict[str, Any] = dict(votes=voters, rate=0.5, need=float(need), log_e=0.0, rate_tissue=0.5, nuclei=float(extra_sum.sum()))
-    if voters < 4 or not np.any(extra_sum > 0.0):
+    if voters < _DISK_MIN or not np.any(extra_sum > 0.0):
         return np.zeros(extra0.shape, dtype=np.bool_), info
     price = int(round(math.log(MU) * NAT))
     seen = _box_morph(seen_mol, 1, erode=False) | (extra_sum != 0.0)
@@ -1493,37 +1592,48 @@ def _without(f: _Field, ground: _Ground) -> _Field | None:
         nk = f.nuc[keep][ord_k]
         g.nuc = np.where(nk >= 0, number[np.maximum(nk, 0)], -1).astype(f.nuc.dtype)
         g.names = f.names[free]
-        g.core = float(math.sqrt(2.0) * np.median(np.hypot(g.spread(g.X), g.spread(g.Y))))
+        _r_g = np.hypot(g.spread(g.X), g.spread(g.Y))
+        g.core = float(math.sqrt(2.0) * np.median(_r_g[_r_g > 0.0])) if np.any(_r_g > 0.0) else 0.0
     return g
 
 
-def _hills(f: _Field, s: float, L: int, nuclear: float = 0.0, wide: float = 0.0, need_rims: bool = False) -> dict[str, Any]:
-    """The tissue at width s, and the hill every molecule climbs at the width of the cells: `wide`, or else the one that
-    suits the given nuclei."""
-    r: dict[str, Any] = dict(s=s, L=int(L), ev=None, hill=None)
-    rescue_nuc = nuclear > 0.0
-    silent_vouch = (s <= 0.0) and rescue_nuc and (f.nuc is not None)
-    if silent_vouch:
+def _support(f, s, L, nuclear):
+    """Select the physical chart, without deciding how its values are stored."""
+    r = dict(s=s, L=int(L), ev=None, hill=None)
+    silent = s <= 0.0 and nuclear > 0.0 and f.nuc is not None
+    if silent:
         s = r["s"] = nuclear
     if s <= 0.0:
-        return r
-    if rescue_nuc:
+        return r, None
+    if nuclear > 0.0:
         s = r["s"] = _rung(f, s)
+    pitch = s / float(COARSE)
+    h, w = _lattice_shape(f, pitch)
+    step = GRID * COARSE
+    rows, cols = (h + step - 1) // step, (w + step - 1) // step
+    if silent and rows * cols > 64 * max(f.n, 1):
+        return r, None
+    return r, (silent, rows, cols, step, pitch)
+
+
+def _hills(f: _Field, s: float, L: int, nuclear: float = 0.0, wide: float = 0.0, need_rims: bool = False, lean: np.ndarray | None = None) -> dict[str, Any]:
+    """The tissue at width s, and the hill every molecule climbs at the width of the cells: `wide`, or else the one that
+    suits the given nuclei."""
+    r, chart = _support(f, s, L, nuclear)
+    if chart is None:
+        return r
+    silent_vouch, h_s, w_s, place_c, pitch = chart
+    s = r["s"]
+    rescue_nuc = nuclear > 0.0
     K = f.K
-    _, _, h_g, w_g, _, _ = f.grid(s, COARSE, 1 if silent_vouch else L)
-    place_c = GRID * COARSE
-    h_s = (h_g + place_c - 1) // place_c
-    w_s = (w_g + place_c - 1) // place_c
     n_sites = h_s * w_s
     if silent_vouch:
-        if n_sites > 64 * max(f.n, 1):
-            return r
         row_n, col_n, ev0, ev1 = _spatial_disk_nuclear_votes(f, s, deep=(L > 1))
         extra0 = np.zeros((h_s, w_s), dtype=np.float64)
         extra1 = np.zeros((h_s, w_s), dtype=np.float64)
         np.add.at(extra0, (row_n, col_n), ev0)
         np.add.at(extra1, (row_n, col_n), ev1)
-        _, px_c, _, _, _, _ = f.grid(s, COARSE, 1)
+        px_c = pitch
         seen_mol = np.zeros((h_s, w_s), dtype=np.bool_)
         rm_s = np.clip(((f.Y + 0.5 * px_c) / px_c).astype(np.int64) // place_c, 0, max(h_s - 1, 0))
         cm_s = np.clip(((f.X + 0.5 * px_c) / px_c).astype(np.int64) // place_c, 0, max(w_s - 1, 0))
@@ -1658,7 +1768,7 @@ def _hills(f: _Field, s: float, L: int, nuclear: float = 0.0, wide: float = 0.0,
             K.climb(
                 at, which, f.X, f.Y, layer, f.half, f.Wq, f.start,
                 f.side, f.nx, f.ny, px, h, w_px, L, k, kz,
-                wide / px, 256 if L == 1 else 64, 44, f.threads,
+                wide / px, 256 if L == 1 else 64, 44, f.threads, *f.height(px, 1.0 if which == 2 else 0.5),
             )
             return at
 
@@ -1666,7 +1776,7 @@ def _hills(f: _Field, s: float, L: int, nuclear: float = 0.0, wide: float = 0.0,
         if nuclear > 0.0 or need_rims:
             r["rims"] = K.climb_rims(
                 at, f.X, f.Y, layer, f.half, f.Wq, f.start,
-                f.side, f.nx, f.ny, px, h, w_px, L, k, kz, wide / px, 256 if L == 1 else 64, f.threads,
+                f.side, f.nx, f.ny, px, h, w_px, L, k, kz, wide / px, 256 if L == 1 else 64, f.threads, *f.height(px),
             )
         else:
             climb_map(at, 2)
@@ -1689,43 +1799,31 @@ def _hills(f: _Field, s: float, L: int, nuclear: float = 0.0, wide: float = 0.0,
         r.update(L=int(L), peak=peak, hill=hill, alive=alive, grid=(layer, px, h, w_px, k, kz), pixels=pixels, climb_map=climb_map)
 
     r["stand"] = stand
+    if lean is not None:
+        f.restore_weights()
+        f.look_for_nuclei(lean, wide, _layers(f, wide) if planes > 1 else 1)
     stand(wide or nuclear or s)
     return r
 
 
-def _lean(f: _Field, r: dict[str, Any]) -> tuple[np.ndarray, dict[str, Any]]:
-    """How much more often is every molecule's gene met inside a cell than outside?
-
-    A nucleus is rich in some genes and poor in others, and so is the space around it.  Two phases are fitted inside the
-    hills, by the genes and the density of the molecules of the other gene half around every molecule.  A hill is
-    compared with itself only, so that neither cell types nor tissue enter.  Which phase is the inside?  The one whose
-    genes stand on tops: the cells' own votes, taken on the map of the gene weights, tell tops from passes."""
+def _lean(f: _Field, r: dict[str, Any], w: float) -> tuple[np.ndarray, dict[str, Any]]:
+    """How much more often is every molecule's gene met inside a nucleus than around it?"""
     s, L = r["s"], r["L"]
-    layer, px, h, w, k, kz = f.grid(s, COARSE, L)
+    layer, px, h, w_px, k, kz = f.grid(s, COARSE, L)
     hill = np.where(r["alive"][r["hill"]], r["hill"], -1).astype(np.int32)
     n_hills = int(r["peak"].size)
     window = 4.0 * math.pi * COARSE ** 2 * (2.0 * math.sqrt(math.pi) if L > 1 else 1.0)
     lean, rounds, rise, share, spread = f.K.two_phases(
-        f.X, f.Y, layer, f.half, f.Wq, f.gene, hill, f.start, f.side, f.nx, f.ny, px, h, w, L, k, kz,
+        f.X, f.Y, layer, f.half, f.Wq, f.gene, hill, f.start, f.side, f.nx, f.ny, px, h, w_px, L, k, kz,
         int(f.gene.max()) + 1, n_hills, window, (_WEIGHT_SCALE if f.Wq.size else 1.0), TIGHT, 1000, (256 if L == 1 else 64), f.threads,
     )
-    info = dict(rounds=int(rounds), spread=float(spread), density_ratio=float(math.exp(rise)), share=float(share), tops=0, passes=0)
+    info = dict(rounds=int(rounds), spread=float(spread), density_ratio=float(math.exp(rise)), share=float(share), bulge=0, cave=0)
     if spread <= 0.0:
         return lean, info
-    unit = np.rint(lean * _WEIGHT_SCALE ** 2).astype(np.int64)[f.gene]
-    on = hill >= 0
-    if f.Wq.size:
-        wq_on = f.Wq[on].astype(np.float64)
-        held = np.bincount(hill[on], weights=wq_on, minlength=n_hills)
-        middle = np.rint(np.bincount(hill[on], weights=unit[on].astype(np.float64) * wq_on, minlength=n_hills) / np.maximum(held, 1.0)).astype(np.int64)
-        unit = np.where(on, np.rint((unit - middle[np.maximum(hill, 0)]).astype(np.float64) * (f.Wq.astype(np.float64) / _WEIGHT_SCALE)).astype(np.int64), 0)
-    else:
-        held = np.bincount(hill[on], minlength=n_hills)
-        middle = np.rint(np.bincount(hill[on], weights=unit[on], minlength=n_hills) / np.maximum(held, 1)).astype(np.int64)
-        unit = np.where(on, unit - middle[np.maximum(hill, 0)], 0)
-    up, dn = f.tally(s, L, unit)
-    info.update(tops=max(up, dn), passes=min(up, dn))
-    if dn > up:
+    bulge, cave = f.look_for_nuclei(lean, w, L)
+    f.forget_nuclei()
+    info.update(bulge=max(bulge, cave), cave=min(bulge, cave))
+    if cave > bulge:
         lean, info["density_ratio"], info["share"] = -lean, 1.0 / info["density_ratio"], 1.0 - info["share"]
     return lean, info
 
@@ -1837,52 +1935,104 @@ def _more(rank: np.ndarray, n: int, v: np.ndarray) -> np.ndarray:
 
 
 def _mixed(rank: np.ndarray, like: np.ndarray, n: int, others: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
-    """The chance of every hill to be a cell, and how likely the mixture makes every hill.
+    """Chance that each unseeded hill is a missing cell, and the mixture density at every hill.
 
     A cell takes each of the ranks 0 .. n among the given ones alike, and is `like` times likelier by its genes.  Pieces of
     cells are the rarer the higher the rank, less and less so, and none stand above all given cells: a mixture of laws that
-    fall evenly.  `others` tell how likely further kinds make every hill.  Of the likeliest mixture only few parts are in
-    use.  The part that would add most joins them, then their shares are found by Newton's method, until no mixture can
-    be likelier by a hundredth of a nat."""
-    whole = [like, *others]
-    part = lambda k: _falls(rank, n, k) if k > 0 else whole[-k]
-    parts = [n + 1] + [-q for q in range(len(whole))]
-    w, A = np.full(len(parts), 1.0 / len(parts)), np.column_stack([part(k) for k in parts])
-    many = float(rank.size)
+    fall evenly (`_falls`).  `others` tell how likely further kinds make every hill.  In every round, all laws that would add
+    most among their neighbours join those in use, and the shares of all are set anew (Newton's method, no share below
+    zero), until nothing makes the mixture likelier (Wang 2007)."""
+    S = np.column_stack([like, *others])
+    m, many, top = S.shape[1], float(rank.size), 2.0 * (n + 1)
+    ends, middle = np.arange(1, n + 2, dtype=np.float64), np.arange(n + 1) + 0.5
+    upto = lambda v: np.cumsum(np.bincount(rank, weights=v, minlength=n + 1))
+
+    def mixture(ks: np.ndarray, w: np.ndarray) -> np.ndarray:
+        level, slope = (np.bincount(ks, weights=w[m:] / v, minlength=n + 2)[::-1].cumsum()[::-1][1:] for v in (ends[ks - 1], ends[ks - 1] ** 2))
+        return top * np.maximum(level - middle * slope, 0.0)[rank] + S @ w[:m]
+
+    worth = lambda f, w: float(np.log(f).sum()) - many * float(w.sum())
+    ks, w = np.array([n + 1]), np.full(m + 1, 1.0 / (m + 1))
+    f = mixture(ks, w)
+    now, was, lack, blur = worth(f, w), -np.inf, np.inf, 1e-12 * many
     while True:
+        u = 1.0 / f
+        adds, more = _more(rank, n, u) - many, S.T @ u - many
+        lack, last = max(float(adds.max()), float(more.max())), lack
+        if lack <= blur or (lack >= last and now <= was + blur):  # as good as numbers of 64 bits can tell
+            break
+        was = now
+        peak = np.nonzero((adds > 0.0) & (adds >= np.r_[-np.inf, adds[:-1]]) & (adds > np.r_[adds[1:], -np.inf]))[0] + 1
+        new = np.r_[ks, peak[~np.isin(peak, ks)]]
+        w = np.r_[w, np.zeros(new.size - ks.size)]
+        # Second derivatives: of two laws, from sums over the ranks of the one that ends first.
+        u2, inv, H = u * u, 1.0 / new, np.empty((w.size, w.size))
+        few, far, far2 = (upto(u2 * v) for v in (1.0, rank + 0.5, (rank + 0.5) ** 2))
+        first = np.minimum(new[:, None], new[None]) - 1
+        H[m:, m:] = top * top * inv[:, None] * inv * (few[first] - (inv[:, None] + inv) * far[first] + inv[:, None] * inv * far2[first])
+        for k in range(m):
+            v = u2 * S[:, k]
+            H[k, :m], H[k, m:] = S.T @ v, top * inv * (upto(v)[new - 1] - inv * upto(v * (rank + 0.5))[new - 1])
+            H[m:, k] = H[k, m:]
+        slope = np.r_[more, adds[new - 1]]
+        go = _at_least_none(H, slope + H @ w, w) - w
+        rise, t = float(np.dot(slope, go)), 1.0
         while True:
-            f = A @ w
-            u = A / f[:, None]
-            slope = u.sum(0) - many
-            if np.abs(slope).max() <= 0.005:
+            to = np.maximum(w + t * go, 0.0)
+            f_to = mixture(new, to)
+            then = worth(f_to, to) if f_to.min() > 0.0 else -np.inf
+            if then >= now + 0.1 * t * rise - blur or t < 1e-6:
                 break
-            size = np.sqrt((u * u).sum(0))
-            u /= size
-            go = np.linalg.solve(u.T @ u + 1e-9 * np.eye(w.size), slope / size) / size
-            end = np.where(go < 0.0, w / np.maximum(-go, 1e-300), np.inf)
-            t, now = min(1.0, float(end.min())), float(np.log(f).sum()) - many * float(w.sum())
-            better = t < 1e-9  # a part that holds nothing any more is in the way: it goes
-            to = np.where(end <= t, 0.0, w)
-            while not better and t >= 1e-9:
-                to = np.where(end <= t, 0.0, np.maximum(w + t * go, 0.0))
-                f = A @ to
-                better = f.min() > 0.0 and float(np.log(f).sum()) - many * float(to.sum()) > now
-                t *= 0.5
-            if not better:
-                break
-            keep = to > 0.0
-            parts, w, A = [p for p, k in zip(parts, keep) if k], to[keep], A[:, keep]
-        f = A @ w
-        adds = np.r_[_more(rank, n, 1.0 / f), [float((v / f).sum()) for v in whole]] - many
-        best = int(np.argmax(adds)) + 1
-        best = best if best <= n + 1 else n + 2 - best
-        if adds.max() <= 0.01 or best in parts:
-            return (w[parts.index(0)] * like / f if 0 in parts else np.zeros(rank.size)), f
-        more, lo, hi = part(best) - f, 0.0, 1.0
-        while hi - lo > 1e-6 * hi:
-            t = 0.5 * (lo + hi)
-            lo, hi = (t, hi) if float((more / (f + t * more)).sum()) > 0.0 else (lo, t)
-        parts, w, A = parts + [best], np.r_[w * (1.0 - hi), hi], np.column_stack([A, part(best)])
+            t *= 0.5
+        keep = to[m:] > 0.0
+        ks, w, f, now = new[keep], np.r_[to[:m], to[m:][keep]], f_to, then
+    return w[0] * like / f, f
+
+
+def _at_least_none(H: np.ndarray, b: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """The x without negative parts that makes x H x / 2 - b x least, from a start (Lawson and Hanson's active sets)."""
+    size = 1.0 / np.sqrt(np.maximum(np.diag(H), 1e-300))
+    H, b, x = H * size[:, None] * size + 1e-10 * np.eye(b.size), b * size, x / size
+    on = x > 0.0
+    for _ in range(20 * b.size + 20):
+        if on.any():
+            z = np.zeros(b.size)
+            z[on] = np.linalg.solve(H[np.ix_(on, on)], b[on])
+            low = on & (z <= 0.0)
+            if low.any():
+                t = x[low] / np.maximum(x[low] - z[low], 1e-300)
+                x = x + float(t.min()) * (z - x)
+                on[np.nonzero(low)[0][t <= t.min()]] = False
+                x[~on] = 0.0
+                continue
+            x = z
+        lack = np.where(on, -np.inf, b - H @ x)
+        k = int(np.argmax(lack))
+        if not lack[k] > 1e-9 * max(float(np.abs(b).max()), 1e-300):
+            break
+        on[k] = True
+    return x * size
+
+
+def _missing_probability(K, threads, top, mass_hill, tall, like, alone, free, chance):
+    n = int(alone.sum())
+    # Depth and tissue differ from place to place: what a hill holds and how high it is count against the given cells around.
+    ids = np.r_[np.nonzero(alone)[0], free]
+    v = np.column_stack([mass_hill, tall])
+    v = v[ids] / np.maximum(K.near_mean(top, v, alone, ids, POPULATION, threads), 1e-300)
+    place = lambda u: np.searchsorted(np.sort(u[:n]), u, side="left")
+    light = place(v[:, 0])
+    faint, light = place(np.maximum(light, place(v[:, 1])))[n:], light[n:]
+    price = math.log(n + 1) + 0.5 * math.log(free.size)  # of one more law: how far it goes, and its share
+    laws, answers, worth = [], [], []
+    while len(worth) < 2 or worth[-1] > worth[-2]:
+        told, f = _mixed(light, like, n, laws)
+        answers.append(told)
+        worth.append(float(np.log(f).sum()) - price * len(laws))
+        laws.append(like * _falls(faint, n, int(np.argmax(_more(faint, n, like / f))) + 1))  # the one that would add most
+    weight = np.exp(np.array(worth) - max(worth))
+    chance[free] = np.average(answers, axis=0, weights=weight)
+    return chance, n
 
 
 def _unstained(f: _Field, step: float, top: np.ndarray, hill: np.ndarray, home: np.ndarray, living: np.ndarray, alive: np.ndarray, nuc: np.ndarray, near: tuple[np.ndarray, ...], told: np.ndarray, tall: np.ndarray) -> tuple[np.ndarray, int]:
@@ -1908,23 +2058,8 @@ def _unstained(f: _Field, step: float, top: np.ndarray, hill: np.ndarray, home: 
     mass = _unexplained(f, step, hill, home, near, told)
     mass = mass if f.mass is None else mass * f.mass
     like = _by_genes(f, mass, hill, own, inner, given, seen)[free]
-    # Depth and tissue differ from place to place: what a hill holds and how high it is count against the given cells around.
-    ids = np.r_[np.nonzero(alone)[0], free]
-    v = np.column_stack([np.bincount(hill[own], weights=mass[own], minlength=alive.size), tall])
-    v = v[ids] / np.maximum(f.K.near_mean(top, v, alone, ids, POPULATION, f.threads), 1e-300)
-    place = lambda u: np.searchsorted(np.sort(u[:n]), u, side="left")
-    light = place(v[:, 0])
-    faint, light = place(np.maximum(light, place(v[:, 1])))[n:], light[n:]
-    price = math.log(n + 1) + 0.5 * math.log(free.size)  # of one more law: how far it goes, and its share
-    laws, answers, worth = [], [], []
-    while len(worth) < 2 or worth[-1] > worth[-2]:
-        told, f = _mixed(light, like, n, laws)
-        answers.append(told)
-        worth.append(float(np.log(f).sum()) - price * len(laws))
-        laws.append(like * _falls(faint, n, int(np.argmax(_more(faint, n, like / f))) + 1))  # the one that would add most
-    weight = np.exp(np.array(worth) - max(worth))
-    chance[free] = np.average(answers, axis=0, weights=weight)
-    return chance, n
+    mass_hill = np.bincount(hill[own], weights=mass[own], minlength=alive.size)
+    return _missing_probability(f.K, f.threads, top, mass_hill, tall, like, alone, free, chance)
 
 
 def _bridge(f: _Field, nuc: np.ndarray, living: np.ndarray, z: np.ndarray) -> float:
@@ -1940,6 +2075,52 @@ def _bridge(f: _Field, nuc: np.ndarray, living: np.ndarray, z: np.ndarray) -> fl
     wide = tally(far[0] + far[1]) + (tally(far[2]) if z.size else 0.0)
     cx, cy, cz = (*(m[ids] for m in mid), np.empty(0, dtype=np.float64))[:3]
     return float(f.K.nuclear_bridge_half(cx, cy, cz, np.sqrt(wide[ids] / many[ids]), f.threads))
+
+
+def _radial(step, bridge, missing, base, m, same, hits, mistaken, extra):
+    """Infer reach and the entire distance posterior from measured histograms."""
+    used = np.nonzero(m > 0.0)[0]
+    m = m[used]
+    # The nucleus itself tells how much of a cell's own density the hills show.
+    own = np.minimum(same[used] / np.maximum(m, 1e-9) / max(base, 1e-9), 1.0)
+    kept = np.clip(1.0 - missing * mistaken / np.maximum(hits, 1e-9), 0.0, 1.0)
+    chance = np.zeros(FAR + 1, dtype=np.float64)
+    told = chance.copy()
+    reach, doubtful, best = 0.0, 0.0, 0.0
+    places = None
+    if used.size:
+        chance[used] = _decreasing(own * kept[used], m)
+        reach, best = _reach(used, m, chance)
+        doubtful = max(reach, min(float(FAR), float(bridge / step)))
+        # At least, cells hold what rises above the rims of their own hills.  At most, they hold all that does not rise above
+        # the rims of other hills.
+        at = np.arange(FAR + 1)
+        least = np.interp(at, used, chance[used], right=0.0)
+        other, places, around, against = extra()
+        others = other[used]
+        most = np.maximum(np.interp(at, used, _decreasing(1.0 - others / m, m)), least)
+        # How far a cell goes is doubtful.  But it ends where nothing more is to be gained by any of three readings: by the
+        # least, by the most, and by the density around the nuclei, of which that is the cell's which stands above the density
+        # where the doubt ends.  Hills alone would end a cell at the first dense spot inside of it, and density alone would end
+        # it at its nucleus where cells are packed.
+        density = _falling(around, places)
+
+        def above(end: float) -> np.ndarray:
+            """How much of the density at every distance stands above the density just before the end."""
+            return np.maximum(1.0 - density[min(FAR, max(int(math.ceil(end)), 1) - 1)] / np.maximum(density, 1e-300), 0.0)
+
+        reach = min(doubtful, max(_reach(used, m, v, 1.0)[0] for v in (least, most, above(doubtful))))
+        # The chance told is midway between least and most; or, if that is more, the part of the density that stands above
+        # the density at the reach.  Of the most and of the density the nearest nucleus gets as much as it has of the hits on
+        # the hills of given nuclei, without the hits that missing nuclei explain.  If the least ends before the reach, it is
+        # drawn out to it.  Without any chance, nothing is taken.
+        nearest = _falling(hits, hits + against) * _falling(hits * kept, hits)
+        most = np.maximum(nearest * most, least)
+        least = np.interp(at * min(np.count_nonzero(least > 0.0) / (reach + 1.0), 1.0), at, least)
+        vis = min(max(base, 0.0), 1.0)
+        told = np.minimum.accumulate(np.maximum(vis * least + (1.0 - vis) * most, nearest * above(reach)))
+        reach = min(reach, float(np.count_nonzero(told > 0.0)))
+    return dict(chance=chance, told=told, reach=reach, doubtful=doubtful, best=best, missing=missing, base=base, m=m, used=used, places=places)
 
 
 def _around(f: _Field, s: float, hill, home, alive, held, share, nuc, living, z, bridge: float, near: tuple[np.ndarray, ...], apart=None, known=None, places=None) -> dict[str, Any]:
@@ -1973,51 +2154,20 @@ def _around(f: _Field, s: float, hill, home, alive, held, share, nuc, living, z,
     n_in = float(sees.sum() if f.mass is None else f.mass[sees].sum())
     base = float(own_share[sees].sum(dtype=np.float64) if f.mass is None else np.dot(own_share[sees], f.mass[sees])) / max(n_in, 1e-9)
     m = _tally(bins, live, f.mass)
-    used = np.nonzero(m > 0.0)[0]
-    m = m[used]
-    # The nucleus itself tells how much of a cell's own density the hills show.
-    own = np.minimum(_tally(bins, own_share, f.mass)[used] / np.maximum(m, 1e-9) / max(base, 1e-9), 1.0)
+    same = _tally(bins, own_share, f.mass)
     hits = _tally(bins, on_home, f.mass)
-    kept = np.clip(1.0 - missing * _tally(beyond, fooled, f.mass) / np.maximum(hits, 1e-9), 0.0, 1.0)
-    chance = np.zeros(FAR + 1, dtype=np.float64)
-    told = chance.copy()
-    reach, doubtful, best = 0.0, 0.0, 0.0
-    if used.size:
-        chance[used] = _decreasing(own * kept[used], m)
-        reach, best = _reach(used, m, chance)
-        doubtful = max(reach, min(float(FAR), float(bridge / step)))
-        # At least, cells hold what rises above the rims of their own hills.  At most, they hold all that does not rise above
-        # the rims of other hills.
-        at = np.arange(FAR + 1)
-        least = np.interp(at, used, chance[used], right=0.0)
-        others = _tally(bins, share * (live & ~on_home), f.mass)[used]
-        most = np.maximum(np.interp(at, used, _decreasing(1.0 - others / m, m)), least)
-        # How far a cell goes is doubtful.  But it ends where nothing more is to be gained by any of three readings: by the
-        # least, by the most, and by the density around the nuclei, of which that is the cell's which stands above the density
-        # where the doubt ends.  Hills alone would end a cell at the first dense spot inside of it, and density alone would end
-        # it at its nucleus where cells are packed.
-        if places is None:
-            places = _places(f, seed, z, step)
+    mistaken = _tally(beyond, fooled, f.mass)
+
+    def extra():
+        other = _tally(bins, share * (live & ~on_home), f.mass)
+        area = _places(f, seed, z, step) if places is None else places
         around = _tally(far.astype(np.int16), live, f.mass)
         around[0] += n_in
-        density = _falling(around, places)
+        against = _tally(bins, live & given[hill] & ~on_home, f.mass)
+        return other, area, around, against
 
-        def above(end: float) -> np.ndarray:
-            """How much of the density at every distance stands above the density just before the end."""
-            return np.maximum(1.0 - density[min(FAR, max(int(math.ceil(end)), 1) - 1)] / np.maximum(density, 1e-300), 0.0)
-
-        reach = min(doubtful, max(_reach(used, m, v, 1.0)[0] for v in (least, most, above(doubtful))))
-        # The chance told is midway between least and most; or, if that is more, the part of the density that stands above
-        # the density at the reach.  Of the most and of the density the nearest nucleus gets as much as it has of the hits on
-        # the hills of given nuclei, without the hits that missing nuclei explain.  If the least ends before the reach, it is
-        # drawn out to it.  Without any chance, nothing is taken.
-        nearest = _falling(hits, hits + _tally(bins, live & given[hill] & ~on_home, f.mass)) * _falling(hits * kept, hits)
-        most = np.maximum(nearest * most, least)
-        least = np.interp(at * min(np.count_nonzero(least > 0.0) / (reach + 1.0), 1.0), at, least)
-        vis = min(max(base, 0.0), 1.0)
-        told = np.minimum.accumulate(np.maximum(vis * least + (1.0 - vis) * most, nearest * above(reach)))
-        reach = min(reach, float(np.count_nonzero(told > 0.0)))
-    return dict(who=who, far=far, far2=far2, live=live, inside=inside, chance=chance, told=told, reach=reach, doubtful=doubtful, best=best, missing=missing, base=base, m=m, used=used, places=places)
+    law = _radial(step, bridge, missing, base, m, same, hits, mistaken, extra)
+    return dict(law, who=who, far=far, far2=far2, live=live, inside=inside)
 
 
 def _homes(f: _Field, hill: np.ndarray, n_hills: int) -> np.ndarray:
@@ -2037,6 +2187,37 @@ def _homes(f: _Field, hill: np.ndarray, n_hills: int) -> np.ndarray:
 
 
 ############################################################
+def _additional(law, precise, sure, measure):
+    """Which proposed cells improve the joint expected F1?"""
+    m, used, chance, reach = law["m"], law["used"], law["told"], law["doubtful"]
+    # As many new cells as make the F1 to expect over all cells greatest.  A new cell takes its hill from the nearest
+    # given ones: they lose what they would have been right about, were it none.  The given ones enter with their
+    # whole doubt, as it is the hills of missing nuclei that shorten their reach; and what is taken because of the
+    # doubt counts as if the doubt were true: the chance is drawn out to where they reach.
+    ends = _reach(used, m, chance, 1.0)[0]
+    chance = np.interp(np.arange(FAR + 1) * min(ends / max(reach, 1e-9), 1.0), np.arange(FAR + 1), chance)
+    size, old, lost = measure(chance, reach)
+    win, more = precise * sure * size - (1.0 - sure) * lost, size - old
+    within = used < reach
+    right, took = float(np.dot(m[within], chance[used[within]])), float(m[within].sum())
+    all_of = float(np.dot(m, chance[used])) + precise * float(np.dot(sure, size))
+    best, pick = 2.0 * right / max(took + all_of, 1e-9), np.empty(0, dtype=np.int64)
+    while True:
+        on = np.nonzero((size > 0.0) & (2.0 * win > best * more))[0]
+        f1 = 2.0 * (right + float(win[on].sum())) / max(took + float(more[on].sum()) + all_of, 1e-9)
+        if f1 <= best * (1.0 + 1e-12):
+            break
+        best, pick = f1, on
+    return pick
+
+
+def _record_law(info, law, n_new, width, scale):
+    reach, told = law["reach"], law["told"]
+    if law["used"].size:
+        info.update(reach=float(reach * width * scale / 8.0), threshold=float(told[min(FAR, max(int(math.ceil(reach)) - 1, 0))]) if reach > 0.0 else 1.0, expected_f1=law["best"])
+    info.update(cells_without_nucleus=n_new, nuclei_missing=law["missing"], own_share_nuclear=law["base"], same_hill_nuclear=law["base"])
+
+
 def _deal(f: _Field, r: dict[str, Any], s: float, L: int, width_at, info: dict[str, Any], cell_sub: np.ndarray, post_sub: np.ndarray, fresh: int) -> tuple[int, int]:
     """Gives the molecules that have no cell yet to the cells of one population, numbered from `fresh` on where they have
     no name.  Returns the next free number and how many given nuclei have become cells."""
@@ -2054,7 +2235,7 @@ def _deal(f: _Field, r: dict[str, Any], s: float, L: int, width_at, info: dict[s
                 top = peak.copy()
                 K.climb_pair(
                     at_q, top, q, f.X, f.Y, layer, f.half, f.Wq, f.start,
-                    f.side, f.nx, f.ny, px, h, w_px, L, k, kz, float(FINE), 256 if L == 1 else 64, f.threads,
+                    f.side, f.nx, f.ny, px, h, w_px, L, k, kz, float(FINE), 256 if L == 1 else 64, f.threads, *f.height(px, 0.5),
                 )
             else:
                 top = climb_map(peak.copy(), q)
@@ -2069,7 +2250,7 @@ def _deal(f: _Field, r: dict[str, Any], s: float, L: int, width_at, info: dict[s
             at_rim = at.copy()
             lvl_sf, *rms_sf = K.climb_rims(
                 at_rim, f.X, f.Y, layer, f.half, f.Wq, f.start,
-                f.side, f.nx, f.ny, px, h, w_px, L, k, kz, float(FINE), 256 if L == 1 else 64, f.threads,
+                f.side, f.nx, f.ny, px, h, w_px, L, k, kz, float(FINE), 256 if L == 1 else 64, f.threads, *f.height(px),
             )
             del at_rim
         sh_sf = _own_share(peak, hill, lvl_sf, rms_sf)
@@ -2122,7 +2303,9 @@ def _deal(f: _Field, r: dict[str, Any], s: float, L: int, width_at, info: dict[s
             bridge = _bridge(f, nuc_live, nuc_alive, z_nn)
             law = _around(f, s, hill, home, alive, held, share, nuc_live, nuc_alive, z_nn, bridge, near)
             top = np.column_stack([peak % hw // w_px * px, peak % w_px * px, peak // hw * s]).astype(np.float64)
-            sure, n_alone = _unstained(f, s / 8.0, top, hill, home, nuc_alive, alive, nuc_live, near, law["told"], tall)
+            # Where only the given nuclei vouch for tissue, the RNA shows no cells, and none is called without a nucleus.
+            shown = alive if r["ev"]["rate_tissue"] > 0.5 else alive & (np.bincount(home[nuc_alive], minlength=alive.size) > 0)
+            sure, n_alone = _unstained(f, s / 8.0, top, hill, home, nuc_alive, shown, nuc_live, near, law["told"], tall)
             q_given = n_alone / (n_alone + float(sure.sum()))
             if turn == 1:
                 del near, share, law
@@ -2140,32 +2323,18 @@ def _deal(f: _Field, r: dict[str, Any], s: float, L: int, width_at, info: dict[s
             beside = given[hill] & ~inside_live
             precise = min(float(np.dot(share[beside], w_all[beside]) / max(float(w_all[beside].sum()), 1e-9)) / max(law["base"], 1e-9), 1.0)
             del beside
-            m, used, chance, reach = law["m"], law["used"], law["told"], law["doubtful"]
-            # As many new cells as make the F1 to expect over all cells greatest.  A new cell takes its hill from the nearest
-            # given ones: they lose what they would have been right about, were it none.  The given ones enter with their
-            # whole doubt, as it is the hills of missing nuclei that shorten their reach; and what is taken because of the
-            # doubt counts as if the doubt were true: the chance is drawn out to where they reach.
-            ends = _reach(used, m, chance, 1.0)[0]
-            chance = np.interp(np.arange(FAR + 1) * min(ends / max(reach, 1e-9), 1.0), np.arange(FAR + 1), chance)
-            at = np.maximum(law["far"], 0.0).astype(np.int16)
-            out = live & ~inside_live
-            free = out & ~given[hill]
-            gone = _tally(at, free * sure[hill], f.mass) / np.maximum(_tally(at, out, f.mass), 1e-9)
-            theirs = np.minimum(chance / np.maximum(1.0 - gone, 1e-9), 1.0)
-            taken = free & (at < reach)
-            size, old, lost = (np.bincount(hill[on], weights=v[on], minlength=peak.size) for on, v in ((free, w_all), (taken, w_all), (taken, w_all * theirs[at])))
-            win, more = precise * sure * size - (1.0 - sure) * lost, size - old
-            within = used < reach
-            right, took = float(np.dot(m[within], chance[used[within]])), float(m[within].sum())
-            all_of = float(np.dot(m, chance[used])) + precise * float(np.dot(sure, size))
-            best, pick = 2.0 * right / max(took + all_of, 1e-9), np.empty(0, dtype=np.int64)
-            while True:
-                on = np.nonzero((size > 0.0) & (2.0 * win > best * more))[0]
-                f1 = 2.0 * (right + float(win[on].sum())) / max(took + float(more[on].sum()) + all_of, 1e-9)
-                if f1 <= best * (1.0 + 1e-12):
-                    break
-                best, pick = f1, on
-            del at, out, free, taken
+            def measure(chance, reach):
+                at = np.maximum(law["far"], 0.0).astype(np.int16)
+                out = live & ~inside_live
+                free = out & ~given[hill]
+                gone = _tally(at, free * sure[hill], f.mass) / np.maximum(_tally(at, out, f.mass), 1e-9)
+                theirs = np.minimum(chance / np.maximum(1.0 - gone, 1e-9), 1.0)
+                taken = free & (at < reach)
+                size, old, lost = (np.bincount(hill[on], weights=v[on], minlength=peak.size) for on, v in ((free, w_all), (taken, w_all), (taken, w_all * theirs[at])))
+                return size, old, lost
+
+            pick = _additional(law, precise, sure, measure)
+            del measure
             if pick.size:
                 n_new = pick.size
                 seat = np.full(peak.size, -1, dtype=np.int64)
@@ -2185,9 +2354,7 @@ def _deal(f: _Field, r: dict[str, Any], s: float, L: int, width_at, info: dict[s
                 law = _around(f, s, hill, home, alive, held, share, nuc_live, nuc_alive, z_nn, bridge, _nearest_two(f, hill, home, alive, nuc_live, z_nn), known=law)
         r = pixels = climb_map = None
         told, reach, far, far2, who, live = (law[v] for v in ("told", "reach", "far", "far2", "who", "live"))
-        if law["used"].size:
-            info.update(reach=float(reach * s * f.scale / 8.0), threshold=float(told[min(FAR, max(int(math.ceil(reach)) - 1, 0))]) if reach > 0.0 else 1.0, expected_f1=law["best"])
-        info.update(cells_without_nucleus=n_new, nuclei_missing=law["missing"], own_share_nuclear=law["base"], same_hill_nuclear=law["base"])
+        _record_law(info, law, n_new, s, f.scale)
         for c in _parts(f.n):
             i = f.order[c]
             p, q = (np.where(v[c] >= 0.0, told[np.maximum(v[c], 0.0).astype(np.int64)], 0.0) for v in (far, far2))
@@ -2197,6 +2364,108 @@ def _deal(f: _Field, r: dict[str, Any], s: float, L: int, width_at, info: dict[s
             post_sub[i] = np.where(on, p * np.where(w_safe >= f.names.size, sure[home[w_safe]], 1.0), post_sub[i])
             cell_sub[i] = np.where(on, names[w_safe], cell_sub[i])
         return fresh + n_new, int(nuc_alive.sum()) - n_new
+
+
+
+def _empty(n, active_backend):
+    return dict(
+        n_tx=n, n_cells=0, has_prior=False, n_prior=0, nan_count=0, converged=True, backend=active_backend,
+        width=0.0, layers=1, dim=2,
+        evidence=dict(votes=0, rate=0.5, need=0.0, log_e=0.0),
+    )
+
+
+def _populations(pending, cell_sub, post_sub, fresh, given, info, t0, supplied_z):
+    """Read each population once, then preserve the untouched field for the remainder."""
+    info["has_prior"] = bool(given > 0)
+    info["n_prior"] = int(given)
+    f = pending.pop()
+    K = f.K
+    # Population by population: what the tissue found so far leaves over is searched again as a field of its own.
+    groups: list[dict[str, Any]] = []
+    kept = 0
+    todo = [(f, _scale(f))]
+    K.trim_heap()
+    while todo:
+        field, (s, ruler, L, scan) = todo.pop(0)
+        note = {} if groups else info
+        f, r = copy.copy(field), None
+        # Transfer a live optical index, never duplicate it.  The unweighted
+        # parent is now needed only for the residual population.
+        field.rest()
+        deep, width_at = L > 1, None
+        if f.nuc is not None:
+            s_init = s
+            if s <= 0.0 and f.Z is not None:
+                if f.depth <= 0.0:
+                    f.depth = _depth(f, 0.0)
+                s3 = max(0.5 * f.core, f.gap)
+                while f.depth > 0.0 and _layers(f, s3) == 1 and s3 <= f.depth:
+                    s3 *= STEP
+                deep = _layers(f, s3) > 1
+                if deep:
+                    s_init = s3
+            narrow = max(s_init if deep else 0.0, 0.5 * f.core, f.gap)  # two nuclei that touch still have a hill each
+            width_at = _nuclear_width(f, s_init, deep, narrow)
+            w = width_at(1.0)
+            if s <= 0.0 and deep and w > 0.0:
+                L = _layers(f, w)
+            K.trim_heap()
+            narrow = min(narrow, w)
+            r = f.trace(s, L, nuclear=w, wide=narrow)
+            s, L = narrow, r["L"]
+            K.trim_heap()
+        else:
+            # The width of most evidence is too great where molecules are few, and too small where they are many; the
+            # ruler errs by the kind of tissue.  Neither is known to be the better one: the cells are cut in the middle.
+            w = math.sqrt(s * ruler)
+            r = f.trace(s, L, wide=w)
+            if r["hill"] is not None:
+                lean, note["phases"] = f.reweight(r, w)
+                note["first_width"] = float(w * f.scale)
+                if note["phases"]["spread"] > 0.0:
+                    s = _retune(f, s, deep)
+                    r = None
+                    K.trim_heap()
+                    L = _layers(f, s) if deep else 1
+                    w = math.sqrt(s * ruler)
+                    r = f.trace(s, L, wide=w, need_rims=True, lean=lean)
+                K.trim_heap()
+            note.update(tissue_width=float(s * f.scale), ruler=float(ruler * f.scale))
+            s, L = w, r["L"]
+        if supplied_z and s > 0.0 and int(L) == 1 and r.get("hill") is not None:
+            warnings.warn(
+                "Axial (z) layers did not separate; using 2D segmentation.",
+                UserWarning,
+                stacklevel=4,
+            )
+        note.update(
+            width=float(s * f.scale),
+            layers=int(L),
+            dim=(3 if int(L) > 1 else 2),
+            scan=[[round(float(a * f.scale), 4), round(float(b), 2)] for a, b in zip(*scan)],
+            t_scale=round(time.time() - t0, 4),
+        )
+        f.rest()
+        if r["ev"] is not None:
+            note["evidence"] = r["ev"]
+        if r["hill"] is not None and r["ev"].get("log_e", 0.0) > 0.0:
+            left = field.without(field.gone.add(r["tissue"], GRID * r["s"]))
+            if left is not None:
+                scale = _scale(left)
+                left.rest()
+                if scale[0] > 0.0 or left.nuc is not None:
+                    todo.append((left, scale))
+        field = None
+        if r["hill"] is not None:
+            before = fresh
+            fresh, n_kept = f.assign(r, s, L, width_at, note, cell_sub, post_sub, fresh)
+            kept += n_kept
+            groups.append(dict(width=note["width"], cells=(n_kept or fresh - before), reach=note.get("reach"), rate=(note.get("evidence") or {}).get("rate_tissue"), nuclei=n_kept, new_cells=fresh - before))
+    if given:
+        info["nuclei_kept"] = kept / given
+    if len(groups) > 1:
+        info["populations"] = groups
 
 
 
@@ -2214,11 +2483,7 @@ def segment_field(
     t0 = time.time()
     K, active_backend = _get_kernels(backend)
     n = int(x.size)
-    info: dict[str, Any] = dict(
-        n_tx=n, n_cells=0, nan_count=0, converged=True, backend=active_backend,
-        width=0.0, layers=1, dim=2,
-        evidence=dict(votes=0, rate=0.5, need=0.0, log_e=0.0),
-    )
+    info = _empty(n, active_backend)
     cell = np.zeros(n, dtype=np.int64)
     post = np.zeros(n, dtype=np.float64)
     if n < 32 or float(np.ptp(x)) <= 0.0 or float(np.ptp(y)) <= 0.0:
@@ -2272,92 +2537,14 @@ def segment_field(
     post_work = post if agg_inv is None else np.zeros(n_work, dtype=np.float64)
     cell_sub = cell_work if f.n == n_work else np.zeros(f.n, dtype=np.int64)
     post_sub = post_work if f.n == n_work else np.zeros(f.n, dtype=np.float64)
-    # Population by population: what the tissue found so far leaves over is searched again as a field of its own.
-    groups: list[dict[str, Any]] = []
-    fresh, kept, given = 1 if f.nuc is None else int(f.names.max()) + 1, 0, int(f.names.size)
-    todo = [(f, _scale(f))]
-    K.trim_heap()
-    while todo:
-        field, (s, ruler, L, scan) = todo.pop(0)
-        note = {} if groups else info
-        f, r = copy.copy(field), None
-        deep, width_at = L > 1, None
-        if f.nuc is not None:
-            s_init = s
-            if s <= 0.0 and f.Z is not None:
-                if f.depth <= 0.0:
-                    f.depth = _depth(f, 0.0)
-                s3 = max(0.5 * f.core, f.gap)
-                while f.depth > 0.0 and _layers(f, s3) == 1 and s3 <= f.depth:
-                    s3 *= STEP
-                deep = _layers(f, s3) > 1
-                if deep:
-                    s_init = s3
-            narrow = max(s_init if deep else 0.0, 0.5 * f.core, f.gap)  # two nuclei that touch still have a hill each
-            width_at = _nuclear_width(f, s_init, deep, narrow)
-            w = width_at(1.0)
-            if s <= 0.0 and deep and w > 0.0:
-                L = _layers(f, w)
-            K.trim_heap()
-            narrow = min(narrow, w)
-            r = _hills(f, s, L, nuclear=w, wide=narrow)
-            s, L = narrow, r["L"]
-            K.trim_heap()
-        else:
-            # The width of most evidence is too great where molecules are few, and too small where they are many; the
-            # ruler errs by the kind of tissue.  Neither is known to be the better one: the cells are cut in the middle.
-            w = math.sqrt(s * ruler)
-            r = _hills(f, s, L, wide=w)
-            if r["hill"] is not None:
-                lean, note["phases"] = _lean(f, r)
-                note["first_width"] = float(w * f.scale)
-                if note["phases"]["spread"] > 0.0:
-                    likely = np.exp(lean)[f.gene]
-                    f.weigh(likely if f.mass is None else likely * f.mass)
-                    s = _retune(f, s, deep)
-                    r = None
-                    K.trim_heap()
-                    L = _layers(f, s) if deep else 1
-                    w = math.sqrt(s * ruler)
-                    r = _hills(f, s, L, wide=w, need_rims=True)
-                K.trim_heap()
-            note.update(tissue_width=float(s * f.scale), ruler=float(ruler * f.scale))
-            s, L = w, r["L"]
-        if z is not None and s > 0.0 and int(L) == 1 and r.get("hill") is not None:
-            warnings.warn(
-                "Axial (z) layers did not separate; using 2D segmentation.",
-                UserWarning,
-                stacklevel=3,
-            )
-        note.update(
-            width=float(s * f.scale),
-            layers=int(L),
-            dim=(3 if int(L) > 1 else 2),
-            scan=[[round(float(a * f.scale), 4), round(float(b), 2)] for a, b in zip(*scan)],
-            t_scale=round(time.time() - t0, 4),
-        )
-        if r["ev"] is not None:
-            note["evidence"] = r["ev"]
-        if r["hill"] is not None and r["ev"].get("log_e", 0.0) > 0.0:
-            left = _without(field, field.gone.add(r.pop("tissue"), GRID * r["s"]))
-            if left is not None:
-                scale = _scale(left)
-                if scale[0] > 0.0 or left.nuc is not None:
-                    todo.append((left, scale))
-        field = None
-        if r["hill"] is not None:
-            before = fresh
-            fresh, n_kept = _deal(f, r, s, L, width_at, note, cell_sub, post_sub, fresh)
-            kept += n_kept
-            groups.append(dict(width=note["width"], cells=(n_kept or fresh - before), reach=note.get("reach"), rate=(note.get("evidence") or {}).get("rate_tissue"), nuclei=n_kept, new_cells=fresh - before))
-    if given:
-        info["nuclei_kept"] = kept / given
-    if len(groups) > 1:
-        info["populations"] = groups
+    keep_idx, first, given = f.keep_idx, (1 if f.nuc is None else int(f.names.max()) + 1), int(f.names.size)
+    pending = [f]
+    del f
+    _populations(pending, cell_sub, post_sub, first, given, info, t0, z is not None)
 
     if cell_sub is not cell_work:
-        cell_work[f.keep_idx] = cell_sub
-        post_work[f.keep_idx] = post_sub
+        cell_work[keep_idx] = cell_sub
+        post_work[keep_idx] = post_sub
     if agg_inv is not None:
         cell[:] = cell_work[agg_inv]
         post[:] = post_work[agg_inv]

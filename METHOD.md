@@ -78,6 +78,18 @@ Version `0.21.0` adds zero new empirical cliff constants (`9` open cliffs unchan
 - **Zero-SciPy pooled patch-vote rescue (`P2_patch_logK`, `field_accel.hpp::label_2d`):** Evaluates unconfirmed 2D (`L == 1`) nuclear-bearing `BLOCK = 2` (2x2-pooled, 4 sites per block) connected components identically across dense and sparse `volume_sample` paths directly by their split-gene votes at the confirmed tissue rate `r*` without paying the outline perimeter penalty, admitting a component only when `gain > 2 log(max(K, 2))` (Bonferroni union bound over `K` tested components; `0` fake nuclei rescued on `40 µm` and `0 µm` touching noise boxes).
 - **Nuclear-surface bridge reach (`B2_bridge_rms`, `field_accel.hpp::nuclear_bridge_half`):** Inside accepted tissue `T*`, floors guided cytoplasmic reach at the free inter-nuclear midpoint `0.5 * median(max(0, d_nn - r_rms_i - r_rms_j))` in 2D and scaled 3D, preventing sub-cellular density hills from truncating packed large cells while preserving `0` false calls on every null.
 
+### Without a stain, molecules climb the map of the nuclei (`0.26.0`)
+In many tissues (ovary, prostate, lung) a nucleus holds less RNA than the cytoplasm around it. The densest spots then lie where cells meet, and hills of the density cut through the nuclei. The genes of nuclei, which the two phases of `0.21.0` learn from the tissue itself, show where the nuclei are whether they are dark or bright. So once these genes are known, molecules climb this map instead of the density:
+
+`height = full * (t + sqrt(t^2 + 1))`, with `full = b / (b + usual)` and `t = 3 + sure * mean score / spread`
+
+- `b` is the smoothed density, `usual` the density of the area that holds RNA (molecules over the area they cover).
+- The mean score of the molecules at a place is drawn to nothing where few molecules lie: by as many as it takes for the noise of their mean to equal `spread`, how far places truly differ in it.
+- **Which phase is the nucleus?** Nuclei are round and lie apart; what is around them hangs together. So the outline of the nuclear phase bulges more often than it caves in. Both kinds of corners are counted where the map crosses its surroundings (`corners`), wherever at least one molecule lies in the window. This replaces the votes on tops and passes, which took the cytoplasm for the nucleus in the ileum.
+- `sure` is the chance that the outline bulges for more than chance, `erf(z / sqrt(2))` for the difference of both counts in standard errors. Without genes of nuclei, or without an outline that tells, `t` is constant and the molecules climb the density as before.
+
+The numbers 3 and 4 (the surroundings are four widths wide) are not tuned to any data set: accuracy is flat within 0.003 from 2 to 4 and from 3 to 5. All sums are exact, and the compiled kernels equal `reference.py` bit for bit.
+
 ### Nuclear-Width Rim-Height Guided Segmentation & Bounded-RAM Acceleration (`0.22.0`)
 Version `0.22.0` leaves stain-free segmentation 100% bit-exact while replacing stain-free border inheritance in prior-guided mode with four unified geometric operations (`CPU == reference.py` bit-exact across 2D and 3D):
 - **Pairwise nuclear-hill width (`_nuclear_width`, `solver.py`):** Climbs the quarter-octave ladder via `_walk()` to the smoothing width `w` maximizing pairwise F1 agreement between supplied nuclear labels and steepest-ascent density hills, decoupling guided border resolution from transcript depth and gene panel composition.
@@ -116,3 +128,7 @@ A stain misses nuclei: some at random, and sometimes those of a whole cell type.
 For each reading, the reach with the greatest expected F1 is found (`_reach`). `0.24.0` asked instead up to where the density falls with certainty (`_faded`, with a price of `1 * log(n)` for every fall). In thin data no fall is certain, so cells could be cut at their nuclei. `_faded` and its constant are gone. In thin data the new rule places fewer molecules and is right about more of them (`CLAIM.md`).
 
 **One width for a field.** `0.24.0` first split a field into parts whose cells differ in size (`_kinds`, `HOOD`). `0.25.0` does not: a field gets one width, and what its cells leave over is searched again as a field of its own (`_without`), so that large or dim cells beside small ones are still found. Without nuclei the scan of widths can now stop early, as it does with nuclei. At full depth, the new reach and the missing split together change a cell in only 5 of 1,354 runs with nuclei.
+
+## Exact Mixture Fit and Bounded-Memory Streaming
+
+In version 0.26.0, the missing-nucleus mixture (`_mixed`) adds all locally improving laws simultaneously and updates all shares via an exact Newton step (`_at_least_none`) to 64-bit optimality in 8–16 rounds, removing the `0.01`-nat stopping tolerance. On Linux and macOS, `segment_stream()` executes the exact same solver protocol directly over memory-mapped columns with bounded external reductions inside caller-supplied scratch, producing identical `cell_id`, `posterior`, and `merkle_sha256` results in under 415 MiB peak RAM on 53.3-million-transcript whole-organ sections.

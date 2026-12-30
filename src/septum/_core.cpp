@@ -5,6 +5,7 @@
 // bit-identical across molecule order, tile boundaries, thread counts, and SIMD widths.
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
 
 #include <algorithm>
 #include <cmath>
@@ -163,6 +164,12 @@ Molecules molecules(
 
 Kernel kernel(const In<double>& k, const In<double>& kz) {
     return {std::vector<double>(k.data(), k.data() + k.size()), std::vector<double>(kz.data(), kz.data() + kz.size())};
+}
+
+accel::Shape shape_of(const In<i64>& score, const std::vector<double>& shape, i64 n) {
+    if (score.size() == 0) return {};
+    if (score.size() != n || shape.size() != 4 || !(shape[0] > 0.0) || !(shape[3] >= 0.0)) throw std::invalid_argument("score and shape do not fit");
+    return {score.data(), shape[0], shape[1], shape[2], shape[3]};
 }
 
 }  // namespace
@@ -507,28 +514,48 @@ PYBIND11_MODULE(_core, m) {
     m.def("region_cut", &dual::region_cut, nc("gain"), nc("seen"), py::arg("beta"));
     m.def("climb", [](In<i64> at_, int which, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
                       double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
-                      In<double> k, In<double> kz, double dz, i64 tile, i64 /*room*/, int threads) {
-              if (L > 1) {
+                      In<double> k, In<double> kz, double dz, i64 tile, i64 /*room*/, int threads, In<i64> score, const std::vector<double>& shape) {
+              if (L > 1 && score.size() == 0) {
                   frontier3d::climb_stream(at_, which, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, threads);
                   return;
               }
               const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
               const Kernel K = kernel(k, kz);
               In<i64> empty_extra(static_cast<py::ssize_t>(0));
-              accel::climb_forest(at_, empty_extra, which, M, K, blur, px, h, w, L, dz, tile, threads);
+              accel::climb_forest(at_, empty_extra, which, M, K, blur, px, h, w, L, dz, tile, threads, accel::Unseen{}, shape_of(score, shape, M.n));
           }, nc("at"), py::arg("which"), nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
-          nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("room"), py::arg("threads"));
+          nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("room"), py::arg("threads"),
+          nc("score") = In<i64>(static_cast<py::ssize_t>(0)), py::arg("shape") = std::vector<double>{});
     m.def("climb_rims", [](In<i64> at_, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
                            double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
-                           In<double> k, In<double> kz, double dz, i64 tile, int threads) {
+                           In<double> k, In<double> kz, double dz, i64 tile, int threads, In<i64> score, const std::vector<double>& shape) {
               const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
               if (k.size() < 1 || kz.size() < 1) throw std::invalid_argument("empty climb_rims kernel");
               const Kernel K = kernel(k, kz);
-              return accel::climb_rims(at_, M, K, blur, px, h, w, L, dz, tile, threads);
+              return accel::climb_rims(at_, M, K, blur, px, h, w, L, dz, tile, threads, shape_of(score, shape, M.n));
           }, nc("at"), nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
-          nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("threads"));
+          nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("threads"),
+          nc("score") = In<i64>(static_cast<py::ssize_t>(0)), py::arg("shape") = std::vector<double>{});
+    m.def("survey", [](In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> score, In<i64> start,
+                       double side, i64 nx, i64 ny, double unit, double grain, double px, i64 h, i64 w, i64 L,
+                       In<double> k, In<double> kz, i64 tile, int threads) {
+              const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
+              if (score.size() != M.n || k.size() < 1 || kz.size() < 1) throw std::invalid_argument("invalid survey arguments");
+              return accel::survey(M, kernel(k, kz), blur, score.data(), unit, grain, px, h, w, L, tile, threads);
+          }, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("score"), nc("start"),
+          py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("unit"), py::arg("grain"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
+          nc("k"), nc("kz"), py::arg("tile"), py::arg("threads"));
+    m.def("corners", [](In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> score, In<i64> start,
+                        double side, i64 nx, i64 ny, double least, double px, i64 h, i64 w, i64 L,
+                        In<double> near, In<double> far, In<double> kz, i64 tile, int threads) {
+              const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
+              if (score.size() != M.n || near.size() < 1 || far.size() < 1 || kz.size() < 1) throw std::invalid_argument("invalid corners arguments");
+              return accel::corners(M, kernel(near, kz), kernel(far, kz), blur, score.data(), least, px, h, w, L, tile, threads);
+          }, nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("score"), nc("start"),
+          py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("least"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
+          nc("near"), nc("far"), nc("kz"), py::arg("tile"), py::arg("threads"));
     m.def("next_nearest", &accel::next_nearest, nc("X"), nc("Y"), nc("Z"), nc("nuc"), nc("live"), nc("besides"),
           nc("start"), py::arg("nx"), py::arg("ny"), py::arg("threads"));
     m.def("places_rings", &accel::places_rings, nc("X"), nc("Y"), nc("Z"), nc("nuc"),
@@ -537,17 +564,18 @@ PYBIND11_MODULE(_core, m) {
           py::arg("step"), py::arg("far_max"), py::arg("gone"), py::arg("threads"));
     m.def("climb_pair", [](In<i64> at_, In<i64> extra_, int which, In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
                            double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
-                           In<double> k, In<double> kz, double dz, i64 tile, int threads) {
-              if (L > 1) {
+                           In<double> k, In<double> kz, double dz, i64 tile, int threads, In<i64> score, const std::vector<double>& shape) {
+              if (L > 1 && score.size() == 0) {
                   frontier3d::climb_pair_stream(at_, extra_, which, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, threads);
                   return;
               }
               const Molecules M = molecules(X, Y, Zl, half, Wq, start, side, nx, ny, L);
               const Kernel K = kernel(k, kz);
-              accel::climb_forest(at_, extra_, which, M, K, blur, px, h, w, L, dz, tile, threads);
+              accel::climb_forest(at_, extra_, which, M, K, blur, px, h, w, L, dz, tile, threads, accel::Unseen{}, shape_of(score, shape, M.n));
           }, nc("at"), nc("extra"), py::arg("which"), nc("X"), nc("Y"), nc("Zl"), nc("half"), nc("Wq"), nc("start"),
           py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("px"), py::arg("h"), py::arg("w"), py::arg("L"),
-          nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("threads"));
+          nc("k"), nc("kz"), py::arg("dz"), py::arg("tile"), py::arg("threads"),
+          nc("score") = In<i64>(static_cast<py::ssize_t>(0)), py::arg("shape") = std::vector<double>{});
     m.def("nearest", [](In<float> X, In<float> Y, In<float> Z, In<i32> nuc, In<bool> live, In<i64> start,
                         double side, i64 nx, i64 ny, bool other, int threads) {
               return accel::nearest_visit(X, Y, Z, nuc, live, start, side, nx, ny, other, threads, false, true);

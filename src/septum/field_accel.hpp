@@ -7,6 +7,7 @@
 #include <pybind11/pybind11.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <unordered_map>
@@ -24,6 +26,7 @@
 
 #include "team.hpp"
 #include "ground.hpp"
+#include "rings.hpp"
 
 namespace accel {
 
@@ -769,10 +772,7 @@ NearTree {
         std::fill(out, out + n_bins, 0.0);
         if (row.empty()) return;
         const double n_tot = static_cast<double>(start[nx * ny]);
-        double pitch = std::max(4.0 * step, std::sqrt(Lx * Ly / n_tot));
-        if (tall > pitch) {
-            pitch = std::max(4.0 * step, std::cbrt(Lx * Ly * tall / n_tot));
-        }
+        double pitch = septum_rings::pitch(Lx, Ly, tall, step, n_tot);
         double inner = 0.0;
         double outer = 16.0 * pitch;
         i64 finest = 0;
@@ -1062,6 +1062,19 @@ struct ClimbGeom {
     }
 };
 
+// What the molecules climb.  Without a score it is the density itself.  With one it is the share of a place that is full,
+// b / (b + usual), times how far its genes are those of a nucleus: `most`, more or less the mean score of the molecules there in
+// units of its spread between places, bent so that it never falls to nothing.  The mean of few molecules is drawn to nothing.
+struct Shape {
+    const i64* score = nullptr;
+    double usual = 1.0, most = 0.0, gain = 0.0, trust = 0.0;
+    double operator()(double b, double v) const {
+        if (!(b > 0.0)) return 0.0;
+        const double t = most + gain * v / (b + trust);
+        return b / (b + usual) * (t + std::sqrt(t * t + 1.0));
+    }
+};
+
 struct ClimbChart {
     static constexpr i64 kUnset = std::numeric_limits<i64>::min();
     const ClimbGeom& grid;
@@ -1124,7 +1137,7 @@ struct ClimbChart {
         return answer;
     }
 
-    // Density at a pixel of this tile or next to it.
+    // Height of a pixel of this tile or next to it.
     double height(i64 p) const {
         const i64 l = p / grid.hw, i = (p % grid.hw) / grid.w - u, j = p % grid.w - v;
         return s[(l * H + i + g) * W + j + g];
@@ -1162,7 +1175,7 @@ template <class MolT, class KerT, class BlurFn, class Witness = Unseen>
 inline void climb_forest(
     Buf<i64>& at_, Buf<i64>& extra_, int which,
     const MolT& M, const KerT& K, BlurFn&& blur_fn,
-    double px, i64 h, i64 w, i64 L, double dz, i64 tile, int threads, Witness&& see = Witness{}
+    double px, i64 h, i64 w, i64 L, double dz, i64 tile, int threads, Witness&& see = Witness{}, const Shape& shape = Shape{}
 ) {
     ClimbGeom g(h, w, L, tile);
     if (which < 0 || which > 2 || !(dz > 0.0) || !(px > 0.0) || at_.ndim() != 1 || extra_.ndim() != 1) {
@@ -1216,7 +1229,7 @@ inline void climb_forest(
         auto look = eye;
         std::vector<i32> path;
         std::vector<i64> ints;
-        std::vector<double> A, T;
+        std::vector<double> A, B, T;
         for (i64 t; (t = next.fetch_add(1)) < g.nt;) {
             const i64 r = (t / g.nx) * tile, c = (t % g.nx) * tile;
             const i64 hh = std::min(tile, h - r), ww = std::min(tile, w - c);
@@ -1227,6 +1240,20 @@ inline void climb_forest(
             A.resize(static_cast<size_t>(H * W * L));
             T.resize(static_cast<size_t>(H * W));
             blur_fn(ints.data(), A.data(), T.data(), K, L, H, W);
+            if (shape.score) {
+                MolT V = M;
+                V.Wq = shape.score;
+                V.has_w = true;
+                V.fill(ints.data(), which, px, r - halo, c - halo, L, H, W);
+                B.resize(static_cast<size_t>(H * W * L));
+                blur_fn(ints.data(), B.data(), T.data(), K, L, H, W);
+                for (i64 l = 0; l < L; ++l)
+                    for (i64 i = halo - 1; i < H - halo + 1; ++i) {
+                        double* a = A.data() + (l * H + i) * W;
+                        const double* b = B.data() + (l * H + i) * W;
+                        for (i64 j = halo - 1; j < W - halo + 1; ++j) a[j] = shape(a[j], b[j]);
+                    }
+            }
             // ints is dead after blur_fn: reuse its buffer directly as ClimbChart::memo (zero extra L*hh*ww*8B per thread!).
             ints.assign(static_cast<size_t>(L * hh * ww), ClimbChart::kUnset);
             ClimbChart map{g, A.data(), dz, r, c, hh, ww, H, W, halo, ints.data(), path};
@@ -1256,7 +1283,7 @@ inline void climb_forest(
     see.close(resolve);
 }
 
-// What the molecules see on the way: the density where they are, and the borders of their hill.  A molecule stands at a
+// What the molecules see on the way: the height where they are, and the borders of their hill.  A molecule stands at a
 // border where the next pixel leads to another top.
 struct Rims {
     static constexpr i64 kAnother = std::numeric_limits<i64>::max();
@@ -1337,7 +1364,7 @@ struct Rims {
 template <class MolT, class KerT, class BlurFn>
 inline py::tuple climb_rims(
     Buf<i64>& at, const MolT& M, const KerT& K, BlurFn&& blur_fn,
-    double px, i64 h, i64 w, i64 L, double dz, i64 tile, int threads
+    double px, i64 h, i64 w, i64 L, double dz, i64 tile, int threads, const Shape& shape = Shape{}
 ) {
     if (at.size() != M.n || h < 1 || w < 1 || L < 1 || tile < 1 || threads < 1 || !(px > 0.0) || !(dz > 0.0)) {
         throw std::invalid_argument("invalid climb_rims arguments");
@@ -1346,7 +1373,7 @@ inline py::tuple climb_rims(
     std::fill_n(level.mutable_data(), at.size(), 0.0f);
     Buf<i64> none(static_cast<py::ssize_t>(0));
     Rims see{level.mutable_data(), M.has_w ? M.Wq : nullptr, {}};
-    climb_forest(at, none, 2, M, K, blur_fn, px, h, w, L, dz, tile, threads, see);
+    climb_forest(at, none, 2, M, K, blur_fn, px, h, w, L, dz, tile, threads, see, shape);
     py::ssize_t m = 0;
     for (const auto& v : see.found) m += static_cast<py::ssize_t>(v.size());
     py::array_t<i64> hill(m);
@@ -1360,6 +1387,117 @@ inline py::tuple climb_rims(
             *pt++ = e.level;
         }
     return py::make_tuple(level, hill, seen, total);
+}
+
+// Every molecule finds the density and the mean score around it.  Returns, summed over the molecules by what they count: all;
+// the area they cover, in pixels; the squares of the mean scores; and what the squares would be were the scores of molecules
+// drawn at random, for a variance of one.
+template <class MolT, class KerT, class BlurFn>
+inline py::tuple survey(const MolT& M, const KerT& K, BlurFn&& blur_fn, const i64* score, double unit, double grain,
+                        double px, i64 h, i64 w, i64 L, i64 tile, int threads) {
+    if (h < 1 || w < 1 || L < 1 || tile < 1 || threads < 1 || !(px > 0.0) || !(unit > 0.0) || !(grain > 0.0))
+        throw std::invalid_argument("invalid survey arguments");
+    __extension__ using wide = __int128;
+    const i64 m = K.m(), ny = 1 + (h - 1) / tile, nx = 1 + (w - 1) / tile;
+    const double one = 1048576.0, part = static_cast<double>(MolT::PART * MolT::PART) * grain;
+    KerT K2 = K;
+    for (double& v : K2.k) v *= v;
+    for (double& v : K2.kz) v *= v;
+    std::array<wide, 4> sum{};
+    {
+        py::gil_scoped_release go;
+        std::mutex lock;
+        septum_mt::dynamic_pool(threads, nx * ny, [&](std::atomic<i64>& next) {
+            std::array<wide, 4> own{};
+            std::vector<i64> C;
+            std::vector<double> B, V, R, T;
+            MolT N = M;
+            N.Wq = score;
+            N.has_w = true;
+            for (i64 t; (t = next.fetch_add(1)) < nx * ny;) {
+                const i64 r0 = (t / nx) * tile, c0 = (t % nx) * tile, r1 = std::min(r0 + tile, h), c1 = std::min(c0 + tile, w);
+                const i64 H = r1 - r0 + 2 * m, W = c1 - c0 + 2 * m;
+                C.resize(static_cast<size_t>(L * H * W));
+                T.resize(static_cast<size_t>(H * W));
+                if (!M.fill(C.data(), 2, px, r0 - m, c0 - m, L, H, W)) continue;
+                for (auto* s : {&B, &V, &R}) s->resize(static_cast<size_t>(L * H * W));
+                blur_fn(C.data(), B.data(), T.data(), K, L, H, W);
+                blur_fn(C.data(), R.data(), T.data(), K2, L, H, W);
+                N.fill(C.data(), 2, px, r0 - m, c0 - m, L, H, W);
+                blur_fn(C.data(), V.data(), T.data(), K, L, H, W);
+                const i64 b0 = std::max<i64>(0, static_cast<i64>((r0 - 1) * px / M.side)), b1 = std::min(M.ny, static_cast<i64>((r1 + 1) * px / M.side) + 1);
+                const i64 a0 = std::max<i64>(0, static_cast<i64>((c0 - 1) * px / M.side)), a1 = std::min(M.nx, static_cast<i64>((c1 + 1) * px / M.side) + 1);
+                for (i64 b = b0; b < b1; ++b)
+                    for (i64 i = M.start[b * M.nx + a0], e = a1 > a0 ? M.start[b * M.nx + a1] : i; i < e; ++i) {
+                        const i64 r = static_cast<i64>((static_cast<double>(M.Y[i]) + 0.5 * px) / px), c = static_cast<i64>((static_cast<double>(M.X[i]) + 0.5 * px) / px);
+                        if (r < r0 || r >= r1 || c < c0 || c >= c1) continue;
+                        const size_t p = static_cast<size_t>(((L > 1 ? static_cast<i64>(M.Zl[i]) : 0) * H + r - r0 + m) * W + c - c0 + m);
+                        const wide k = M.has_w ? M.Wq[i] : 1;
+                        const double n = B[p], mean = V[p] / n * unit;
+                        own[0] += k;
+                        own[1] += k * static_cast<wide>(std::nearbyint(part / n * one));
+                        own[2] += k * static_cast<wide>(std::nearbyint(mean * mean * one));
+                        own[3] += k * static_cast<wide>(std::nearbyint(part / n * (R[p] / n) * one));
+                    }
+            }
+            const std::lock_guard<std::mutex> hold(lock);
+            for (int j = 0; j < 4; ++j) sum[j] += own[j];
+        });
+    }
+    std::array<double, 4> out;
+    for (int j = 0; j < 4; ++j) out[j] = static_cast<double>(sum[j]) / grain / (j ? one : 1.0);
+    return py::make_tuple(out[0], out[1], out[2], out[3]);
+}
+
+// Which side bulges?  Where four pixels meet, one of them alone above its surroundings is a corner that bulges, and three of
+// four are one that caves in.  `near` and `far` smooth the map and its surroundings; only places denser than `least` count.
+template <class MolT, class KerT, class BlurFn>
+inline py::tuple corners(const MolT& M, const KerT& near, const KerT& far, BlurFn&& blur_fn, const i64* score, double least,
+                         double px, i64 h, i64 w, i64 L, i64 tile, int threads) {
+    if (h < 1 || w < 1 || L < 1 || tile < 1 || threads < 1 || !(px > 0.0) || near.m() > far.m())
+        throw std::invalid_argument("invalid corners arguments");
+    const i64 m = far.m(), ny = 1 + (h - 1) / tile, nx = 1 + (w - 1) / tile;
+    std::atomic<i64> out{0}, in{0};
+    {
+        py::gil_scoped_release go;
+        septum_mt::dynamic_pool(threads, nx * ny, [&](std::atomic<i64>& next) {
+            i64 bulge = 0, cave = 0;
+            std::vector<i64> C;
+            std::vector<double> S[4], T;
+            MolT V = M;
+            V.Wq = score;
+            V.has_w = true;
+            for (i64 t; (t = next.fetch_add(1)) < nx * ny;) {
+                const i64 r0 = (t / nx) * tile, c0 = (t % nx) * tile, r1 = std::min(r0 + tile, h - 1), c1 = std::min(c0 + tile, w - 1);
+                if (r1 <= r0 || c1 <= c0) continue;
+                const i64 H = r1 - r0 + 1 + 2 * m, W = c1 - c0 + 1 + 2 * m;
+                C.resize(static_cast<size_t>(L * H * W));
+                T.resize(static_cast<size_t>(H * W));
+                for (auto& s : S) s.resize(static_cast<size_t>(L * H * W));
+                if (!M.fill(C.data(), 2, px, r0 - m, c0 - m, L, H, W)) continue;
+                blur_fn(C.data(), S[0].data(), T.data(), near, L, H, W);
+                blur_fn(C.data(), S[1].data(), T.data(), far, L, H, W);
+                V.fill(C.data(), 2, px, r0 - m, c0 - m, L, H, W);
+                blur_fn(C.data(), S[2].data(), T.data(), near, L, H, W);
+                blur_fn(C.data(), S[3].data(), T.data(), far, L, H, W);
+                for (i64 l = 0; l < L; ++l)
+                    for (i64 r = m; r < m + r1 - r0; ++r)
+                        for (i64 c = m; c < m + c1 - c0; ++c) {
+                            int above = 0;
+                            bool dense = true;
+                            for (i64 p : {(l * H + r) * W + c, (l * H + r) * W + c + 1, (l * H + r + 1) * W + c, (l * H + r + 1) * W + c + 1}) {
+                                dense = dense && S[0][p] > least;
+                                above += S[2][p] * S[1][p] > S[3][p] * S[0][p];
+                            }
+                            bulge += dense && above == 1;
+                            cave += dense && above == 3;
+                        }
+            }
+            out += bulge;
+            in += cave;
+        });
+    }
+    return py::make_tuple(out.load(), in.load());
 }
 
 inline double nuclear_bridge_half(

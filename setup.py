@@ -20,7 +20,7 @@ class OptionalBuildExt(build_ext):
                 ext.extra_compile_args = ["/O2", "/std:c++20", "/fp:strict"]
                 ext.extra_link_args = []
             else:
-                ext.extra_compile_args = ["-O3", "-ffp-contract=off", "-std=c++20", "-Wall", "-Wextra", "-pthread"]
+                ext.extra_compile_args = ["-O3", "-ffp-contract=off", "-std=c++20", "-Wall", "-Wextra", "-fvisibility=hidden", "-pthread"]
                 ext.extra_link_args = ["-pthread"]
         super().build_extensions()
 
@@ -50,6 +50,7 @@ _EXT_SPECS = (
             "src/septum/field_accel.hpp", "src/septum/frontier_3d.hpp", "src/septum/volume_cut.hpp",
             "src/septum/passage.hpp",
             "src/septum/two_phases.hpp",
+            "src/septum/rings.hpp",
         ],
     ),
     (
@@ -60,6 +61,13 @@ _EXT_SPECS = (
         ],
     ),
 )
+
+if sys.platform.startswith(("linux", "darwin")):
+    from glob import glob
+    _EXT_SPECS = _EXT_SPECS + ((
+        "septum._stream", "src/septum/_stream.cpp",
+        ["src/septum/team.hpp", "src/septum/direct.hpp", *sorted(glob("src/septum/stream_*.hpp"))],
+    ),)
 
 ext_modules = []
 for mod_name, rel_src, deps in _EXT_SPECS:

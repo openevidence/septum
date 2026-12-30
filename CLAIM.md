@@ -170,3 +170,16 @@ Known limits of 0.25.0:
 6. **The chance of a molecule ranks a little worse.** AUROC falls from 0.731 to 0.716 over 15 conditions, most of it in CosMx lung, where cells are added, as more doubtful molecules are now called; calibration error goes from 0.146 to 0.145.
 7. **Nuclei drawn on noise that has structure.** Of 6,992 fields of noise in patches and mosaics with nuclei drawn on it, 308 return cells (0.24.0: 309), and more of them than before (640,303 against 482,746): once such noise is taken for tissue, its hills look like those under the drawn nuclei.
 8. **Time.** On 18.6 million molecules with nuclei and 8 threads, the judge and its second pass add 10.5 s to 32.1 s (0.24.0: 48.2 s in all); peak memory is 3.2 GB (0.24.0: 3.6 GB).
+
+## Version 0.26.0 Contracts & Known Limits
+
+### Streaming, Provenance, and `.pbx` Safety Contracts
+- **Exact In-Memory / Streaming Parity (`segment() == segment_stream()`):** On Linux and macOS, `segment_stream()` executes the same unified solver over memory-mapped columns using strictly caller-owned `scratch` (zero OS temp-file writes, verified under read-only `TMPDIR`) and produces bit-identical `cell_id`, `posterior`, and `merkle_sha256` across `4/4` whole `53.26M`-molecule Human Prostate modes (`XY` and `XYZ` auto-selected 2D, stain-free and prior-guided) (`331–413 MiB` peak RAM), `48/48` blind colon cancer squares, `90/90` differential stress controls, and the `2.61M`-transcript Mouse Brain `.pbx` canary.
+- **Guided Provenance Integrity:** Guided calls populate `has_prior`/`n_prior`, report `provenance.mode == "prior_guided"` (distinct from `"stain_free"`), and include `prior_cell_id` in `input_sha256` and `merkle_sha256` across both `segment()` and `segment_stream()`.
+- **`.pbx` Bounded Decompression & Wire Validation:** `_pbx.py` enforces RFC-1951 `1,032×` streaming deflate bounds, pre-allocation shard wire bounds (`4*rows + nnz*(width+1) <= raw`), and duplicate `gene/id` rejection via `PbxError`.
+
+### Known Limits (Verified on Blind Human Colon Cancer `xcolon_p5`, 48 × 1 mm² Squares)
+- Without nuclei, dense tumour tissue is hard. In 6 of the 48 squares (9 in 0.25.1) the program outlines gland-sized blobs instead of cells, and F1 is 0.07 to 0.19. In one square it finds no cell. Give nuclei there.
+- Without nuclei, noise beside such tissue can be cut into cells. It happened in one of the 48 squares, in both versions (`1,707 -> 1,724` cells).
+- Where the RNA by itself shows no cells, cells without a given nucleus are no longer called. In thin tissue with many nuclei missing this costs real cells: with half of the nuclei and a third of the molecules, F1 fell from 0.434 to 0.424, by up to 16 points in single squares.
+- Without nuclei, the nuclear-gene map improves ~5,000-gene Prime and CosMx panels (`+4.72 pp` on 55 held-out FFPE Lymph Node tiles, `+6.33 pp` on CosMx Lung 6), is roughly neutral on ~400-gene Xenium v1 panels, and trades `-1.24 pp` on sparse cultured U-2 OS monolayers (`144` held-out fields: `0.6761 -> 0.6637`).

@@ -9,12 +9,12 @@ from ._blas_guard import single_thread_blas
 from .result import SegmentationResult, _cell_polygons_geojson
 from .solver import segment_field
 
-__version__ = "0.25.1"
+__version__ = "0.26.0"
 __all__ = [
     "__version__",
     "SegmentationResult",
     "is_pbx_source",
-    "load_pbx",
+    "load_pbx", "segment_stream", "Column",
     "load_transcripts",
     "locate_stain",
     "relabel_stain",
@@ -142,6 +142,9 @@ def segment(
 
 
 def __getattr__(name: str):
+    if name in ("segment_stream", "Column"):
+        from . import stream
+        return getattr(stream, name)
     if name in ("load_transcripts", "load_pbx"):
         from . import io as _io
         fn = getattr(_io, name)

@@ -506,12 +506,52 @@ def region_cut(gain: np.ndarray, seen: np.ndarray, beta: int) -> np.ndarray:
     return reach[:N].reshape(h, n)
 
 
-def climb(at, which, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, room, threads):
+def _height(X, Y, Zl, half, Wq, start, side, nx, ny, which, px, h, w, L, k, kz, score, shape):
+    """What the molecules climb: the density, or the chance of a place to lie in the nucleus of a cell (`Shape` in C++)."""
+    m = int(k.size) - 1
+    at = (X, Y, Zl, half), (start, side, nx, ny, which, px, -m, -m, L, h + 2 * m, w + 2 * m)
+    b = _blur(_fill(*at[0], Wq, *at[1])[0], k, kz)
+    if score.size == 0:
+        return b
+    usual, most, gain, trust = shape
+    v = _blur(_fill(*at[0], score, *at[1])[0], k, kz)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = most + gain * v / (b + trust)
+        return np.where(b > 0.0, b / (b + usual) * (t + np.sqrt(t * t + 1.0)), 0.0)
+
+
+def survey(X, Y, Zl, half, Wq, score, start, side, nx, ny, unit, grain, px, h, w, L, k, kz, tile, threads):
+    """What the molecules count, the area they cover, the squares of the mean scores around them, and what these would be by
+    chance for a variance of one (see ``field_accel.hpp``)."""
+    m = int(k.size) - 1
+    C, V = (_fill(X, Y, Zl, half, W_, start, side, nx, ny, 2, px, -m, -m, L, h + 2 * m, w + 2 * m)[0] for W_ in (Wq, score))
+    r, c = (((v.astype(np.float64) + 0.5 * px) / px).astype(np.int64) + m for v in (Y, X))
+    at = (Zl if L > 1 else np.zeros(X.size, dtype=np.int64)), r, c
+    n, by_chance, v = _blur(C, k, kz)[at], _blur(C, k * k, kz * kz)[at], _blur(V, k, kz)[at]
+    mass = [int(q) for q in Wq] if Wq.size else [1] * X.size
+    part, one = PART * PART * grain, 1048576.0
+    mean = v / n * unit
+    of = (np.full(X.size, 1.0), np.rint(part / n * one), np.rint(mean * mean * one), np.rint(part / n * (by_chance / n) * one))
+    return tuple(float(sum(a * int(b) for a, b in zip(mass, q))) / grain / (one if j else 1.0) for j, q in enumerate(of))
+
+
+def corners(X, Y, Zl, half, Wq, score, start, side, nx, ny, least, px, h, w, L, near, far, kz, tile, threads):
+    """Corners of the part of the map above its surroundings that bulge, and that cave in (see ``field_accel.hpp``)."""
+    m = int(far.size) - 1
+    C, V = (_fill(X, Y, Zl, half, W_, start, side, nx, ny, 2, px, -m, -m, L, h + 2 * m, w + 2 * m)[0] for W_ in (Wq, score))
+    n0, n1, v0, v1 = (_blur(A, k, kz)[:, m:m + h, m:m + w] for A in (C, V) for k in (near, far))
+    four = lambda A: np.stack([A[:, :-1, :-1], A[:, :-1, 1:], A[:, 1:, :-1], A[:, 1:, 1:]])
+    above, dense = four(v0 * n1 > v1 * n0).sum(0), four(n0 > least).all(0)
+    return int(np.count_nonzero(dense & (above == 1))), int(np.count_nonzero(dense & (above == 3)))
+
+
+NONE = np.zeros(0, dtype=np.int64)
+
+
+def climb(at, which, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, room, threads, score=NONE, shape=()):
     m = int(k.size) - 1
     r0, c0 = -m, -m
-    H, W = h + 2 * m, w + 2 * m
-    C, _ = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, which, px, r0, c0, L, H, W)
-    S = _blur(C, k, kz)
+    S = _height(X, Y, Zl, half, Wq, start, side, nx, ny, which, px, h, w, L, k, kz, score, shape)
     hw = h * w
     dy8 = (0, 0, 1, -1, 1, 1, -1, -1)
     dx8 = (1, -1, 0, 0, 1, -1, 1, -1)
@@ -539,15 +579,14 @@ def climb(at, which, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz
         at[i] = l * hw + r * w + c
 
 
-def climb_rims(at, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, threads):
-    """Climb, and tell the density under every molecule and, hill by hill, how many molecules stand where the next pixel
-    leads to another top, and the density there summed over them."""
+def climb_rims(at, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, threads, score=NONE, shape=()):
+    """Climb, and tell the height under every molecule and, hill by hill, how many molecules stand where the next pixel
+    leads to another top, and the height there summed over them."""
     m = int(k.size) - 1
-    C, _ = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, 2, px, -m, -m, L, h + 2 * m, w + 2 * m)
-    S = _blur(C, k, kz)[:, m:m + h, m:m + w].reshape(-1)
+    S = _height(X, Y, Zl, half, Wq, start, side, nx, ny, 2, px, h, w, L, k, kz, score, shape)[:, m:m + h, m:m + w].reshape(-1)
     level = S[at].astype(np.float32)
     top = np.arange(L * h * w, dtype=np.int64)
-    climb(top, 2, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, 0, threads)
+    climb(top, 2, X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, dz, tile, 0, threads, score, shape)
     here = np.zeros(top.size, dtype=np.int64)
     np.add.at(here, at, Wq if Wq.size == X.size else 1)
     at[:] = top[at]

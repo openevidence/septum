@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
+from pathlib import Path
 import struct
 import urllib.request
 import zlib
@@ -81,17 +83,49 @@ def _has_zstd() -> bool:
         return False
 
 
+# Exact theoretical maximum compression ratio of RFC-1951 deflate (258-byte match / 2-bit symbol = 1032:1).
+_RFC1951_MAX_RATIO = 1032
+
+
 def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
+    if raw_size < 0:
+        raise PbxError(f"Invalid negative unpacked block size {raw_size}")
     if codec == CODEC_NONE:
-        out = bytes(data)
-    elif codec == CODEC_DEFLATE:
-        out = zlib.decompress(data, -15, raw_size or 1)
+        if len(data) != raw_size:
+            raise PbxError(f"Uncompressed block length {len(data)} != directory size {raw_size}")
+        return bytes(data)
+    if codec == CODEC_DEFLATE:
+        max_possible = _RFC1951_MAX_RATIO * max(len(data), 1)
+        if raw_size > max_possible:
+            raise PbxError(
+                f"PBX deflate block declares raw size {raw_size} exceeding RFC-1951 maximum "
+                f"{_RFC1951_MAX_RATIO}x compressed size ({len(data)} bytes)"
+            )
+        try:
+            dobj = zlib.decompressobj(-15)
+            # Use raw_size + 1 because Python treats max_length == 0 as unlimited.
+            out = dobj.decompress(data, raw_size + 1)
+            if len(out) > raw_size or dobj.unconsumed_tail:
+                raise PbxError(f"Unpacked deflate block exceeds directory size {raw_size}")
+            tail = dobj.flush(1)
+            if tail or not dobj.eof:
+                raise PbxError(f"Unpacked deflate block truncated or exceeds directory size {raw_size}")
+        except (zlib.error, MemoryError) as exc:
+            raise PbxError(f"Invalid or oversized deflate block: {exc}") from exc
     elif codec == CODEC_ZSTD:
         out = None
         try:
             from compression import zstd as _py_zstd
-            out = _py_zstd.decompress(data)
-        except Exception:
+            try:
+                zd = _py_zstd.ZstdDecompressor()
+                out = zd.decompress(data, max_length=raw_size + 1)
+                if len(out) > raw_size or not zd.eof:
+                    raise PbxError(f"Unpacked zstd block exceeds directory size {raw_size}")
+            except PbxError:
+                raise
+            except Exception as exc:
+                raise PbxError(f"Invalid zstd block: {exc}") from exc
+        except ImportError:
             pass
         if out is None:
             try:
@@ -102,7 +136,10 @@ def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
                     "`zstandard` (or Python 3.14 `compression.zstd`); install `zstandard` "
                     "or use deflate-raw gene-shard fallback."
                 ) from exc
-            out = zstandard.ZstdDecompressor().decompress(data, max_output_size=raw_size)
+            try:
+                out = zstandard.ZstdDecompressor().decompress(data, max_output_size=raw_size)
+            except (Exception, MemoryError) as exc:
+                raise PbxError(f"Invalid or oversized zstd block: {exc}") from exc
     else:
         raise PbxError(f"Unsupported .pbx codec {codec}")
     if len(out) != raw_size:
@@ -122,16 +159,31 @@ def _unshuffle(buf: np.ndarray, dtype: np.dtype) -> np.ndarray:
 
 def _decode_array(raw: bytes, spec: dict[str, Any]) -> Any:
     at, size = int(spec["at"]), int(spec["bytes"])
+    if at < 0 or size < 0 or at + size > len(raw):
+        raise PbxError(f"{spec.get('name', '?')}: slice [{at}:{at + size}] out of bounds for {len(raw)} bytes")
+    raw_shape = spec.get("shape")
+    if not isinstance(raw_shape, list) or any(int(d) < 0 for d in raw_shape):
+        raise PbxError(f"{spec.get('name', '?')}: invalid array shape {raw_shape!r}")
+    shape = [int(d) for d in raw_shape]
     if spec["dtype"] == "utf8":
-        n = int(spec["shape"][0])
+        if len(shape) != 1:
+            raise PbxError(f"{spec.get('name', '?')}: utf8 array must be 1D, got {shape}")
+        n = shape[0]
         out = raw[at : at + size].decode("utf-8").split("\n") if n else []
         if len(out) != n:
             raise PbxError(f"{spec['name']}: decoded {len(out)} strings, expected {n}")
         return out
+    if spec["dtype"] not in DTYPES:
+        raise PbxError(f"{spec.get('name', '?')}: unsupported dtype {spec['dtype']!r}")
     dt = np.dtype(DTYPES[spec["dtype"]])
+    expected_bytes = math.prod(shape) * dt.itemsize
+    if expected_bytes != size:
+        raise PbxError(
+            f"{spec.get('name', '?')}: shape {shape} * {dt.itemsize}B = {expected_bytes}B != {size}B"
+        )
     buf = np.frombuffer(raw, np.uint8, size, at)
     arr = _unshuffle(buf, dt) if spec.get("filter") == "shuffle" else buf.view(dt)
-    return arr.reshape(spec["shape"]).copy()
+    return arr.reshape(shape).copy()
 
 
 def _decode_shard(
@@ -149,11 +201,30 @@ def _decode_shard(
         raise PbxError(f"PBX shard sizes sum {int(sizes.sum(dtype=np.int64))} != nnz {nnz}")
     dt = np.dtype("<u2") if width == 2 else np.dtype("<u4")
     gaps = _unshuffle(b[p:q], dt)
+    # PBX v1 encodes cross-row transitions modulo 2^(8*width), so global cumsum uses dt;
+    # within each row, indices must be strictly increasing with no modular wraparound.
     index = np.cumsum(gaps, dtype=dt)
     if index.size:
         mx = int(index.max())
         if mx >= index_limit or mx >= (1 << 31):
             raise PbxError(f"PBX shard index {mx} out of bounds (limit={index_limit})")
+        if rows > 0:
+            row_starts = np.empty(rows, dtype=np.int64)
+            row_starts[0] = 0
+            if rows > 1:
+                np.cumsum(sizes[:-1], dtype=np.int64, out=row_starts[1:])
+            in_row = np.ones(nnz, dtype=bool)
+            non_empty = sizes > 0
+            if np.any(non_empty):
+                in_row[row_starts[non_empty]] = False
+            if np.any(in_row):
+                g_in = gaps[in_row].astype(np.int64, copy=False)
+                if int(g_in.min()) <= 0 or int(g_in.max()) >= index_limit or int(g_in.max()) >= (1 << 31):
+                    raise PbxError("PBX shard contains hostile/wrapped within-row CSR gap")
+                prev_idx = index[:-1][in_row[1:]].astype(np.int64, copy=False)
+                curr_idx = index[1:][in_row[1:]].astype(np.int64, copy=False)
+                if np.any(curr_idx <= prev_idx):
+                    raise PbxError("PBX shard contains non-monotonic within-row CSR indices")
     codes = b[q : q + nnz]
     values = lut[codes].copy()
     n_esc = int(np.count_nonzero(codes == ESCAPE))
@@ -177,15 +248,34 @@ def _validate_counts_table(t: dict[str, Any], expected_total: int, label: str) -
     s_int = [int(v) for v in starts]
     if s_int[0] != 0 or s_int[-1] != expected_total:
         raise PbxError(f"PBX {label} starts endpoints [{s_int[0]}..{s_int[-1]}] != [0..{expected_total}]")
-    for i in range(n_chunks):
-        if s_int[i + 1] < s_int[i]:
-            raise PbxError(f"PBX {label} starts not monotonic at chunk {i}: {s_int[i]} > {s_int[i + 1]}")
-        if int(t["offset"][i]) < 0 or int(t["size"][i]) < 0 or int(t["raw"][i]) < 0 or int(t["values"][i]) < 0:
-            raise PbxError(f"PBX {label} chunk {i} has negative length/offset")
     width = int(t["index_width"])
     if width not in (2, 4):
         raise PbxError(f"Invalid PBX {label} index_width {width}")
-    return s_int, width, int(t["codec"])
+    codec = int(t["codec"])
+    if codec not in (CODEC_NONE, CODEC_DEFLATE, CODEC_ZSTD):
+        raise PbxError(f"Unsupported PBX {label} codec {codec}")
+    for i in range(n_chunks):
+        if s_int[i + 1] < s_int[i]:
+            raise PbxError(f"PBX {label} starts not monotonic at chunk {i}: {s_int[i]} > {s_int[i + 1]}")
+        off_i, size_i, raw_i, nnz_i = int(t["offset"][i]), int(t["size"][i]), int(t["raw"][i]), int(t["values"][i])
+        if off_i < 0 or size_i < 0 or raw_i < 0 or nnz_i < 0:
+            raise PbxError(f"PBX {label} chunk {i} has negative length/offset")
+        rows_i = s_int[i + 1] - s_int[i]
+        # Exact pre-decompression shard wire lower bound: 4 bytes/row for sizes + (width + 1) bytes/nnz for indices & codes.
+        min_raw_i = 4 * rows_i + nnz_i * (width + 1)
+        if raw_i < min_raw_i:
+            raise PbxError(
+                f"PBX {label} chunk {i} raw size {raw_i} < minimum shard wire size {min_raw_i} "
+                f"(rows={rows_i}, nnz={nnz_i}, width={width})"
+            )
+        if codec == CODEC_NONE and size_i != raw_i:
+            raise PbxError(f"PBX {label} uncompressed chunk {i} size {size_i} != raw {raw_i}")
+        if codec == CODEC_DEFLATE and raw_i > _RFC1951_MAX_RATIO * max(size_i, 1):
+            raise PbxError(
+                f"PBX {label} chunk {i} raw size {raw_i} exceeds RFC-1951 maximum "
+                f"{_RFC1951_MAX_RATIO}x compressed size ({size_i} bytes)"
+            )
+    return s_int, width, codec
 
 
 class _FileSource:
@@ -296,12 +386,17 @@ class PbxReader:
         if "gene/name" in self.blocks:
             return list(next(iter(self._read_block("gene/name").values())))
         if "gene/id" in self.blocks:
-            return list(next(iter(self._read_block("gene/id").values())))
+            return self.gene_ids()
         return [f"gene_{i}" for i in range(self.n_genes)]
 
     def gene_ids(self) -> list[str]:
         if "gene/id" in self.blocks:
-            return list(next(iter(self._read_block("gene/id").values())))
+            ids = list(next(iter(self._read_block("gene/id").values())))
+            if len(ids) != self.n_genes:
+                raise PbxError(f"PBX gene/id count {len(ids)} != n_genes {self.n_genes}")
+            if len(set(ids)) != len(ids):
+                raise PbxError("PBX contains duplicate gene/id entries")
+            return ids
         return self.gene_names()
 
     def xy(self) -> np.ndarray | None:
@@ -420,3 +515,115 @@ def _try_panbiota_atlas_open(source: str | os.PathLike[str]):
     except Exception:
         return None
     return None
+
+
+def iter_pbx_chunks(
+    source: str | os.PathLike[str],
+    prior_col: str | None = None,
+    *,
+    force_gene_fallback: bool = False,
+):
+    """Stream weighted spatial transcript chunks from a local or HTTP(S) ``.pbx`` file.
+
+    Returns ``(meta, chunk_iterator)`` where ``meta`` holds ``{"gene_names", "has_z", "has_prior"}``
+    and ``chunk_iterator`` yields ``(x, y, z_or_None, gene_id, prior_or_None, weights)`` per cell
+    chunk without materializing the full sparse matrix in RAM (zero SciPy dependency).
+    """
+    from .io import _encode_pbx_prior_column
+
+    src = os.fspath(source)
+    if not src.lower().startswith(("http://", "https://")) and not Path(src).is_file():
+        raise FileNotFoundError(f"PBX file not found: {src}")
+
+    reader = PbxReader(src)
+    try:
+        coords = reader.spatial()
+        if coords is None:
+            coords = reader.xy()
+        if coords is None:
+            raise ValueError(f"PBX file {src!r} contains neither 'cell/spatial' nor 'cell/xy'.")
+        coords = np.asarray(coords, dtype=np.float64)
+        if coords.ndim != 2 or coords.shape[0] != reader.n_cells or coords.shape[1] < 2:
+            raise ValueError(
+                f"PBX spatial coordinates must have shape ({reader.n_cells}, >=2), got {coords.shape}."
+            )
+        if not np.all(np.isfinite(coords[:, : min(3, coords.shape[1])])):
+            raise ValueError("PBX spatial coordinates contain non-finite values.")
+        has_z = coords.shape[1] >= 3
+        gnames = [str(g) for g in (reader.gene_names() or [])]
+        prior_cell = None
+        if prior_col is not None:
+            cname = prior_col[5:] if prior_col.startswith("cell/") else prior_col
+            if cname in reader.cell_columns:
+                prior_cell = _encode_pbx_prior_column(reader.cell_column(cname), reader.n_cells, prior_col)
+            elif cname.lower() in ("cell", "cell_index", "cell_id"):
+                prior_cell = np.arange(1, reader.n_cells + 1, dtype=np.int64)
+            else:
+                raise ValueError(
+                    f"PBX prior column {prior_col!r} not found; available: {sorted(reader.cell_columns)}"
+                )
+        c = reader.directory.get("counts")
+        t_cells = c.get("cells") if c else None
+        can_stream_cells = (
+            not force_gene_fallback
+            and t_cells is not None
+            and (int(t_cells["codec"]) != CODEC_ZSTD or _has_zstd())
+        )
+    except Exception:
+        reader.close()
+        raise
+
+    meta = {
+        "gene_names": gnames,
+        "has_z": has_z,
+        "has_prior": prior_cell is not None,
+        "n_genes": int(reader.n_genes),
+    }
+
+    def _gen():
+        try:
+            if not c:
+                return
+            if can_stream_cells:
+                for a, b, sizes, sub_idx, sub_val in reader.iter_cell_chunks():
+                    if sub_val.size == 0:
+                        continue
+                    vals = sub_val.astype(np.float64, copy=False)
+                    if not np.all(np.isfinite(vals)) or float(vals.min()) < 0.0:
+                        raise ValueError("PBX counts contain negative or non-finite values.")
+                    cidx = np.repeat(np.arange(a, b, dtype=np.int64), sizes.astype(np.int64, copy=False))
+                    gidx = sub_idx.astype(np.int32, copy=False)
+                    pos = vals > 0.0
+                    if not np.all(pos):
+                        cidx = cidx[pos]
+                        gidx = gidx[pos]
+                        vals = vals[pos]
+                    if cidx.size == 0:
+                        continue
+                    xc = np.ascontiguousarray(coords[cidx, 0], dtype=np.float64)
+                    yc = np.ascontiguousarray(coords[cidx, 1], dtype=np.float64)
+                    zc = np.ascontiguousarray(coords[cidx, 2], dtype=np.float64) if has_z else None
+                    pc = np.ascontiguousarray(prior_cell[cidx], dtype=np.int64) if prior_cell is not None else None
+                    yield xc, yc, zc, np.ascontiguousarray(gidx, dtype=np.int32), pc, np.ascontiguousarray(vals, dtype=np.float64)
+            else:
+                cell_idx, gene_idx, vals = reader.read_counts_coo(force_gene_fallback=force_gene_fallback)
+                if vals.size:
+                    if not np.all(np.isfinite(vals)) or float(vals.min()) < 0.0:
+                        raise ValueError("PBX counts contain negative or non-finite values.")
+                    pos = vals > 0.0
+                    if not np.all(pos):
+                        cell_idx, gene_idx, vals = cell_idx[pos], gene_idx[pos], vals[pos]
+                step = 2_000_000
+                for off in range(0, cell_idx.size, step):
+                    cidx = cell_idx[off : off + step]
+                    gidx = gene_idx[off : off + step]
+                    vc = vals[off : off + step]
+                    xc = np.ascontiguousarray(coords[cidx, 0], dtype=np.float64)
+                    yc = np.ascontiguousarray(coords[cidx, 1], dtype=np.float64)
+                    zc = np.ascontiguousarray(coords[cidx, 2], dtype=np.float64) if has_z else None
+                    pc = np.ascontiguousarray(prior_cell[cidx], dtype=np.int64) if prior_cell is not None else None
+                    yield xc, yc, zc, np.ascontiguousarray(gidx, dtype=np.int32), pc, np.ascontiguousarray(vc, dtype=np.float64)
+        finally:
+            reader.close()
+
+    return meta, _gen()

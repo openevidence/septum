@@ -129,12 +129,16 @@ def build_provenance(
     gene_id: np.ndarray,
     z: np.ndarray | None = None,
     weights: np.ndarray | None = None,
+    prior_cell_id: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Build a lightweight, deterministic HDF5-safe provenance record with SHA-256 Merkle digest."""
     from . import __version__
 
     diag = result.diagnostics
-    mode = "guided" if bool(diag.get("has_prior", diag.get("n_prior", 0))) else "stain_free"
+    has_pr = bool(diag.get("has_prior", diag.get("n_prior", 0))) or (
+        prior_cell_id is not None and bool(np.any(np.asarray(prior_cell_id) > 0))
+    )
+    mode = "prior_guided" if has_pr else "stain_free"
     dim = int(diag.get("dim", 3 if z is not None else 2))
     leaves = {
         "x_sha256": _sha256_array(x, np.dtype("<f8")),
@@ -142,12 +146,14 @@ def build_provenance(
         "z_sha256": _sha256_array(z, np.dtype("<f8")),
         "gene_id_sha256": _sha256_array(gene_id, np.dtype("<i8")),
         "weights_sha256": _sha256_array(weights, np.dtype("<f8")),
+        "prior_cell_id_sha256": _sha256_array(prior_cell_id, np.dtype("<i8")),
         "cell_id_sha256": _sha256_array(result.cell_id, np.dtype("<i8")),
         "posterior_sha256": _sha256_array(result.posterior, np.dtype("<f8")),
     }
     in_hash = hashlib.sha256(
         "|".join([leaves["x_sha256"], leaves["y_sha256"], leaves["z_sha256"],
-                  leaves["gene_id_sha256"], leaves["weights_sha256"]]).encode("ascii")
+                  leaves["gene_id_sha256"], leaves["weights_sha256"],
+                  leaves["prior_cell_id_sha256"]]).encode("ascii")
     ).hexdigest()
     out_hash = hashlib.sha256(
         f"{leaves['cell_id_sha256']}|{leaves['posterior_sha256']}".encode("ascii")
@@ -201,6 +207,8 @@ class SegmentationResult:
 
     @property
     def n_cells(self) -> int:
+        if isinstance(self.cell_id, np.memmap) and "n_cells" in self.diagnostics:
+            return int(self.diagnostics["n_cells"])
         pos = self.cell_id > 0
         if not np.any(pos):
             return 0
@@ -208,6 +216,8 @@ class SegmentationResult:
 
     @property
     def assigned_fraction(self) -> float:
+        if isinstance(self.cell_id, np.memmap) and "assigned_fraction" in self.diagnostics:
+            return float(self.diagnostics["assigned_fraction"])
         if self.cell_id.size == 0:
             return 0.0
         return float(np.mean(self.cell_id > 0))
@@ -219,15 +229,19 @@ class SegmentationResult:
         gene_id: np.ndarray,
         z: np.ndarray | None = None,
         weights: np.ndarray | None = None,
+        prior_cell_id: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """Return deterministic SHA-256 provenance metadata for this segmentation."""
-        return build_provenance(self, x=x, y=y, gene_id=gene_id, z=z, weights=weights)
+        return build_provenance(
+            self, x=x, y=y, gene_id=gene_id, z=z, weights=weights, prior_cell_id=prior_cell_id
+        )
 
     def to_count_matrix(
         self,
         gene_id: np.ndarray,
         n_genes: int | None = None,
         weights: np.ndarray | None = None,
+        prior_cell_id: np.ndarray | None = None,
     ):
         """Return ``(counts_csr, unique_cell_ids)`` for positive cell IDs."""
         import scipy.sparse as sp
@@ -252,6 +266,7 @@ class SegmentationResult:
         z: np.ndarray | None = None,
         gene_names: Sequence[str] | None = None,
         weights: np.ndarray | None = None,
+        prior_cell_id: np.ndarray | None = None,
     ):
         """Construct a standard ``anndata.AnnData`` with ``obsm['spatial']``."""
         import anndata as ad
@@ -303,7 +318,7 @@ class SegmentationResult:
         adata = ad.AnnData(X=X, obs=obs, var=var)
         adata.obsm["spatial"] = spatial
         adata.uns["septum_diagnostics"] = dict(self.diagnostics)
-        adata.uns["septum_provenance"] = build_provenance(self, x=xv, y=yv, gene_id=gid, z=z, weights=weights)
+        adata.uns["septum_provenance"] = build_provenance(self, x=xv, y=yv, gene_id=gid, z=z, weights=weights, prior_cell_id=prior_cell_id)
         return adata
 
     def save_geojson(self, path: str | os.PathLike[str], x: np.ndarray | None = None, y: np.ndarray | None = None) -> Path:

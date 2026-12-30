@@ -1,27 +1,29 @@
 # SEPTUM
 
-**SEPTUM** assigns single-molecule spatial transcripts to cells in 2D and 3D with zero tuning knobs. It works across Xenium, CosMx, MERFISH and MERSCOPE, Stereo-seq, 2 µm binned Visium HD, and Panbiota `.pbx` spatial files, either with nuclear stains or completely stain-free.
+**SEPTUM** assigns single-molecule spatial transcripts to cells in 2D and 3D with zero tuning knobs. It works across Xenium, CosMx, MERFISH and MERSCOPE, Stereo-seq, 2 µm binned Visium HD, and Panbiota `.pbx` spatial files, either with nuclear stains or completely stain-free, in memory or streamed directly from disk.
 
 ![SEPTUM benchmark overview](figures/septum_overview.png)
 
 ## Why SEPTUM
 
-- **Strong accuracy across platforms without parameter tuning:** Across 16 unseen human and mouse tissues, prior-guided SEPTUM matches fixed-radius expansion on cytoplasm F1 (0.70 versus 0.70–0.71 for 3–5 µm Voronoi) while beating it on cell-boundary membrane F1 (0.76 versus 0.63–0.64). It outperforms ProSeg on both cytoplasm (0.70 versus 0.51) and membranes (0.76 versus 0.36), beats Baysor on cytoplasm with nuclei (0.70 versus 0.34) while tying it on membranes (0.76 versus 0.76), and beats stain-free Baysor on membranes (0.73 versus 0.65) while tying on cytoplasm (0.38 versus 0.39).
-- **Fast on standard CPUs:** SEPTUM runs in a native C++20 core using standard threads (no OpenMP library required on Linux or macOS). On matched 16-thread CPU runs, the solver finishes 26× faster than Baysor and 47× faster than ProSeg (10.5× and 18× faster end to end including file I/O), and it segments 4-million-transcript slides in a few seconds using under 750 MB of RAM.
-- **Recovers unstained cell types and missing nuclei:** When nuclear stains miss an entire cell population or part of a slide, SEPTUM evaluates unseeded RNA hills against the surrounding cells and recovers the missing cells automatically.
-- **Clean negative controls and invariance:** On uniform noise and depth gradients (up to 1.6 million 2D transcripts and 400,000 3D transcripts), SEPTUM returns zero false cells, and shuffling input row order produces the exact same cells.
-- **Built-in stain-shift check and `.pbx` support:** `locate_stain` detects and corrects displaced 2D nuclear masks before segmentation, and `load_transcripts` reads local files or remote HTTP Range `.pbx` atlases with no SciPy dependency.
+- **Strong accuracy across platforms without parameter tuning:** Across 16 unseen human and mouse tissues, prior-guided SEPTUM matches fixed-radius expansion on cytoplasm F1 (0.70 versus 0.70–0.71 for 3–5 µm Voronoi) while beating it on cell-boundary membrane F1 (0.76 versus 0.63–0.64). It outperforms ProSeg on both cytoplasm (0.70 versus 0.51) and membranes (0.76 versus 0.36), beats Baysor on cytoplasm with nuclei (0.70 versus 0.34) while tying it on membranes (0.76 versus 0.76), and beats stain-free Baysor on membranes (0.73 versus 0.65).
+- **Nuclear-gene stain-free segmentation:** On rich ~5,000-gene Prime and CosMx panels where nuclei hold less RNA than cytoplasm, SEPTUM learns nuclear-enriched genes and climbs the nuclear-gene map instead of cutting through dark nuclei—lifting stain-free cell F1 on held-out FFPE human lymph node (0.415) and CosMx lung (0.451 on CosMx lung 6) as well as MERSCOPE (0.662 mean).
+- **Bounded-memory streaming on whole-organ atlases:** `segment_stream` executes the exact same unified model directly from memory-mapped columns on Linux and macOS, segmenting a full 53.3-million-transcript human prostate section (XY and XYZ, auto-selected 2D) in 82–107 s using 331–413 MiB peak RAM (13×–26× less memory and 1.2×–1.3× faster than in-memory `segment`) with identical cell labels, posteriors, and Merkle provenance hashes.
+- **Fast on standard CPUs:** SEPTUM runs in native C++20 using standard threads (no OpenMP library required on Linux or macOS). On matched 16-thread CPU runs, the solver finishes 26× faster than Baysor and 47× faster than ProSeg, and an exact Wang-2007 Newton mixture fit accelerates whole-slide prior-guided runs.
+- **Clean negative controls and `.pbx` safety:** On uniform noise and depth gradients (up to 1.6 million 2D and 400,000 3D transcripts in memory, and up to 500,000 2D and 40,000 3D transcripts streamed), SEPTUM returns zero false cells, suppresses adjacent-noise false calls beside tissue (269 vs. 47,416 on blind colon cancer), preserves input row-order invariance, and enforces streaming deflate and wire-layout bounds when reading `.pbx` files with no SciPy dependency.
 
 ## Summary of Latest Results
 
 | Benchmark | Mode | Cell F1 | Notes |
 |---|---|---:|---|
-| 16 unseen multi-platform tissues | Prior-guided | 0.70 | 0.76 membrane F1; 0.9 s solver / 2.6 s total |
-| MERSCOPE (6 regions, 24.3M transcripts) | Prior / Stain-free | 0.90 / 0.65 | Strict free-cytoplasm F1 |
-| MERFISH U-2 OS (144 held-out fields) | Prior / Stain-free | 0.81 / 0.68 | Cultured single cells |
-| Xenium 3D Mouse Brain | Prior / Stain-free | 0.74 / 0.41 | Native 3D axial segmentation |
-| Blind FFPE Human Skin (29 tiles, 63.1M tx) | One type unstained | 0.59 | 0.70 all nuclei; 0.53 half; 0.37 unstained type |
-| Re-binned spatial arrays (127 datasets) | 2 µm / 0.5 µm bins | 0.61 / 0.62 | Re-binned as Visium HD and Stereo-seq |
+| MERSCOPE (6 regions, 24.3M tx, prior) | Prior-guided | 0.9013 | Strict free-cytoplasm F1 |
+| MERSCOPE (6 regions, 24.3M tx, stain-free) | Stain-free | 0.6615 | +0.9 pp via nuclear-gene map |
+| FFPE Human Lymph Node (55 Prime tiles, prior) | Prior-guided | 0.7228 | 5,000-gene panel |
+| FFPE Human Lymph Node (55 Prime tiles, stain-free) | Stain-free | 0.4148 | +4.7 pp via nuclear-gene map |
+| Blind FFPE Human Colon (48 mm², all nuclei) | Prior-guided | 0.637 | Beats 5 µm circle (0.629); 269 vs. 47,416 noise cells |
+| Blind FFPE Human Colon (48 mm², one type unstained) | Partial nuclei | 0.515 | Beats 5 µm circle (0.493) |
+| Re-binned Visium HD 2 µm (127 datasets) | Prior-guided | 0.613 | Counted 2 µm bins |
+| Re-binned Stereo-seq 0.5 µm (127 datasets) | Prior-guided | 0.615 | Counted 0.5 µm bins, 1 µm blur |
 
 ## Installation
 
@@ -63,41 +65,34 @@ res_guided = septum.segment(
     compute_polygons=True,
 )
 
-# Save an AnnData cell-by-gene matrix and GeoJSON boundaries
-res_guided.save_anndata(
-    "cells.h5ad", tx["x"], tx["y"], tx["gene_id"],
-    z=tx["z"], gene_names=tx["gene_names"],
+# Bounded-memory disk streaming (identical labels, posteriors, and provenance)
+res_stream = septum.segment_stream(
+    septum.Column("x.bin", "float64"),
+    septum.Column("y.bin", "float64"),
+    septum.Column("g.bin", "int32"),
+    prior_cell_id=septum.Column("prior.bin", "int64"),
+    output="out_stream",
+    scratch="scratch_stream",
+    n_threads=8,
 )
-res_guided.save_geojson("cells.geojson")
-```
-
-### Correcting Displaced Nuclear Masks
-
-```python
-import septum
-
-shift, facts = septum.locate_stain(
-    tx["x"], tx["y"], tx["gene_id"], tx["prior_cell_id"], n_threads=8
-)
-if facts["verdict"] == "moved":
-    fixed = septum.relabel_stain(
-        tx["x"], tx["y"], tx["prior_cell_id"], shift, facts["radius"], n_threads=8
-    )
-    res = septum.segment(
-        tx["x"], tx["y"], tx["gene_id"], prior_cell_id=fixed, n_threads=8
-    )
 ```
 
 ### Command Line
 
 ```bash
 septum transcripts.parquet -o out_dir -t 8 --polygons
-septum sample.pbx -o out_dir -t 8 --no-prior
+septum sample.pbx -o out_dir -t 8 --stream
 ```
 
 ## How It Works and Known Limits
 
-SEPTUM splits transcripts into two independent gene halves and finds the spatial scale where the two halves agree best over local background. It then separates touching cells along density ridges and gene-expression boundaries, estimates each cell's reach from the density falloff around its nucleus, and tests unseeded regions for missing or unstained cells. On Visium HD data, pass 2 µm bins rather than coarse 8 µm bins so sub-cell spatial structure stays intact. Known edge cases include a small number of extra unseeded calls on very sparse edge tiles when all nuclei are already present, 3 border-strip calls when half of a real slide is replaced by uniform noise, and fallback to 2D on synthetic noise slabs stacked above a thin 3D cell layer.
+SEPTUM splits transcripts into two independent gene halves, finds the spatial scale where the two halves agree best over local background, and learns nuclear-enriched genes to locate cell centers even when nuclei are darker than cytoplasm. It then separates touching cells along density and expression boundaries, estimates each cell's reach from the density falloff around its nucleus, and tests unseeded regions for missing or unstained cells only where local RNA itself shows cell structure.
+
+Known limits:
+- Without nuclei, the nuclear-gene map helps on ~5,000-gene Prime and CosMx panels, is roughly neutral on ~400-gene panels (33 of 48 colon squares slightly lower in the median while mean rose from 0.349 to 0.354), and lowers stain-free F1 slightly on sparse cultured U-2 OS monolayers (0.664 vs. 0.676).
+- Without nuclei, dense tumour tissue can outline gland-sized blobs instead of individual cells (6 of 48 colon squares), and noise beside such tissue can still be cut into cells in rare squares; supply nuclei there.
+- Requiring local RNA evidence before calling unseeded cells removes nearly all false cells in adjacent noise, at a small recall cost in very thin tissue with many missing nuclei (half nuclei at one-third depth: 0.424 vs. 0.434).
+- On Visium HD data, pass 2 µm bins rather than coarse 8 µm bins so sub-cell spatial structure stays intact.
 
 ## Documentation and Citation
 

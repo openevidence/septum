@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.26.0] - 2026-12-29
+
+### Bounded-Memory Disk Streaming (`segment_stream()`, Linux & macOS)
+- **Unified single-driver streaming engine (`src/septum/stream.py`, `src/septum/_stream.cpp`, `47` `stream_*.hpp` headers, CLI `--stream`):** Executes the exact same solver decisions as in-memory `segment()` directly from memory-mapped binary `Column` files (`x`, `y`, `g`, optional `z`, `prior_cell_id`, `weights`) with caller-owned `scratch` directory (`0` OS temp-file writes, verified under read-only `TMPDIR`).
+- **Whole-organ 53.26M-molecule Human Prostate verification (8 threads, all 4 modes (`XY` and `XYZ` auto-selected 2D, stain-free and prior-guided) `segment() == segment_stream()` 100% identical in `cell_id`, `posterior`, and `merkle_sha256`):**
+  - XY Stain-Free: `5,492 -> 412.8 MiB` peak RAM (`13.3×` less), `100.8 -> 82.4 s` (`1.22×` faster), `373,995` cells.
+  - XY Prior-Guided: `9,469 -> 402.4 MiB` peak RAM (`23.5×` less), `133.7 -> 106.5 s` (`1.26×` faster), `182,730` cells.
+  - XYZ (auto-selected 2D) Stain-Free: `6,517 -> 330.7 MiB` peak RAM (`19.7×` less), `125.9 -> 102.8 s` (`1.22×` faster), `373,995` cells.
+  - XYZ (auto-selected 2D) Prior-Guided: `10,443 -> 399.2 MiB` peak RAM (`26.2×` less), `138.4 -> 106.5 s` (`1.30×` faster), `182,730` cells.
+- **Additional parity receipts:** `48/48` blind human colon cancer squares (`37.4M` molecules, both modes), `90/90` differential stress controls under read-only `TMPDIR`, and real `2.61M`-transcript Mouse Brain `.pbx` canary (`0` cell diffs, `0.0` posterior diff, exact `merkle_sha256`, zero SciPy).
+
+### Stain-Free Nuclear-Gene Map (`solver.py::look_for_nuclei`, `field_accel.hpp`, `stream_track.hpp`)
+- **Dark-nucleus stain-free recovery:** After learning nuclear-enriched genes, molecules climb the learned nuclear-gene map oriented by outline convexity (`bulge` vs. `cave` in `corners()`), stopping density hills from cutting through RNA-poor nuclei across both in-memory (`CPU` + `reference.py`) and streaming (`_stream.cpp`) backends.
+- **Paired benchmark gains (`v0.25.1 -> v0.26.0`, matched 8-thread CPU):**
+  - Held-out FFPE Human Lymph Node (55 Prime 5K tiles): stain-free F1 `0.3676 -> 0.4148` (**`+4.72 pp`**), prior-guided unchanged (`0.7228 -> 0.7228`).
+  - Open-6 Stain-Free mean: `cyto_F1` `0.4605 -> 0.4706` (**`+1.01 pp`**), `fg_ARI` `0.5705 -> 0.5907` (**`+2.02 pp`**), `median_IoU` `0.4326 -> 0.4678` (**`+3.52 pp`**), led by CosMx Lung 6 (`cyto_F1 0.3876 -> 0.4509` [`+6.33 pp`], `fg_ARI 0.5604 -> 0.6600` [`+9.96 pp`]).
+  - MERSCOPE-6 Stain-Free mean: `cyto_F1_free` `0.6528 -> 0.6615` (**`+0.87 pp`**, `7C +2.91 pp`, `7H +2.38 pp`, `7M +1.50 pp`); Prior unchanged (`0.9013`).
+  - Xenium 3D Mouse Brain (3 tiles): stain-free F1 `0.4098 -> 0.4171` (**`+0.73 pp`**); Prior unchanged (`0.7440`).
+  - **Scope & tradeoffs:** Gains apply to ~5,000-gene Prime and CosMx panels; on ~400-gene Xenium v1 panels (`xcolon_p5` 422-gene blind: mean `0.349 -> 0.354`, median `-0.8 pp`; `xskin` 30 tiles: `0.4682 -> 0.4608`) and cultured U-2 OS monolayers (`144` held-out SF `0.6761 -> 0.6637`, `20` dev SF `0.7254 -> 0.6618`) the nuclear-gene map is neutral to slightly lower.
+
+### Adjacent-Noise Suppression, Exact Mixture Fit, Provenance, & `.pbx` Hardening
+- **Unseeded cells require local RNA evidence (`solver.py::_populations`):** Prevents given nuclei in tissue from vouching for unseeded calls inside adjacent pure-noise regions, cutting guided false calls in noise beside tissue by **176×** (`47,416 -> 269` across 48 blind human colon cancer squares) with zero cost at full depth.
+- **Exact Wang-2007 Newton mixture fit (`solver.py::_mixed`, `_at_least_none`):** Solves the missing-nucleus mixture to 64-bit optimality in 8–16 rounds, retiring the `0.01`/`0.005` nat stopping constants and reducing guided runtime across all 6 Open-6 slides (`-9.0%` CosMx Lung 12, `-15.6%` Xenium Kidney Cancer) and `-13%` on blind colon cancer.
+- **Multi-transcript nuclear core median (`f.core`) & full-disk 2-point occupancy fix:** Excludes zero-spread single-transcript nuclei when estimating `f.core`, preventing sparse-prior collapse when >= 50% of nuclei hold a single transcript (`xenium_hkidney_healthy` 1/30-depth recovery; `8 µm` coarse Visium HD zero-cell slides cut from `7/18 -> 3/18`).
+- **Guided provenance & AnnData fix (`solver.py`, `result.py`, `stream.py`):** Populates `has_prior`/`n_prior`, reports `provenance.mode == "prior_guided"` on guided runs (distinct from `"stain_free"`), hashes `prior_cell_id` into `input_sha256` and `merkle_sha256` identically across `segment()` and `segment_stream()`, and accepts `prior_cell_id=` in `to_anndata()`.
+- **Zero-heuristic `.pbx` DoS hardening (`src/septum/_pbx.py`):** Enforces exact RFC-1951 `1,032×` streaming deflate cap (`zlib.decompressobj(-15)`), pre-decompression shard wire lower bound (`4*rows + nnz*(width+1) <= raw`), and duplicate `gene/id` rejection (`PbxError`).
+- **Constants & nulls:** Open empirical constants stand at **10** (unchanged from `0.25.1`; `MOST = 3.0` and `WIDER = 4.0` verified `HARMLESS_FLAT` under `0.5× / 2×` perturbation with `0` false calls; `0.01`/`0.005` stopping tolerances retired). All 5 mandatory null classes (`segment()` and `segment_stream()`), 11/11 Tier-1 Foundry checks, and 6/6 sub-micron triplet painted-nuclei nulls return **0** false cells.
+
+### Blind Check on Human Colon Cancer (`xcolon_p5`, 1 Registered Run)
+One registered run (`xcolon_p5/REGISTRATION.md`, SHA-256 `aa9cadc26260d9dec94ab8ff651063d968b5a9e43183d1603aea75f15cd02520`): Xenium v1, 422 genes, FFPE human colon cancer (10x Genomics, CC BY 4.0), 98.2% of cells outlined from membrane and interior stains; 48 squares of 1 mm, 37.4 million molecules, 280,671 cell pieces. Molecule F1 with one-to-one matching, mean over squares (when nuclei are given, nuclear molecules are excluded).
+
+| Blind Colon Cancer (`48` × 1 mm² squares, `37.4M` tx) | v0.25.1 | v0.26.0 | 5 µm Circle |
+|---|---:|---:|---:|
+| All nuclei given | 0.638 | **0.637** | 0.629 |
+| One kind of cells without nuclei | 0.516 | **0.515** | 0.493 |
+| Half of the nuclei | 0.450 | **0.449** | 0.329 |
+| No nuclei (422-gene panel) | 0.349 | **0.354** | — |
+| No nuclei, a third of the molecules | 0.305 | **0.297** | — |
+| Half of the nuclei, a third of the molecules | 0.434 | **0.424** | 0.329 |
+| Cells called in noise beside tissue (all nuclei given, all 48 squares) | 47,416 | **269** | — |
+| Cells called in noise beside tissue (no nuclei, all 48 squares) | 1,707 | **1,724** | — |
+
+- With all nuclei given, 0.26.0 calls 269 cells in noise beside the tissue, where 0.25.1 called 47,416 (48 squares of a colon cancer section, blind). Accuracy with nuclei is unchanged there.
+- The disk version gives the same cells and the same chances as the version in memory, in all 48 squares, with and without nuclei. Single precision changes no cell.
+- Without nuclei, the map of the nuclear genes helps with panels of about 5,000 genes and on CosMx. It did not help on this section with 422 genes: 33 of 48 squares lost F1 (0.8 points in the median), 10 gained, and the mean rose from 0.349 to 0.354.
+
 ## [0.25.1] - 2026-12-29
 
 ### Fixed
