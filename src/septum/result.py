@@ -707,93 +707,204 @@ class SegmentationResult:
         prior_cell_id: np.ndarray | None = None,
         n_threads: int = 0,
     ) -> Path:
-        """Export a standards-compliant SpatialData OME-Zarr directory (GeoParquet shapes + Parquet points + AnnData table)."""
+        """Export a standards-compliant SpatialData OME-Zarr directory (uniform Zarr v3 on zarr>=3, uniform Zarr v2 otherwise)."""
+        import shutil
         import pyarrow as pa
         import pyarrow.parquet as pq
-        
 
         dst = Path(out_dir)
+        _refuse_symlink(dst)
+        if dst.exists():
+            shutil.rmtree(dst)
         dst.mkdir(parents=True, exist_ok=True)
         xv = np.asarray(x, dtype=np.float64)
         yv = np.asarray(y, dtype=np.float64)
+        zv = None if z is None else np.asarray(z, dtype=np.float64)
         gid = np.asarray(gene_id, dtype=np.int64)
-        gnames = list(gene_names) if gene_names is not None else (list(self.gene_names) if self.gene_names is not None else [f"gene_{i}" for i in range(int(gid.max()) + 1 if gid.size else 0)])
-
-        _atomic_write_bytes(dst / ".zgroup", b'{"zarr_format": 2}\n')
-        _atomic_write_bytes(
-            dst / ".zattrs",
-            (json.dumps({
-                "spatialdata_attrs": {
-                    "version": "0.1",
-                    "spatialdata_software_version": "septum",
-                }
-            }, indent=2) + "\n").encode("utf-8"),
+        gnames = (
+            list(gene_names) if gene_names is not None
+            else (list(self.gene_names) if self.gene_names is not None else [f"gene_{i}" for i in range(int(gid.max()) + 1 if gid.size else 0)])
         )
 
-        shapes_dir = dst / "shapes" / "cell_boundaries"
-        shapes_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(dst / "shapes" / ".zgroup", b'{"zarr_format": 2}\n')
-        _atomic_write_bytes(shapes_dir / ".zgroup", b'{"zarr_format": 2}\n')
-        _atomic_write_bytes(
-            shapes_dir / ".zattrs",
-            (json.dumps({"encoding-type": "ngff:shapes", "version": "0.2"}, indent=2) + "\n").encode("utf-8"),
-        )
+        # Match the installed zarr major format so root, shapes, points, and tables/table NEVER mix v2 and v3!
+        use_zarr_v3 = False
+        try:
+            import zarr as _zarr
+            use_zarr_v3 = int(str(getattr(_zarr, "__version__", "2")).split(".")[0]) >= 3
+        except Exception:
+            use_zarr_v3 = False
+
+        def _write_group(gdir: Path, attrs: dict[str, Any]) -> None:
+            gdir.mkdir(parents=True, exist_ok=True)
+            if use_zarr_v3:
+                _atomic_write_bytes(
+                    gdir / "zarr.json",
+                    (json.dumps({"zarr_format": 3, "node_type": "group", "attributes": attrs}, indent=2) + "\n").encode("utf-8"),
+                )
+            else:
+                _atomic_write_bytes(gdir / ".zgroup", b'{"zarr_format": 2}\n')
+                if attrs:
+                    _atomic_write_bytes(gdir / ".zattrs", (json.dumps(attrs, indent=2) + "\n").encode("utf-8"))
+
+        def _identity_transform(axes_names: list[str]) -> list[dict[str, Any]]:
+            ax_objs = [{"name": a, "type": "space", "unit": "unit"} for a in axes_names]
+            return [{
+                "type": "identity",
+                "input": {"name": "".join(axes_names), "axes": ax_objs},
+                "output": {"name": "global", "axes": ax_objs},
+            }]
+
+        _write_group(dst, {
+            "spatialdata_attrs": {
+                "version": "0.2" if use_zarr_v3 else "0.1",
+                "spatialdata_software_version": "septum",
+            }
+        })
+
+        # 1. Shapes (GeoParquet WKB with int64 cell_id pandas index matching table.obs['cell_id'])
+        # When 0 cells are segmented, omit shapes/cell_boundaries (spatialdata ShapesModel forbids empty geometry).
+        shapes_root = dst / "shapes"
+        _write_group(shapes_root, {})
         offsets, vx, vy, h_areas, _, _, h_cids, _ = _cell_hulls_fast(xv, yv, self.cell_id, n_threads=n_threads)
         c_ids = [int(c) for c in h_cids]
-        areas = [float(a) for a in h_areas]
-        wkbs = [_ring_to_wkb_polygon(vx[int(offsets[k]):int(offsets[k + 1])], vy[int(offsets[k]):int(offsets[k + 1])]) for k in range(len(c_ids))]
-        if vx.size:
-            bbox = [float(vx.min()), float(vy.min()), float(vx.max()), float(vy.max())]
-        else:
-            bbox = [0.0, 0.0, 0.0, 0.0]
-        geo_meta = {
-            "version": "1.0.0",
-            "primary_column": "geometry",
-            "columns": {
-                "geometry": {
-                    "encoding": "WKB",
-                    "geometry_types": ["Polygon"],
-                    "bbox": bbox,
-                }
-            },
-        }
-        sh_tbl = pa.table({
-            "cell_id": pa.array(c_ids, type=pa.int64()),
-            "area": pa.array(areas, type=pa.float64()),
-            "geometry": pa.array(wkbs, type=pa.binary()),
-        })
-        sh_tbl = sh_tbl.replace_schema_metadata({b"geo": json.dumps(geo_meta).encode("utf-8")})
-        pq.write_table(sh_tbl, shapes_dir / "shapes.parquet", compression="zstd")
+        has_shapes = len(c_ids) > 0
+        if has_shapes:
+            shapes_dir = shapes_root / "cell_boundaries"
+            _write_group(shapes_dir, {
+                "encoding-type": "ngff:shapes",
+                "axes": ["x", "y"],
+                "coordinateTransformations": _identity_transform(["x", "y"]),
+                "spatialdata_attrs": {"version": "0.3" if use_zarr_v3 else "0.2"},
+            })
+            areas = [float(a) for a in h_areas]
+            wkbs = [
+                _ring_to_wkb_polygon(vx[int(offsets[k]):int(offsets[k + 1])], vy[int(offsets[k]):int(offsets[k + 1])])
+                for k in range(len(c_ids))
+            ]
+            bbox = [float(vx.min()), float(vy.min()), float(vx.max()), float(vy.max())] if vx.size else [0.0, 0.0, 0.0, 0.0]
+            geo_meta = {
+                "version": "1.1.0",
+                "primary_column": "geometry",
+                "columns": {
+                    "geometry": {
+                        "encoding": "WKB",
+                        "crs": None,
+                        "geometry_types": ["Polygon"],
+                        "bbox": bbox,
+                    }
+                },
+            }
+            pandas_shapes_meta = {
+                "index_columns": ["cell_id"],
+                "column_indexes": [{"name": None, "field_name": None, "pandas_type": "unicode", "numpy_type": "object", "metadata": {"encoding": "UTF-8"}}],
+                "columns": [
+                    {"name": "area", "field_name": "area", "pandas_type": "float64", "numpy_type": "float64", "metadata": None},
+                    {"name": "geometry", "field_name": "geometry", "pandas_type": "empty", "numpy_type": "object", "metadata": None},
+                    {"name": "cell_id", "field_name": "cell_id", "pandas_type": "int64", "numpy_type": "int64", "metadata": None},
+                ],
+                "attributes": {},
+            }
+            sh_schema = pa.schema(
+                [
+                    pa.field("area", pa.float64()),
+                    pa.field("geometry", pa.binary(), metadata={b"ARROW:extension:name": b"geoarrow.wkb", b"ARROW:extension:metadata": b"{}"}),
+                    pa.field("cell_id", pa.int64()),
+                ],
+                metadata={
+                    b"geo": json.dumps(geo_meta).encode("utf-8"),
+                    b"pandas": json.dumps(pandas_shapes_meta).encode("utf-8"),
+                },
+            )
+            sh_tbl = pa.table({
+                "area": pa.array(areas, type=pa.float64()),
+                "geometry": pa.array(wkbs, type=pa.binary()),
+                "cell_id": pa.array(c_ids, type=pa.int64()),
+            }, schema=sh_schema)
+            pq.write_table(sh_tbl, shapes_dir / "shapes.parquet", compression="zstd")
 
-        pts_dir = dst / "points" / "transcripts"
-        pts_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(dst / "points" / ".zgroup", b'{"zarr_format": 2}\n')
-        _atomic_write_bytes(pts_dir / ".zgroup", b'{"zarr_format": 2}\n')
-        _atomic_write_bytes(
-            pts_dir / ".zattrs",
-            (json.dumps({"encoding-type": "ngff:points", "version": "0.1", "feature_key": "gene"}, indent=2) + "\n").encode("utf-8"),
+        # 2. Points (Dask-compatible points.parquet/part.0.parquet with NGFF axes + coordinateTransformations)
+        pts_root = dst / "points"
+        pts_dir = pts_root / "transcripts"
+        pt_axes = ["x", "y", "z"] if zv is not None else ["x", "y"]
+        _write_group(pts_root, {})
+        _write_group(pts_dir, {
+            "encoding-type": "ngff:points",
+            "axes": pt_axes,
+            "coordinateTransformations": _identity_transform(pt_axes),
+            "spatialdata_attrs": {"feature_key": "gene", "version": "0.2" if use_zarr_v3 else "0.1"},
+        })
+        gene_dict = pa.DictionaryArray.from_arrays(
+            pa.array(gid.astype(np.int32), type=pa.int32()),
+            pa.array([str(g) for g in gnames], type=pa.string()),
         )
-        gene_strs = [gnames[int(i)] for i in gid] if gid.size else []
         pt_cols: dict[str, Any] = {
             "x": pa.array(xv, type=pa.float64()),
             "y": pa.array(yv, type=pa.float64()),
         }
-        if z is not None:
-            pt_cols["z"] = pa.array(np.asarray(z, dtype=np.float64), type=pa.float64())
-        pt_cols["gene"] = pa.array(gene_strs, type=pa.string())
+        pt_pd_cols = [
+            {"name": "x", "field_name": "x", "pandas_type": "float64", "numpy_type": "float64", "metadata": None},
+            {"name": "y", "field_name": "y", "pandas_type": "float64", "numpy_type": "float64", "metadata": None},
+        ]
+        if zv is not None:
+            pt_cols["z"] = pa.array(zv, type=pa.float64())
+            pt_pd_cols.append({"name": "z", "field_name": "z", "pandas_type": "float64", "numpy_type": "float64", "metadata": None})
+        pt_cols["gene"] = gene_dict
         pt_cols["cell_id"] = pa.array(np.asarray(self.cell_id, dtype=np.int64), type=pa.int64())
         pt_cols["posterior"] = pa.array(np.asarray(self.posterior, dtype=np.float64), type=pa.float64())
-        pq.write_table(pa.table(pt_cols), pts_dir / "points.parquet", compression="zstd")
+        pt_cols["__null_dask_index__"] = pa.array(np.arange(xv.size, dtype=np.int64), type=pa.int64())
+        pt_pd_cols.extend([
+            {"name": "gene", "field_name": "gene", "pandas_type": "categorical", "numpy_type": "int32", "metadata": {"num_categories": len(gnames), "ordered": False}},
+            {"name": "cell_id", "field_name": "cell_id", "pandas_type": "int64", "numpy_type": "int64", "metadata": None},
+            {"name": "posterior", "field_name": "posterior", "pandas_type": "float64", "numpy_type": "float64", "metadata": None},
+            {"name": "__null_dask_index__", "field_name": "__null_dask_index__", "pandas_type": "int64", "numpy_type": "int64", "metadata": None},
+        ])
+        pt_tbl = pa.table(pt_cols).replace_schema_metadata({
+            b"pandas": json.dumps({
+                "index_columns": ["__null_dask_index__"],
+                "column_indexes": [{"name": None, "field_name": None, "pandas_type": "unicode", "numpy_type": "object", "metadata": {"encoding": "UTF-8"}}],
+                "columns": pt_pd_cols,
+                "attributes": {},
+            }).encode("utf-8"),
+        })
+        pts_pq_dir = pts_dir / "points.parquet"
+        pts_pq_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pt_tbl, pts_pq_dir / "part.0.parquet", compression="zstd")
 
+        # 3. Tables (AnnData Zarr matching exact root Zarr format + ngff:regions_table attrs)
         tbl_root = dst / "tables"
-        tbl_root.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(tbl_root / ".zgroup", b'{"zarr_format": 2}\n')
-        adata = self.to_anndata(
-            x=xv, y=yv, gene_id=gid, z=z, gene_names=gnames, weights=weights,
-            prior_cell_id=prior_cell_id, n_threads=n_threads,
-        )
+        _write_group(tbl_root, {})
         try:
-            adata.write_zarr(tbl_root / "table")
-        except Exception:
-            adata.write_h5ad(tbl_root / "table.h5ad")
+            adata = self.to_anndata(
+                x=xv, y=yv, gene_id=gid, z=zv, gene_names=gnames, weights=weights,
+                prior_cell_id=prior_cell_id, n_threads=n_threads,
+            )
+            if not has_shapes:
+                adata.uns.pop("spatialdata_attrs", None)
+            tbl_dir = tbl_root / "table"
+            try:
+                adata.write_zarr(tbl_dir)
+                reg_attrs: dict[str, Any] = {
+                    "spatialdata-encoding-type": "ngff:regions_table",
+                    "version": "0.2" if use_zarr_v3 else "0.1",
+                }
+                if has_shapes:
+                    reg_attrs.update({
+                        "region": "cell_boundaries",
+                        "region_key": "region",
+                        "instance_key": "cell_id",
+                    })
+                if use_zarr_v3 and (tbl_dir / "zarr.json").is_file():
+                    zj = json.loads((tbl_dir / "zarr.json").read_text(encoding="utf-8"))
+                    zj.setdefault("attributes", {}).update(reg_attrs)
+                    _atomic_write_bytes(tbl_dir / "zarr.json", (json.dumps(zj, indent=2) + "\n").encode("utf-8"))
+                elif (not use_zarr_v3) and (tbl_dir / ".zattrs").is_file():
+                    za = json.loads((tbl_dir / ".zattrs").read_text(encoding="utf-8"))
+                    za.update(reg_attrs)
+                    _atomic_write_bytes(tbl_dir / ".zattrs", (json.dumps(za, indent=2) + "\n").encode("utf-8"))
+            except Exception:
+                if tbl_dir.exists():
+                    shutil.rmtree(tbl_dir, ignore_errors=True)
+                adata.write_h5ad(tbl_root / "table.h5ad")
+        except ImportError:
+            pass
         return dst

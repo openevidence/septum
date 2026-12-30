@@ -117,7 +117,7 @@ def test_sp02_single_polygon_no_dropped_small_cells_xenium_ranger_and_spatialdat
 
     # 3. SpatialData OME-Zarr export bundle
     sd_dir = res.save_spatialdata(tmp_path / "sd.zarr", x=x, y=y, gene_id=g, z=z, gene_names=gnames)
-    assert (sd_dir / ".zgroup").is_file() and (sd_dir / ".zattrs").is_file()
+    assert (sd_dir / "zarr.json").is_file() or ((sd_dir / ".zgroup").is_file() and (sd_dir / ".zattrs").is_file())
     sh_tbl = pq.read_table(sd_dir / "shapes/cell_boundaries/shapes.parquet")
     assert sh_tbl.num_rows == 9
     assert b"geo" in (sh_tbl.schema.metadata or {})

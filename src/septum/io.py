@@ -501,8 +501,11 @@ def _load_parquet_arrow(
     tbl = tbl.drop([gc])
 
     if not np.all(keep):
+        source_row_index = np.flatnonzero(keep).astype(np.int64)
         tbl = tbl.filter(pa.array(keep))
         g_str = g_str[keep]
+    else:
+        source_row_index = np.arange(n_rows, dtype=np.int64)
     n_kept = int(tbl.num_rows)
     gene_names, gene_id = np.unique(g_str, return_inverse=True)
 
@@ -611,6 +614,7 @@ def _load_parquet_arrow(
         "gene_names": [str(g) for g in gene_names],
         "prior_cell_id": prior,
         "weights": weights,
+        "source_row_index": source_row_index,
         "n_dropped_qv": n_dropped_qv,
         "n_dropped_controls": n_dropped_controls,
     }
@@ -733,9 +737,13 @@ def load_transcripts(
         n_dropped_controls = int(np.sum(is_ctrl))
         keep &= ~is_ctrl
 
+    n_raw_rows = int(len(keep))
     if not np.all(keep):
+        source_row_index = np.flatnonzero(keep).astype(np.int64)
         df = df.loc[keep].reset_index(drop=True)
         g_str = g_str[keep]
+    else:
+        source_row_index = np.arange(n_raw_rows, dtype=np.int64)
     gene_names, gene_id = np.unique(g_str, return_inverse=True)
 
     prior = None
@@ -818,6 +826,7 @@ def load_transcripts(
         "gene_names": [str(g) for g in gene_names],
         "prior_cell_id": prior,
         "weights": weights,
+        "source_row_index": source_row_index,
         "n_dropped_qv": n_dropped_qv,
         "n_dropped_controls": n_dropped_controls,
     }

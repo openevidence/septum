@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.1] - 2026-12-30
+
+### Fixed
+- **Exact original `row_index` join preservation & `transcript_id` passthrough under default Xenium filtering (in-memory & `--stream`):** `load_transcripts()` and `segment_stream()` now preserve the exact 0-based `source_row_index` from the unfiltered input file across `min_qv` and `filter_controls` filtering, writing the original unfiltered row offset to `row_index` in both `assignments.parquet` and zero-`pyarrow` `assignments.csv`. Streaming mode (`--stream`) now also streams `transcript_id` in bounded-RAM chunks into `assignments.parquet` and `assignments.csv` whenever present in the input file, and records `n_dropped_qv` / `n_dropped_controls` in `summary.json`.
+- **Uniform SpatialData OME-Zarr format (`spatialdata>=0.9` + `zarr>=3.5`):** `save_spatialdata()` now writes a strictly uniform Zarr v3 store (`zarr.json` across root, `shapes/`, `points/`, and `tables/table` with zero mixed v2 `.zgroup`/`.zattrs` files) when `zarr>=3` is installed—and uniform Zarr v2 otherwise—with complete NGFF `axes`, `coordinateTransformations`, `spatialdata_attrs`, `ngff:regions_table` attributes, `int64` `cell_id`-indexed GeoParquet shapes, and Dask-compatible `points.parquet/part.0.parquet`, passing `spatialdata.read_zarr()` cleanly in 2D and 3D.
+- **Zero-math-drift release:** Zero changes to segmentation math, kernels, or binaries relative to `v0.27.0` (`f98d24bb`).
+
 ## [0.27.0] - 2026-12-29
 
 ### Stain-Free Ambient RNA Filtering (`solver.py::_between`, `stream_prior.hpp`, `stream_settle.hpp`)

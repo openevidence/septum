@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import math
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -594,27 +595,43 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
                 "pass pixel_size_um (e.g., 0.12028 for CosMx 1K/6K) and z_step_um (e.g., 0.8) to align XY and Z units.",
                 UserWarning, stacklevel=3,
             )
+        tx_col = "transcript_id" if "transcript_id" in names else None
         cols_read: list[str] = []
-        for c in (xc, yc, zc, gc, pc, ov_col, wc, qv_col):
+        for c in (xc, yc, zc, gc, pc, ov_col, wc, qv_col, tx_col):
             if c is not None and c not in cols_read:
                 cols_read.append(c)
+        import pyarrow as pa
         fx = (stage_dir / "x.f64").open("wb")
         fy = (stage_dir / "y.f64").open("wb")
         fz = (stage_dir / "z.f64").open("wb") if zc else None
         fg = (stage_dir / "g.i32").open("wb")
         fp = (stage_dir / "p.i64").open("wb") if pc else None
         fw = (stage_dir / "w.f64").open("wb") if wc else None
+        fri = (stage_dir / "source_row_index.i64").open("wb")
+        tx_writer = None
+        tx_schema = None
+        if tx_col is not None:
+            tx_field = pf.schema_arrow.field(tx_col)
+            tx_schema = pa.schema([("transcript_id", tx_field.type)])
+            tx_writer = pq.ParquetWriter(str(stage_dir / "transcript_id.parquet"), tx_schema, compression="zstd")
         gene_map: dict[Any, int] = {}
         gene_names: list[str] = []
         prior_map: dict[str, int] = {}
+        raw_offset = 0
+        n_dropped_qv = 0
+        n_dropped_controls = 0
         try:
             for batch in pf.iter_batches(batch_size=2_000_000, columns=cols_read):
                 g_raw = batch.column(gc).to_numpy(zero_copy_only=False)
                 n_b = len(g_raw)
+                batch_off = raw_offset
+                raw_offset += n_b
                 keep = np.ones(n_b, dtype=np.bool_)
                 if qv_col is not None:
                     qv_v = _c_aligned(batch.column(qv_col).to_numpy(zero_copy_only=False), dtype=np.float64)
-                    keep &= np.isfinite(qv_v) & (qv_v >= float(min_qv))
+                    ok_qv = np.isfinite(qv_v) & (qv_v >= float(min_qv))
+                    n_dropped_qv += int(np.sum(~ok_qv))
+                    keep &= ok_qv
                 is_int_g = np.issubdtype(g_raw.dtype, np.integer)
                 g_strs: list[str] | None = None
                 if not is_int_g:
@@ -628,6 +645,7 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
                             raise ValueError(f"Gene column {gc!r} contains missing values.")
                         if filter_controls and is_control_gene(sv):
                             keep[i] = False
+                            n_dropped_controls += 1
                             g_strs.append("")
                         else:
                             g_strs.append(sv)
@@ -717,10 +735,27 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
                 if fw is not None:
                     wv = _c_aligned(batch.column(wc).to_numpy(zero_copy_only=False), dtype=np.float64)
                     (wv if all_k else np.ascontiguousarray(wv[keep])).tofile(fw)
+                if all_k:
+                    np.arange(batch_off, batch_off + n_b, dtype=np.int64).tofile(fri)
+                else:
+                    (batch_off + np.flatnonzero(keep)).astype(np.int64).tofile(fri)
+                if tx_writer is not None and tx_col is not None:
+                    tx_arr = batch.column(tx_col)
+                    if not all_k:
+                        tx_arr = tx_arr.filter(pa.array(keep))
+                    tx_writer.write_table(pa.table({"transcript_id": tx_arr}, schema=tx_schema))
+            if tx_writer is not None and raw_offset == 0:
+                tx_writer.write_table(pa.table({"transcript_id": pa.array([], type=tx_schema.field(0).type)}, schema=tx_schema))
         finally:
-            for fh in (fx, fy, fz, fg, fp, fw):
+            if tx_writer is not None:
+                tx_writer.close()
+            for fh in (fx, fy, fz, fg, fp, fw, fri):
                 if fh is not None:
                     fh.close()
+        (stage_dir / "filter_stats.json").write_text(
+            json.dumps({"n_dropped_qv": n_dropped_qv, "n_dropped_controls": n_dropped_controls}),
+            encoding="utf-8",
+        )
         return (
             Column(stage_dir / "x.f64", np.float64),
             Column(stage_dir / "y.f64", np.float64),
@@ -832,6 +867,22 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
     if z is not None: z.tofile(stage_dir / "z.f64")
     if pr is not None: pr.tofile(stage_dir / "p.i64")
     if wt is not None: wt.tofile(stage_dir / "w.f64")
+    if data.get("source_row_index") is not None:
+        _c_aligned(data["source_row_index"], dtype=np.int64).tofile(stage_dir / "source_row_index.i64")
+    if data.get("transcript_id") is not None:
+        tx_vals = data["transcript_id"]
+        try:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+            pq.write_table(pa.table({"transcript_id": pa.array(tx_vals)}), stage_dir / "transcript_id.parquet", compression="zstd")
+        except ImportError:
+            with (stage_dir / "transcript_id.txt").open("w", encoding="utf-8", newline="") as ftx:
+                for v in np.asarray(tx_vals).tolist():
+                    ftx.write(str(v).replace("\n", " ").replace("\r", " ") + "\n")
+    (stage_dir / "filter_stats.json").write_text(
+        json.dumps({"n_dropped_qv": int(data.get("n_dropped_qv", 0)), "n_dropped_controls": int(data.get("n_dropped_controls", 0))}),
+        encoding="utf-8",
+    )
     return (
         Column(stage_dir / "x.f64", np.float64),
         Column(stage_dir / "y.f64", np.float64),
@@ -913,6 +964,23 @@ def segment_stream(
                 try:
                     with (out_stage / "cell_id").open("x+b") as cells, (out_stage / "posterior").open("x+b") as post:
                         info = _Work(folder, int(n_threads)).solve(*args, cells, post)
+                    if file_mode:
+                        import shutil as _shutil
+                        sri_src = in_dir / "source_row_index.i64"
+                        if sri_src.is_file():
+                            _shutil.move(str(sri_src), str(out_stage / "source_row_index"))
+                            info["source_row_index_file"] = str(target / "source_row_index")
+                        for tx_fn in ("transcript_id.parquet", "transcript_id.txt"):
+                            tx_src = in_dir / tx_fn
+                            if tx_src.is_file():
+                                _shutil.move(str(tx_src), str(out_stage / tx_fn))
+                                info["transcript_id_file"] = str(target / tx_fn)
+                                break
+                        fs_src = in_dir / "filter_stats.json"
+                        if fs_src.is_file():
+                            fstats = json.loads(fs_src.read_text(encoding="utf-8"))
+                            info["n_dropped_qv"] = int(fstats.get("n_dropped_qv", 0))
+                            info["n_dropped_controls"] = int(fstats.get("n_dropped_controls", 0))
                     kernels.trim_heap()
                     _sync(out_stage)
                     out_stage.rename(target)
