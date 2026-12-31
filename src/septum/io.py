@@ -13,6 +13,15 @@ _UNASSIGNED_STRS = (
 )
 
 
+def _check_scales(min_qv: float | None, pixel_size_um: float | None, z_step_um: float | None) -> None:
+    """Refuse numbers that would silently drop every molecule or collapse the coordinates."""
+    if min_qv is not None and not np.isfinite(float(min_qv)):
+        raise ValueError(f"min_qv must be a finite number or None, got {min_qv!r}")
+    for name, value in (("pixel_size_um", pixel_size_um), ("z_step_um", z_step_um)):
+        if value is not None and not (np.isfinite(float(value)) and float(value) > 0.0):
+            raise ValueError(f"{name} must be a finite number above 0, got {value!r}")
+
+
 def _decode_str_with_missing(series, pd) -> tuple[np.ndarray, np.ndarray]:
     """Decode a pandas Series to a pure-str object array and boolean missing mask."""
     n = len(series)
@@ -116,6 +125,9 @@ def load_pbx(
     path: str | os.PathLike[str],
     prior_col: str | None = None,
     *,
+    filter_controls: bool = True,
+    pixel_size_um: float | None = None,
+    z_step_um: float | None = None,
     force_gene_fallback: bool = False,
 ) -> dict[str, Any]:
     """Load a Panbiota ``.pbx`` file or HTTP(S) Range URL into weighted spatial transcript arrays.
@@ -126,8 +138,11 @@ def load_pbx(
     back to ``gene/id``), and optionally maps ``prior_col`` (for example
     ``"cell/cluster"``, ``"cell/domain"``, or ``"cell"`` for 1-based cell index)
     to positive ``int64`` prior labels. Uses pure NumPy + stdlib ``zlib`` with
-    zero SciPy dependency.
+    zero SciPy dependency. Control probes are left out as for every other format
+    (``filter_controls``), and ``source_row_index`` numbers the positive entries of
+    the file, cell by cell, before that.
     """
+    _check_scales(None, pixel_size_um, z_step_um)
     from ._pbx import PbxError, PbxReader, _try_panbiota_atlas_open
 
     src = os.fspath(path)
@@ -226,19 +241,40 @@ def load_pbx(
             gene_idx = gene_idx[pos_mask]
             vals_arr = vals_arr[pos_mask]
 
-    x_arr = coords[cell_idx, 0].astype(np.float64, copy=True)
-    y_arr = coords[cell_idx, 1].astype(np.float64, copy=True)
-    z_arr = coords[cell_idx, 2].astype(np.float64, copy=True) if coords.shape[1] >= 3 else None
+    names = [str(g) for g in (gnames or [])]
+    source_row_index = np.arange(cell_idx.size, dtype=np.int64)
+    control = np.array([is_control_gene(g) for g in names], dtype=np.bool_) if filter_controls else np.zeros(0, dtype=np.bool_)
+    if control.any() and gene_idx.size:
+        keep = ~control[gene_idx]
+        cell_idx, gene_idx, vals_arr, source_row_index = cell_idx[keep], gene_idx[keep], vals_arr[keep], source_row_index[keep]
+        n_dropped_controls = int(keep.size - cell_idx.size)
+    else:
+        n_dropped_controls = 0
+
+    unit_xy, unit_z = (1.0 if v is None else float(v) for v in (pixel_size_um, z_step_um))
+    x_arr = coords[cell_idx, 0].astype(np.float64, copy=True) * unit_xy
+    y_arr = coords[cell_idx, 1].astype(np.float64, copy=True) * unit_xy
+    z_arr = coords[cell_idx, 2].astype(np.float64, copy=True) * unit_z if coords.shape[1] >= 3 else None
     prior_arr = prior_cell[cell_idx].astype(np.int64, copy=True) if prior_cell is not None else None
     return {
         "x": x_arr,
         "y": y_arr,
         "z": z_arr,
         "gene_id": gene_idx.astype(np.int32, copy=False),
-        "gene_names": [str(g) for g in (gnames or [])],
+        "gene_names": names,
         "prior_cell_id": prior_arr,
         "weights": vals_arr.astype(np.float64, copy=False),
+        "source_row_index": source_row_index,
+        "n_dropped_qv": 0,
+        "n_dropped_controls": n_dropped_controls,
     }
+
+
+def _no_pbx_columns(*columns: str | None) -> None:
+    """A .pbx file has fixed places for coordinates, genes and counts; only the prior can be chosen."""
+    named = [f"{k}={v!r}" for k, v in zip(("x_col", "y_col", "z_col", "gene_col", "weight_col"), columns) if v is not None]
+    if named:
+        raise ValueError(f"{', '.join(named)} cannot be chosen in a .pbx file: it stores coordinates, genes and counts in fixed places.")
 
 
 _CONTROL_GENE_PREFIXES = (
@@ -622,6 +658,199 @@ def _load_parquet_arrow(
         out["transcript_id"] = tx_id
     return out
 
+# What a table of text may say for "nothing here" (as pandas reads it).
+_MISSING = frozenset((
+    "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN", "<NA>", "N/A", "NA", "NULL", "NaN", "None",
+    "n/a", "nan", "null",
+))
+
+
+class _Words:
+    """A column of text: every different word once, and the number of the word in every row."""
+
+    def __init__(self) -> None:
+        self.number: dict[str, int] = {}
+        self.rows: list[np.ndarray] = []
+
+    def add(self, column: list[str]) -> None:
+        number = self.number
+        self.rows.append(np.fromiter((number.setdefault(w, len(number)) for w in column), dtype=np.int64, count=len(column)))
+
+    def read(self) -> tuple[str, np.ndarray, np.ndarray, np.ndarray]:
+        """The kind of the column (int, float, bool or str), the value of every word, which words say nothing, and the words by row."""
+        words = list(self.number)
+        missing = np.array([w.strip() in _MISSING for w in words], dtype=np.bool_)
+        full = [w for w, m in zip(words, missing) if not m]
+        rows = np.concatenate(self.rows) if self.rows else np.empty(0, dtype=np.int64)
+        for kind, cast in (("int", int), ("float", float), ("bool", lambda w: {"true": True, "false": False}[w.strip().lower()])):
+            if not full or "_" in "".join(full):
+                break
+            try:
+                values = [cast(w) for w in full]
+            except (ValueError, KeyError):
+                continue
+            if kind == "int" and missing.any():
+                kind, values = "float", [float(v) for v in values]
+            out = np.empty(len(words), dtype=object)
+            out[~missing] = values
+            return kind, out, missing, rows
+        out = np.empty(len(words), dtype=object)
+        out[:] = words
+        return "str", out, missing, rows
+
+    def text(self) -> tuple[np.ndarray, np.ndarray]:
+        """Every row as text, a number written as a number is, and which rows say nothing."""
+        _, values, missing, rows = self.read()
+        words = np.array(["" if m else str(v) for v, m in zip(values, missing)], dtype=object)
+        return words[rows] if words.size else np.empty(0, dtype=object), missing[rows] if words.size else np.empty(0, dtype=np.bool_)
+
+
+def _text_rows(p: Path, tab: bool, notes: bool):
+    """The rows of a table of text, packed (.gz, .bz2, .xz) or not, the header first."""
+    import csv
+
+    pack = p.suffix.lower()
+    if pack == ".zst":
+        raise ValueError(f"{p.name}: reading .zst text needs pandas and zstandard; unpack it first, or run: pip install \"septum[io]\" zstandard")
+    opener = open
+    if pack in (".gz", ".bz2", ".xz"):
+        opener = __import__({".gz": "gzip", ".bz2": "bz2", ".xz": "lzma"}[pack]).open
+    with opener(p, "rt", encoding="utf-8-sig", newline="") as f:
+        lines = (line for line in f if not line.startswith("#")) if notes else f
+        try:
+            for row in csv.reader(lines, delimiter="\t" if tab else ","):
+                if row:
+                    yield row
+        except (EOFError, csv.Error, OSError) as exc:
+            raise ValueError(f"{p.name} is not a readable table of text: {exc}") from exc
+
+
+def _load_text(p: Path, tab: bool, notes: bool, pick, min_qv: float | None, filter_controls: bool, pixel_size_um: float | None, z_step_um: float | None) -> dict[str, Any]:
+    """A table of text with nothing but the standard library: the same arrays that pandas gives, half a million rows at a time."""
+    from itertools import islice
+
+    source = _text_rows(p, tab, notes)
+    head = next(source, None)
+    if head is None:
+        raise ValueError(f"{p.name} is empty.")
+    xc, yc, zc, gc, pc, wc = pick(set(head))
+    own = pc is None and "overlaps_nucleus" in head and "cell_id" in head
+    at = {name: head.index(name) for name in head}
+    numbers: dict[str, list[np.ndarray]] = {c: [] for c in (xc, yc, zc, wc, "qv" if min_qv is not None and "qv" in at else None) if c is not None}
+    words = {c: _Words() for c in ((gc, pc) if pc else (gc, "overlaps_nucleus", "cell_id") if own else (gc,))}
+    tx: list[str] | None = [] if "transcript_id" in at else None
+
+    def number(w: str) -> float:
+        return float("nan") if w.strip() in _MISSING else float(w)
+
+    n = 0
+    while block := list(islice(source, 1 << 19)):
+        if any(len(r) != len(head) for r in block):
+            bad = next(r for r in block if len(r) != len(head))
+            raise ValueError(f"{p.name}: a row has {len(bad)} fields where the header has {len(head)}: {bad[:6]}")
+        n += len(block)
+        for c, parts in numbers.items():
+            try:
+                parts.append(np.fromiter((number(r[at[c]]) for r in block), dtype=np.float64, count=len(block)))
+            except ValueError as exc:
+                raise ValueError(f"Column '{c}' must be numeric: {exc}") from exc
+        for c, w in words.items():
+            w.add([r[at[c]] for r in block])
+        if tx is not None:
+            tx += [r[at["transcript_id"]] for r in block]
+
+    def joined(c: str) -> np.ndarray:
+        return np.concatenate(numbers[c]) if numbers[c] else np.empty(0, dtype=np.float64)
+
+    keep = np.ones(n, dtype=np.bool_)
+    n_dropped_qv = n_dropped_controls = 0
+    if "qv" in numbers and n:
+        qv = joined("qv")
+        ok = np.isfinite(qv) & (qv >= float(min_qv))
+        n_dropped_qv = int((~ok).sum())
+        keep &= ok
+    genes, missing = words[gc].text()
+    if np.any(missing & keep):
+        raise ValueError(f"Gene column '{gc}' contains missing values.")
+    if filter_controls and n:
+        which, back = np.unique(genes, return_inverse=True)
+        control = np.array([is_control_gene(g) for g in which], dtype=np.bool_)[back] & keep
+        n_dropped_controls = int(control.sum())
+        keep &= ~control
+    gene_names, gene_id = np.unique(genes[keep], return_inverse=True)
+
+    def named(ids: np.ndarray, on: np.ndarray) -> np.ndarray:
+        """Numbers for the cells that are named by text, in the order of their names."""
+        out = np.zeros(ids.size, dtype=np.int64)
+        if on.any():
+            out[on] = np.unique(ids[on], return_inverse=True)[1] + 1
+        return out
+
+    prior = None
+    if pc is not None:
+        kind, values, missing, rows = words[pc].read()
+        if kind == "bool":
+            raise ValueError(f"Prior column '{pc}' is boolean; expected integer or string cell IDs.")
+        if kind == "str":
+            ids, missing = words[pc].text()
+            prior = named(ids, ~(missing | np.isin(ids, _UNASSIGNED_STRS)))
+        else:
+            used = np.zeros(len(values), dtype=np.bool_)
+            used[rows[keep]] = True
+            code = np.zeros(len(values), dtype=np.int64)
+            for i, v in enumerate(values):
+                if missing[i] or not used[i] or v != v:
+                    continue
+                if v in (float("inf"), float("-inf")):
+                    raise ValueError(f"Prior column '{pc}' contains non-finite values.")
+                if v > 0:
+                    if v != int(v) or v >= 1 << 63:
+                        raise ValueError(f"Prior column '{pc}' contains non-integer or out-of-range IDs.")
+                    code[i] = int(v)
+            prior = code[rows]
+        prior = prior[keep]
+    elif own:
+        kind, values, missing, rows = words["overlaps_nucleus"].read()
+
+        def inside(v: Any) -> bool:
+            word = str(v).strip().lower()
+            try:
+                return word == "true" or word != "false" and float(word) == 1.0
+            except ValueError:
+                return False
+
+        over = np.array([not m and inside(v) for v, m in zip(values, missing)], dtype=np.bool_)[rows] if n else np.empty(0, dtype=np.bool_)
+        ids, missing = words["cell_id"].text()
+        prior = named(ids[keep], (over & ~missing & ~np.isin(ids, _UNASSIGNED_STRS))[keep])
+
+    def coordinates(c: str | None, label: str, unit: float | None) -> np.ndarray | None:
+        if c is None:
+            return None
+        v = joined(c)[keep]
+        if not np.all(np.isfinite(v)):
+            raise ValueError(f"{label} column '{c}' contains missing or non-finite values.")
+        return v if unit is None else v * float(unit)
+
+    out: dict[str, Any] = {
+        "x": coordinates(xc, "Coordinate", pixel_size_um),
+        "y": coordinates(yc, "Coordinate", pixel_size_um),
+        "z": coordinates(zc, "Coordinate", z_step_um),
+        "gene_id": gene_id.astype(np.int32),
+        "gene_names": [str(g) for g in gene_names],
+        "prior_cell_id": prior,
+        "weights": coordinates(wc, "Weight", None),
+        "source_row_index": np.flatnonzero(keep).astype(np.int64),
+        "n_dropped_qv": n_dropped_qv,
+        "n_dropped_controls": n_dropped_controls,
+    }
+    if tx is not None:
+        try:
+            out["transcript_id"] = np.array([int(v) for v in tx], dtype=np.int64)[keep]
+        except (ValueError, OverflowError):
+            out["transcript_id"] = np.array(tx, dtype=object)[keep]
+    return out
+
+
 def load_transcripts(
     path: str | os.PathLike[str],
     x_col: str | None = None,
@@ -644,8 +873,10 @@ def load_transcripts(
     """
     from ._pbx import is_pbx_source
 
+    _check_scales(min_qv, pixel_size_um, z_step_um)
     if is_pbx_source(path):
-        return load_pbx(path, prior_col=prior_col)
+        _no_pbx_columns(x_col, y_col, z_col, gene_col, weight_col)
+        return load_pbx(path, prior_col=prior_col, filter_controls=filter_controls, pixel_size_um=pixel_size_um, z_step_um=z_step_um)
 
     p = Path(path)
     if p.is_dir():
@@ -671,8 +902,6 @@ def load_transcripts(
             g_cands=g_cands, p_cands=p_cands, w_cands=w_cands,
         )
 
-    import pandas as pd
-
     suffixes = [s.lower() for s in p.suffixes]
     is_gem = bool(suffixes) and (
         suffixes[-1] == ".gem"
@@ -697,28 +926,29 @@ def load_transcripts(
             raise ValueError(f"Could not infer {label} column from {sorted(avail)}")
         return None
 
-    if is_gem:
-        df = pd.read_csv(p, sep="\t", comment="#")
-    elif is_tsv:
-        df = pd.read_csv(p, sep="\t")
-    else:
-        df = pd.read_csv(p)
+    def pick(cols: set[str]) -> tuple[str | None, ...]:
+        xc = _pick_from(cols, x_col, x_cands, "x")
+        yc = _pick_from(cols, y_col, y_cands, "y")
+        zc = _pick_from(cols, z_col, z_cands, "z", required=False)
+        gc = _pick_from(cols, gene_col, g_cands, "gene")
+        pc = _pick_from(cols, prior_col, p_cands, "prior", required=False)
+        wc = _pick_from(cols, weight_col, w_cands, "weight", required=False)
+        if (xc in ("x_global_px", "y_global_px") or yc in ("x_global_px", "y_global_px")) and zc is not None and pixel_size_um is None:
+            warnings.warn(
+                f"Auto-detected pixel coordinates ({xc}, {yc}) alongside Z column '{zc}' without pixel_size_um; "
+                "pass pixel_size_um (e.g., 0.12028 for CosMx 1K/6K) and z_step_um (e.g., 0.8) to align XY and Z units.",
+                UserWarning, stacklevel=3,
+            )
+        return xc, yc, zc, gc, pc, wc
 
+    try:
+        import pandas as pd
+    except ImportError:
+        return _load_text(p, is_tsv, is_gem, pick, min_qv, filter_controls, pixel_size_um, z_step_um)
+
+    df = pd.read_csv(p, sep="\t" if is_tsv else ",", comment="#" if is_gem else None)
     cols = set(df.columns)
-    xc = _pick_from(cols, x_col, x_cands, "x")
-    yc = _pick_from(cols, y_col, y_cands, "y")
-    zc = _pick_from(cols, z_col, z_cands, "z", required=False)
-    gc = _pick_from(cols, gene_col, g_cands, "gene")
-    pc = _pick_from(cols, prior_col, p_cands, "prior", required=False)
-    wc = _pick_from(cols, weight_col, w_cands, "weight", required=False)
-
-    xy_is_px = xc in ("x_global_px", "y_global_px") or yc in ("x_global_px", "y_global_px")
-    if xy_is_px and zc is not None and pixel_size_um is None:
-        warnings.warn(
-            f"Auto-detected pixel coordinates ({xc}, {yc}) alongside Z column '{zc}' without pixel_size_um; "
-            "pass pixel_size_um (e.g., 0.12028 for CosMx 1K/6K) and z_step_um (e.g., 0.8) to align XY and Z units.",
-            UserWarning, stacklevel=2,
-        )
+    xc, yc, zc, gc, pc, wc = pick(cols)
 
     n_dropped_qv = 0
     n_dropped_controls = 0

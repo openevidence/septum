@@ -409,11 +409,11 @@ def _depth_planes(counts, k, h, w, step):
 
 
 def depth_votes(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads):
-    """Exact signs for the supplied kernels, including ties of profile-scaled products."""
+    """Exact signs for the supplied kernels, including ties of profile-scaled products.  Above and below the field lies an empty layer,
+    so that a body may lie at its very end, but a gap may not."""
     k, kz = _depth_weights(k), _depth_weights(kz)
     m = len(k) - 1
-    first = rad + (((L - 1) // 2 - rad) % 2)
-    centers = np.arange(first, L - rad, 2, dtype=np.int64)
+    centers = np.arange(((L - 1) // 2) % 2, L, 2, dtype=np.int64)
 
     def smooth(a):
         out = kz[0] * a
@@ -430,12 +430,16 @@ def depth_votes(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, ste
         profile = smooth(raw)[:, None, None]
         counts, _ = _fill(X, Y, Zl, half, Wq, start, side, nx, ny, g, px, -m, -m, L, h + 2*m, w + 2*m)
         field = smooth(_depth_planes(counts, k, h, w, step))
+        profile = np.concatenate([profile, np.ones_like(profile[:1])])       # layer L: outside, nothing in it
+        field = np.concatenate([field, np.zeros_like(field[:1])])
         p, c = profile[centers], field[centers]
         up = np.ones(c.shape, dtype=bool)
         down = up.copy()
         for offset in (-rad, rad):
-            neighbor = field[centers + offset]
-            a = c * profile[centers + offset]
+            there = centers + offset
+            there = np.where((there >= 0) & (there < L), there, L)
+            neighbor = field[there]
+            a = c * profile[there]
             b = neighbor * p
             up &= (c > neighbor) & (a > b)
             down &= (c < neighbor) & (a < b)
@@ -504,6 +508,185 @@ def region_cut(gain: np.ndarray, seen: np.ndarray, beta: int) -> np.ndarray:
                     reach[u] = True
                     q.append(u)
     return reach[:N].reshape(h, n)
+
+
+def _cut(gain, joined, beta):
+    """The smallest set of places with the greatest gain, less `beta` for every pair of `joined` places that it parts."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import maximum_flow
+
+    n = gain.size
+    if beta < 0:
+        raise ValueError("invalid cut")
+    gain = np.clip(gain, -6 * beta - 1, 6 * beta + 1)          # more than all borders of a place decides nothing else
+    up, down = np.nonzero(gain > 0)[0], np.nonzero(gain < 0)[0]
+    if not up.size:
+        return np.zeros(n, dtype=np.bool_)
+    a, b = joined
+    rows, cols = np.concatenate([np.full(down.size, n), up, a, b]), np.concatenate([down, np.full(up.size, n + 1), b, a])
+    room = csr_matrix((np.concatenate([-gain[down], gain[up], np.full(2 * a.size, beta)]).astype(np.int32), (rows, cols)), shape=(n + 2, n + 2))
+    left = (room - maximum_flow(room, n, n + 1).flow).tocsc()
+    reach, todo = np.zeros(n + 2, dtype=np.bool_), deque([n + 1])
+    reach[n + 1] = True
+    while todo:
+        v = todo.popleft()
+        at = slice(left.indptr[v], left.indptr[v + 1])
+        for u in left.indices[at][left.data[at] > 0]:
+            if not reach[u]:
+                reach[u] = True
+                todo.append(int(u))
+    return reach[:n]
+
+
+class VolumeTape:
+    """The votes in a field with a depth, of every block of places that holds molecules, in the order of layer, row and column."""
+
+    def __init__(self, planes, height, width, key, up, dn, no, top=0.0, contrast=0.0, tile=(), sums=(), tiles_x=0):
+        self.planes, self.height, self.width, self.top, self.contrast = planes, height, width, top, contrast
+        self.key, self.up, self.dn, self.no = (np.asarray(v, dtype=np.int64) for v in (key, up, dn, no))
+        self.size, self._survey = self.key.size, (np.asarray(tile, dtype=np.int64), np.asarray(sums, dtype=np.float64).reshape(-1, 7), tiles_x)
+
+    def ledger(self):
+        return [int(v.sum()) for v in (self.up, self.dn, self.no)]
+
+    def keys(self):
+        return self.key
+
+    def survey(self):
+        return self._survey
+
+    def joined(self):
+        """All pairs of neighbors: along a row, a column, and the depth."""
+        pairs_ = []
+        for stride, extent in ((1, self.width), (self.width, self.height), (self.width * self.height, self.planes)):
+            i = np.nonzero(self.key // stride % extent)[0]
+            j = np.searchsorted(self.key, self.key[i] - stride)
+            there = self.key[j] == self.key[i] - stride if i.size else np.zeros(0, dtype=np.bool_)
+            pairs_.append((i[there], j[there]))
+        return tuple(np.concatenate(v) for v in zip(*pairs_))
+
+    def value(self, rate, scale):
+        return np.rint((rate[0] * (self.up.astype(np.float64) + self.dn) + rate[1] * self.no) * scale).astype(np.int64)
+
+    def compete(self, beta, rates, scale, save, threads):
+        """For every rate the best tissue, piece by piece: pairs of tops and passes, split votes and borders, in the order of the places."""
+        a, b = joined = self.joined()
+        out = []
+        for rate in rates:
+            taken, piece, terms = _cut(self.value(rate, scale), joined, beta), np.zeros(self.size, dtype=np.int32), [(0.0, 0.0, 0.0)]
+            near: dict[int, list[int]] = {int(i): [] for i in range(self.size)}
+            for i, j in zip(a.tolist(), b.tolist()):
+                near[i].append(j)
+                near[j].append(i)
+            for first in np.nonzero(taken)[0].tolist():
+                if piece[first]:
+                    continue
+                color, todo, border = len(terms), deque([first]), 0
+                piece[first] = color
+                while todo:
+                    for j in near[todo.popleft()]:
+                        if not taken[j]:
+                            border += 1
+                        elif not piece[j]:
+                            piece[j] = color
+                            todo.append(j)
+                here = piece == color
+                terms.append((float(min(self.up[here].sum(), self.dn[here].sum())), float(self.no[here].sum()), float(border)))
+            out.append((np.array(terms), piece if save else np.zeros(0, dtype=np.int32), None))
+        return out
+
+
+class VolumeReduced:
+    """The same votes in blocks of `block` places a side, to find the tissue roughly first and its border afterwards."""
+
+    def __init__(self, fine, block):
+        self.fine = fine
+        p, h, w = (-(-v // block) for v in (fine.planes, fine.height, fine.width))
+        z, y, x = fine.key // (fine.width * fine.height), fine.key // fine.width % fine.height, fine.key % fine.width
+        key, self.owner = np.unique((z // block * h + y // block) * w + x // block, return_inverse=True)
+        self.pooled = VolumeTape(p, h, w, key, *(np.bincount(self.owner, weights=v, minlength=key.size) for v in (fine.up, fine.dn, fine.no)))
+
+    def refine(self, selected, rate, beta, scale):
+        """Places whose block and all blocks around it are tissue stay so, those with none around them do not; between, the votes tell."""
+        coarse, fine = self.pooled, self.fine
+        room = np.zeros((coarse.planes + 2, coarse.height + 2, coarse.width + 2), dtype=np.int64)
+        inside = np.zeros_like(room)
+        inside[1:-1, 1:-1, 1:-1] = 1
+        at = tuple(v + 1 for v in (coarse.key // (coarse.width * coarse.height), coarse.key // coarse.width % coarse.height, coarse.key % coarse.width))
+        room[at] = selected
+        for d in range(3):
+            room, inside = (v + np.roll(v, 1, axis=d) + np.roll(v, -1, axis=d) for v in (room, inside))
+        force = np.where(room[at] == inside[at], 1, np.where(room[at] == 0, -1, 0))[self.owner]
+        gain = np.where(force != 0, force * 1000 * scale, fine.value(rate, float(scale)))
+        active = _cut(gain, fine.joined(), beta)
+        return active, int((fine.up + fine.dn + fine.no)[active].sum()), None, gain
+
+
+def volume_sample(X, Y, Zl, half, Wq, start, side, nx, ny, px, h, w, L, k, kz, step, rad, tile, threads, pool_b, projected, gone=()):
+    """Exact pure-NumPy reference for volcut::sample: the votes of vote_map, kept layer by layer (or all in one, if `projected`)."""
+    m, o, one, l0 = int(k.size) - 1, step // 2, step // 2, ((L - 1) // 2) % 2
+    g = m + rad
+    rows, cols, tile = (h + step - 1) // step, (w + step - 1) // step, (tile + pool_b - 1) // pool_b * pool_b
+    high, wide, tx = -(-rows // pool_b), -(-cols // pool_b), -(-cols // tile)
+    square = float(pool_b * step) * px
+    A, B = (_blur(_fill(X, Y, Zl, half, Wq, start, side, nx, ny, q, px, -g, -g, L, h + 2 * g, w + 2 * g)[0], k, kz) for q in (0, 1))
+    turn = [(math.cos(q * math.pi / 4.0), math.sin(q * math.pi / 4.0)) for q in range(4)]
+    ring = [(int(round(rad * sn)), int(round(rad * cs))) for cs, sn in turn]
+    votes: dict[int, list[int]] = {}
+    parts: dict[tuple[int, int], list[float]] = {}         # by tile and layer: the sums of contrast and of power
+    counts: dict[int, list[int]] = {}
+    top = 0.0
+    out = [[_left_out(gone, (i + 0.5) * square, (j + 0.5) * square) for j in range(wide)] for i in range(high)]
+    for number, l in enumerate(range(l0, L, 2)):
+        for i in range(rows):
+            for j in range(cols):
+                gr, gc = i * step + o, j * step + o
+                if gr >= h or gc >= w or out[i // pool_b][j // pool_b]:
+                    continue
+                y, x, t = gr + g, gc + g, (i // tile) * tx + j // tile
+                ca, cb = float(A[l, y, x]), float(B[l, y, x])
+                if ca == 0.0 and cb == 0.0:
+                    continue
+                v = votes.setdefault(((0 if projected else number // pool_b) * high + i // pool_b) * wide + j // pool_b, [0, 0, 0])
+                p, c = parts.setdefault((t, number), [0.0] * 4), counts.setdefault(t, [0, 0, 0])
+                top = max(top, ca + cb)
+                if gr >= one and gr + one < h and gc >= one and gc + one < w:
+                    ra, rb = (0.25 * (float(S[l, y, x + one]) + float(S[l, y, x - one]) + float(S[l, y + one, x]) + float(S[l, y - one, x])) for S in (A, B))
+                    p[2] += (ca - ra) * (cb - rb)
+                    p[3] += ca * cb
+                gy = gx = 0.0
+                for (cs, sn), (dy, dx) in zip(turn, ring):
+                    u = float((A[l, y + dy, x + dx] + B[l, y + dy, x + dx]) - (A[l, y - dy, x - dx] + B[l, y - dy, x - dx]))
+                    gy += u * sn
+                    gx += u * cs
+                e = math.sqrt(gy * gy + gx * gx)
+                gy, gx = (gy / e, gx / e) if e > 0.0 else (0.0, 1.0)
+                dy, dx = int(round(rad * gx)), int(round(-rad * gy))
+                if not (0 <= gr + dy < h and 0 <= gc + dx < w and 0 <= gr - dy < h and 0 <= gc - dx < w):
+                    continue
+                (ap, am), (bp, bm) = ((float(S[l, y + dy, x + dx]), float(S[l, y - dy, x - dx])) for S in (A, B))
+                ea, eb = 0.5 * (ap + am), 0.5 * (bp + bm)
+                p[0] += (ca - ea) * (cb - eb)
+                p[1] += (ca + ea) * (cb + eb)
+                va, vb = (int(c_ > p_ and c_ > m_) - int(c_ < p_ and c_ < m_) for c_, p_, m_ in ((ca, ap, am), (cb, bp, bm)))
+                which = 2 if va * vb == -1 else 0 if va == 1 and vb == 1 else 1 if va == -1 and vb == -1 else None
+                if which is not None:
+                    v[which] += 1
+                    c[which] += 1
+    lift = bulk = 0.0
+    for at in sorted(parts):
+        lift += parts[at][0]
+        bulk += parts[at][1]
+    sums = []
+    for t in sorted(counts):
+        total = [0.0] * 4
+        for at in sorted(q for q in parts if q[0] == t):
+            total = [a + b for a, b in zip(total, parts[at])]
+        sums.append([float(v) for v in counts[t]] + total)
+    key = sorted(votes)
+    layers = 1 if projected else -(-((L - l0 + 1) // 2) // pool_b)
+    return VolumeTape(layers, high, wide, key, *zip(*(votes[q] for q in key)) if key else ((), (), ()), top=top / float(PART * PART),
+                      contrast=lift / bulk if bulk > 0.0 else 0.0, tile=sorted(counts), sums=sums, tiles_x=tx)
 
 
 def _height(X, Y, Zl, half, Wq, start, side, nx, ny, which, px, h, w, L, k, kz, score, shape):
@@ -1063,15 +1246,10 @@ def trim_heap():
     return None
 
 
-def neighbors(X, Y, gene, Lx, Ly, gap, reach, px, step, first, last, k, table, most, gain, seen, threads):
-    """Exact pure-NumPy reference for crowd::neighbors: every place against its k nearest places, those with another gene counted by
-    distance; the field goes on beyond its edges as in a mirror.  Fills rows first to last of `gain`, adds to `seen`, and returns how
-    many squares were asked."""
+def _places(X, Y, gene, Lx, Ly, reach, px, step, rows, cols):
+    """Every place where a molecule lies, with the rarest gene there and its square; and the same places with their images in the
+    mirrors at the edges, by y: x, y, gene and number (-1 for an image)."""
     x, y, g = np.asarray(X, dtype=np.float64), np.asarray(Y, dtype=np.float64), np.asarray(gene, dtype=np.int64)
-    table, steps = np.asarray(table, dtype=np.int64), len(table)
-    if (y.size != x.size or g.size != x.size or gap <= 0.0 or reach <= 0.0 or px <= 0.0 or step < 1 or k < 1 or threads < 1 or steps < 1 or seen.size != steps
-            or gain.ndim != 3 or gain.shape[2] != table.shape[1] or not 0 <= first <= last <= gain.shape[0]):
-        raise ValueError("invalid neighbors support")
     order = np.lexsort((-g, x, y))
     x, y, g = x[order], y[order], g[order]
     new = np.ones(x.size, dtype=np.bool_)
@@ -1081,27 +1259,97 @@ def neighbors(X, Y, gene, Lx, Ly, gap, reach, px, step, first, last, k, table, m
     along = ((y, np.ones(y.size, dtype=np.bool_)), (-y, (y > 0.0) & (y < reach)), (2.0 * Ly - y, (y < Ly) & (y > Ly - reach)))
     spots = [(u[i & j], v[i & j], g[i & j]) for v, j in along for u, i in across]
     xs, ys, gs = (np.concatenate(v) for v in zip(*spots))
+    number = np.where(np.arange(xs.size) < x.size, np.arange(xs.size), -1)
     order = np.argsort(ys, kind="stable")
-    xs, ys, gs, own = xs[order], ys[order], gs[order], np.argsort(order)
-    rows, cols, lanes = gain.shape
     row, col = (np.minimum(((v + 0.5 * px) / px).astype(np.int64) // step, m - 1) for v, m in ((y, rows), (x, cols)))
+    return x, y, g, row, col, (xs[order], ys[order], gs[order], number[order])
+
+
+def _nearest(x, y, i, all_, reach, k, steps):
+    """Those nearer to place i than its k-th nearest place: which, and at what step of that distance.  None if that is too far away."""
+    xs, ys, _, number = all_
+    band = slice(*np.searchsorted(ys, (y - 1.001 * reach, y + 1.001 * reach)))
+    dx, dy = xs[band] - x, ys[band] - y
+    d = dx * dx + dy * dy
+    d[number[band] == i] = np.inf
+    if d.size <= k:
+        return None
+    far = np.partition(d, k - 1)[k - 1]
+    if not far > 0.0 or far > reach * reach:
+        return None
+    near = np.nonzero(d < far)[0]
+    return near + band.start, np.minimum((np.sqrt(d[near]) * (steps / math.sqrt(far))).astype(np.int64), steps - 1)
+
+
+def neighbors(X, Y, gene, Lx, Ly, gap, reach, px, step, first, last, k, table, most, gain, seen, threads):
+    """Exact pure-NumPy reference for crowd::neighbors: every place against its k nearest places, those with another gene counted by
+    distance; the field goes on beyond its edges as in a mirror.  Fills rows first to last of `gain`, adds to `seen`, and returns how
+    many squares were asked."""
+    table, steps = np.asarray(table, dtype=np.int64), len(table)
+    if (len(Y) != len(X) or len(gene) != len(X) or gap <= 0.0 or reach <= 0.0 or px <= 0.0 or step < 1 or k < 1 or threads < 1 or steps < 1 or seen.size != steps
+            or gain.ndim != 3 or gain.shape[2] != table.shape[1] or not 0 <= first <= last <= gain.shape[0]):
+        raise ValueError("invalid neighbors support")
+    rows, cols, lanes = gain.shape
+    x, y, g, row, col, all_ = _places(X, Y, gene, Lx, Ly, reach, px, step, rows, cols)
     total, asked = np.zeros((rows, cols, lanes), dtype=np.int64), np.zeros((rows, cols), dtype=np.bool_)
     for i in np.nonzero((row >= first) & (row < last))[0]:
-        band = slice(*np.searchsorted(ys, (y[i] - 1.001 * reach, y[i] + 1.001 * reach)))
-        dx, dy = xs[band] - x[i], ys[band] - y[i]
-        d = np.delete(dx * dx + dy * dy, own[i] - band.start)
-        if d.size < k:
-            continue
-        far = np.partition(d, k - 1)[k - 1]
-        if not far > 0.0 or far > reach * reach:
+        found = _nearest(x[i], y[i], i, all_, reach, k, steps)
+        if found is None:
             continue
         asked[row[i], col[i]] = True
-        d = d[(d < far) & (np.delete(gs[band], own[i] - band.start) != g[i])]
-        z = np.minimum((np.sqrt(d) * (steps / math.sqrt(far))).astype(np.int64), steps - 1)
+        z = found[1][all_[2][found[0]] != g[i]]
         seen += np.bincount(z, minlength=steps)
         total[row[i], col[i]] += table[z].sum(axis=0)
     gain[first:last] = np.clip((total[first:last] + 1024) >> 11, -32767, most)
     return int(asked.sum())
+
+
+def pairs(X, Y, gene, Lx, Ly, gap, reach, px, step, first, last, k, rows, cols, law, names, near, more, score, root, axes, told, threads):
+    """Exact pure-NumPy reference for crowd::pairs: which genes are near each other in blocks of 8 x 8 squares (adds to `near` and
+    `more`); or, given their `score`, how well every block agrees with what all others teach (fills `told`)."""
+    law, high, wide = np.asarray(law, dtype=np.int64), (rows + 7) // 8, (cols + 7) // 8
+    learn, last_ = score.size == 0, first <= last <= rows and first % 8 == 0 and (last % 8 == 0 or last == rows)
+    if (len(Y) != len(X) or len(gene) != len(X) or gap <= 0.0 or reach <= 0.0 or px <= 0.0 or step < 1 or k < 1 or threads < 1 or law.size < 1 or names < 1
+            or rows < 1 or cols < 1 or first < 0 or not last_ or (near.size != names * names or more.size != names if learn
+            else score.size != names * names or root.size != names or axes.size != 2 * names or told.size != 2 * high * wide)):
+        raise ValueError("invalid pairs support")
+    x, y, g, row, col, all_ = _places(X, Y, gene, Lx, Ly, reach, px, step, rows, cols)
+    block = np.where(g < names, row // 8 * wide + col // 8, -1)
+    home = np.where(all_[3] >= 0, block[all_[3]], -1)
+    for b in np.unique(block[(row >= first) & (row < last) & (block >= 0)]):
+        key, weight, surplus = [], [], []
+        for i in np.nonzero(block == b)[0]:
+            found = _nearest(x[i], y[i], i, all_, reach, k, law.size)
+            if found is None:
+                continue
+            other = all_[2][found[0]]
+            on = (home[found[0]] == b) & (other != g[i])
+            if on.any():
+                e = law[found[1][on]]
+                key.append(np.minimum(other[on], g[i]) * names + np.maximum(other[on], g[i]))
+                weight.append(e)
+                surplus.append(e - (2 * int(e.sum()) + e.size) // (2 * e.size))
+        if not key:
+            continue
+        key, at = np.unique(np.concatenate(key), return_inverse=True)
+        w, s = (np.rint(np.bincount(at, weights=np.concatenate(v))).astype(np.int64) for v in (weight, surplus))
+        p, q = key // names, key % names
+        if learn:
+            near.reshape(-1)[key] += w
+            for v in (p, q):
+                np.add.at(more, v, s)
+            continue
+        own = w.astype(np.float64) * root[p] * root[q]
+        both, twice = np.stack([p, q], axis=1).ravel(), np.repeat(own, 2)
+        qx = np.stack([np.bincount(both, weights=Q[np.stack([q, p], axis=1).ravel()] * twice, minlength=names) for Q in axes])
+        c = [[float(np.cumsum(a * Q)[-1]) for Q in axes] for a in qx]
+        v = own.copy()
+        for e in range(2):
+            v -= axes[e][p] * qx[e][q] + axes[e][q] * qx[e][p]
+            for f in range(2):
+                v += axes[e][p] * c[e][f] * axes[f][q]
+        v = s.astype(np.float64) * (score.reshape(names, names)[p, q] - v * root[p] * root[q])
+        told.reshape(-1, 2)[b] = float(np.cumsum(v)[-1]), float(np.cumsum(v * v)[-1])
 
 
 def regions(gain, first, strengths, power, prior, change, shift, weight, noise, threads):

@@ -113,6 +113,32 @@ def test_neighbors_equals_its_reference(case):
     assert asked == told and np.array_equal(gain[0], gain[1]) and np.array_equal(seen[0], seen[1])
 
 
+@pytest.mark.parametrize("case", range(16))
+def test_pairs_equals_its_reference(case):
+    rng = np.random.default_rng(case)
+    n, k, step, G = int(rng.integers(20, 1500)), int(rng.integers(1, 60)), 4, int(rng.integers(6, 30))
+    x, y = (rng.uniform(0.0, rng.uniform(5.0, 60.0), n).astype(np.float32) for _ in range(2))
+    if case % 3 == 0:
+        x, y = np.floor(x), np.floor(y)
+    x, y, gene = x - x.min(), y - y.min(), np.minimum(rng.geometric(0.1, n), G).astype(np.int32) - 1
+    wide, high = float(x.max()), float(y.max())
+    gap = math.sqrt(max(wide * high, 1.0) / n) * float(rng.choice([0.5, 1.0]))
+    px, reach, names = gap / 2.0, 16.0 * gap, G - case % 2 * 2
+    rows, cols = (-(-(int((v + px) / px) + 1) // step) for v in (high, wide))
+    law = np.rint(1024.0 * np.exp(-9.0 * (np.arange(64) / 64.0) ** 2)).astype(np.int32)
+    root, axes, score, none, no = rng.random(names), rng.normal(size=(2, names)), rng.normal(size=(names, names)), np.empty(0), np.empty(0, dtype=np.int64)
+    near, more, told = np.zeros((2, names, names), dtype=np.int64), np.zeros((2, names), dtype=np.int64), np.zeros((2, (rows + 7) // 8, (cols + 7) // 8, 2))
+    reference.pairs(x, y, gene, wide, high, gap, reach, px, step, 0, rows, k, rows, cols, law, names, near[0], more[0], none, none, none, none, 1)
+    reference.pairs(x, y, gene, wide, high, gap, reach, px, step, 0, rows, k, rows, cols, law, names, no, no, score, root, axes, told[0], 1)
+    cuts, any_ = np.unique(np.r_[0, 8 * rng.integers(0, rows // 8 + 1, 2), rows]), rng.permutation(n)
+    for first, last in zip(cuts[:-1], cuts[1:]):          # in strips, each with the molecules in reach, in any order
+        at = any_[(y[any_] > first * step * px - px - reach) & (y[any_] < last * step * px + reach)]
+        rest = x[at], y[at], gene[at], wide, high, gap, reach, px, step, first, last, k, rows, cols, law, names
+        _core.pairs(*rest, near[1], more[1], none, none, none, none, 1 + case % 5)
+        _core.pairs(*rest, no, no, score, root, axes, told[1], 1 + case % 5)
+    assert near[0].any() and np.array_equal(near[0], near[1]) and np.array_equal(more[0], more[1]) and np.array_equal(told[0], told[1])
+
+
 def _laws(rng, labels, ways):
     prior = rng.random(labels) + 0.01
     return np.exp(np.arange(1 << 15) / -1024.0), prior / prior.sum(), 2.0 ** -rng.integers(1, 9, ways).astype(np.float64)

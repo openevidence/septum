@@ -6,9 +6,11 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        extras: ["dev", "io,dev"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -16,7 +18,28 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install --upgrade pip
-      - run: SEPTUM_REQUIRE_EXT=1 python -m pip install -e ".[dev]"
+      - run: python -m pip install -e ".[${{ matrix.extras }}]"
       - run: pytest
-      - run: python -W error -m build --sdist
+  wheel:
+    # What people install: a wheel built from the source distribution, in an environment with nothing else.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.10", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install --upgrade pip build twine
+      - run: python -W error -m build
       - run: twine check --strict dist/*
+      - run: |
+          python -m venv bare
+          bare/bin/python -m pip install dist/*.whl
+          cp tests/wheel_smoke.py benchmarks/reproduce_public.py "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/bare/bin/python" wheel_smoke.py
+          "$GITHUB_WORKSPACE/bare/bin/python" reproduce_public.py --quick --strict-stress

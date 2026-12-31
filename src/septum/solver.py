@@ -58,6 +58,7 @@ AROUND = 6         # cells that lie side by side in a plane have six neighbors o
 GRAIN = 4096       # steps in which RNA is suspected to be foreign, so that sums do not depend on the order of the molecules
 KIN = 200          # a molecule is held against as many neighbors as lie within eight spacings on the average,
 STEPS = 1024       # by distance in so many steps
+NAMES = 4096       # which genes go together is learned of so many, the most frequent ones; the table for them takes 128 MB
 CROWDS = tuple(2.0 ** -q for q in range(4, -1, -1))  # how much denser than its surroundings the middle of a cell may be
 
 
@@ -1229,12 +1230,25 @@ def _scale(f: _Field):
         f.depth = _depth(f, s_2d, scan[0])
         if f.depth > 0.0:
             d, ruler_3d, body_3d, scan_3d = _scan(f, True)
+            if s_2d <= 0.0 and f.nuc is None and d > 0.0:
+                # A depth is a number of layers, each as thick as cells are wide.  No width was known, so it was measured at the one that
+                # shows most layers, which need not be that of the cells: now that they have been seen, it is measured at theirs.
+                again = _depth_at(f, d)[0]
+                if again > 0.0:
+                    f.depth = again
+                    d, ruler_3d, body_3d, scan_3d = _scan(f, True)
             L_3d = _layers(f, d) if d > 0.0 else 1
             if d > 0.0 and L_3d > 1:
                 if not body_3d:
                     body_3d = _body_ok(d, scan_3d, L_3d)
+                if body_3d and f.nuc is None and s_2d > 0.0:
+                    # Cells show in the plane and in the layers: what tells of them more surely counts.  Loose molecules above a bent
+                    # sheet are another body, too, but cut into layers it tells less of cells than seen from above.
+                    body_3d = max(e * _layers(f, float(w)) for w, e in zip(*scan_3d)) > max(scan[1])
                 if body_3d:
                     s_2d, ruler, scan, L = d, ruler_3d, scan_3d, L_3d
+                elif f.nuc is None and s_2d > 0.0:
+                    f.depth = 0.0
     return s_2d, ruler, L, scan
 
 
@@ -1474,32 +1488,89 @@ def _crowd_laws() -> tuple[np.ndarray, list[np.ndarray]]:
     return np.stack(bets, axis=1).astype(np.int32), crowds
 
 
+def _strips(f, rows: int, cols: int, tall: int = 1):
+    """The molecules, some whole rows of `tall` squares at a time, each with all that lie in reach of a crowd, and where they are."""
+    px, step, reach = f.gap / float(COARSE), GRID * COARSE, 16.0 * f.gap
+    at = done = 0
+    held: tuple[np.ndarray, ...] = ()
+    for x, y, _, gene, _, _ in f.blocks():
+        at += x.size
+        held = tuple(np.concatenate(v) for v in zip(held, (x, y, gene))) if held else (x, y, gene)
+        # The molecules come in rows of bins: all below the row of the last one are there.
+        ready = rows if at == f.n else int((int(float(y[-1]) / f.side) * f.side - reach) / (step * px)) // tall * tall
+        if ready > done:
+            yield (*held, f.Lx, f.Ly, f.gap, reach, px, step, done, ready, KIN)
+            done = ready
+            still = held[1] >= done * step * px - reach - px
+            held = tuple(v[still] for v in held)
+
+
+def _kinship(f, rows: int, cols: int, genes: int) -> float:
+    """Do genes go together in the crowds?  The evidence in nats that they do.
+
+    A cell holds genes that go with each other.  A molecule that is read several times under other names, or any other clump that
+    has nothing to do with cells, holds names that were dealt at random.  So which genes are near each other in one part of the
+    field has to come true in the others.  The field is cut into blocks of 8 x 8 squares, and every block is tried with what all
+    others teach.  How often genes are near each other is measured against how often they are near any (as in an analysis of
+    correspondence); genes that crowd with all others alike, as false names would, teach nothing.  Where names are dealt at random,
+    what a pair of genes says in a block is as likely to be for as against, so its square tells the error."""
+    genes, none, no = min(genes, NAMES), np.empty(0), np.empty(0, dtype=np.int64)
+    # As wide as the widest crowd that is asked for.
+    law = np.rint(1024.0 * np.exp(-((np.arange(STEPS) + 0.5) / STEPS) ** 2 * KIN / 8.0)).astype(np.int32)
+    near, more = np.zeros((genes, genes), dtype=np.int64), np.zeros(genes, dtype=np.int64)
+    for held in _strips(f, rows, cols, 8):
+        f.K.pairs(*held, rows, cols, law, genes, near, more, none, none, none, none, f.threads)
+    any_ = (near.sum(axis=0) + near.sum(axis=1)).astype(np.float64)
+    root = np.where(any_ > 0.0, 1.0 / np.sqrt(np.maximum(any_, 1.0)), 0.0)
+    first, second = np.sqrt(any_), more * root
+    first /= max(math.sqrt(float((first * first).sum())), 1e-300)
+    second -= first * float((first * second).sum())
+    second /= max(math.sqrt(float((second * second).sum())), 1e-300)
+    axes = np.stack([first, second])
+    score = near.view(np.float64)                         # in the same place, row by row: the table is large
+    down, along = np.zeros((2, genes)), np.zeros((2, genes))
+    for i in range(genes):
+        score[i] = near[i] * root * root[i]
+        for e, q in enumerate(axes):
+            down[e] += q[i] * score[i]
+            along[e, i] = (score[i] * q).sum()
+    del near
+    lean = down + along
+    core = [[float((a * q).sum()) for q in axes] for a in lean]
+    for i in range(genes):                                # what is left of it beside the two axes
+        for e in range(2):
+            score[i] -= axes[e][i] * lean[e] + axes[e] * lean[e][i]
+            for g in range(2):
+                score[i] += axes[e][i] * core[e][g] * axes[g]
+        score[i] *= root[i] * root
+    told = f.scratch(((rows + 7) // 8, (cols + 7) // 8, 2), np.float64)
+    for held in _strips(f, rows, cols, 8):
+        f.K.pairs(*held, rows, cols, law, genes, no, no, score, root, axes, told, f.threads)
+    del score, held
+    f.K.trim_heap()
+    right, error = (math.fsum(told[:, :, i].ravel()) for i in range(2))
+    # Two blocks teach each other the same, so the variance is twice the sum of the squares.
+    return right * right / (4.0 * error) if right > 0.0 and error > 0.0 else 0.0
+
+
 def _crowd(f) -> tuple[float, np.ndarray, dict[str, Any]] | None:
     """Cells where the density is silent: molecules of different genes lie closer together there than those farther away foretell.
 
     Every molecule bets on its neighbors, and squares of two spacings add up the gains.  All divisions of the field into tissue and
     noise that a tree of squares allows are weighed against no tissue at all.  The strict law tells whether there is any, once in as
     many fields of noise as there are squares; the sharp law tells where.  Crowds narrower than a disc that holds one molecule are
-    no cells, but molecules that were read more than once, or clumps of stray RNA.  Returns the width of the cells, the tissue, and
-    what there is to tell."""
+    no cells, but molecules that were read more than once, or clumps of stray RNA.  Wider ones are cells if their genes go together
+    as surely as they crowd: clumps of random names do not.  Returns the width of the cells, the tissue, and what there is to tell."""
     px, step = f.gap / float(COARSE), GRID * COARSE
     rows, cols = (-(-m // step) for m in _lattice_shape(f, px))
     if f.n <= KIN or rows * cols > 64 * f.n:
         return None
-    (bets, crowds), reach = _crowd_laws(), 16.0 * f.gap
+    bets, crowds = _crowd_laws()
     gain, seen = f.scratch((rows, cols, bets.shape[1]), np.int16), np.zeros(STEPS, dtype=np.int64)
-    asked = at = done = 0
-    held: tuple[np.ndarray, ...] = ()
-    for x, y, _, gene, _, _ in f.blocks():
-        at += x.size
-        held = tuple(np.concatenate(v) for v in zip(held, (x, y, gene))) if held else (x, y, gene)
-        # The molecules come in rows of bins: all below the row of the last one are there.
-        ready = rows if at == f.n else int((int(float(y[-1]) / f.side) * f.side - reach) / (step * px))
-        if ready > done:
-            asked += f.K.neighbors(*held, f.Lx, f.Ly, f.gap, reach, px, step, done, ready, KIN, bets, int(1024 * math.log(2.0)), gain, seen, f.threads)
-            done = ready
-            still = held[1] >= done * step * px - reach - px
-            held = tuple(v[still] for v in held)
+    asked = genes = 0
+    for held in _strips(f, rows, cols):
+        asked += f.K.neighbors(*held, bets, int(1024 * math.log(2.0)), gain, seen, f.threads)
+        genes = max(genes, int(held[2].max()) + 1)
     told = [0.5 * max(float((v * seen).sum()) for v in crowd) for crowd in crowds]
     if max(told[4:]) <= max(0.0, *told[:4]):
         return None
@@ -1523,6 +1594,9 @@ def _crowd(f) -> tuple[float, np.ndarray, dict[str, Any]] | None:
     strict, need = evidence(0)[0], math.log(max(asked, 2))
     if strict < need:
         return None
+    kinship = _kinship(f, rows, cols, genes)
+    if kinship < need:
+        return None
     part, noise = evidence(1)[1], f.scratch((rows, cols), np.float64)
     trees(1, part / part.sum(), noise)
     tissue = np.asarray(noise < 0.5)
@@ -1533,7 +1607,7 @@ def _crowd(f) -> tuple[float, np.ndarray, dict[str, Any]] | None:
     if not tissue.any() or not power.any():
         return None
     width = _crest(ladder, power, int(np.argmax(power)))
-    return width, tissue, dict(votes=0, rate=0.5, need=need, log_e=strict - need, rate_tissue=0.5, crowd=strict)
+    return width, tissue, dict(votes=0, rate=0.5, need=need, log_e=strict - need, rate_tissue=0.5, crowd=strict, kinship=kinship)
 
 
 ############################################################

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "septum"
-version = "0.28.0"
+version = "0.28.1"
 description = "Zero-tuning spatial transcript-to-cell segmentation for 2D and 3D subcellular spatial transcriptomics"
 readme = "README.md"
 license = "Apache-2.0"
@@ -46,6 +46,7 @@ io = [
     "pandas>=2.0",
     "pyarrow>=14.0",
     "shapely>=2.0",
+    "zarr>=2.16",
 ]
 polygons = [
     "shapely>=2.0",
@@ -55,6 +56,7 @@ all = [
     "pandas>=2.0",
     "pyarrow>=14.0",
     "shapely>=2.0",
+    "zarr>=2.16",
 ]
 dev = [
     "pytest>=7.4",
@@ -74,8 +76,20 @@ Changelog = "https://github.com/openevidence/septum/blob/main/CHANGELOG.md"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.setuptools.package-data]
-septum = ["*.hpp"]
+[tool.setuptools]
+include-package-data = false      # the C++ sources are in the source distribution only
+
+[tool.cibuildwheel]
+build = "cp310-* cp311-* cp312-* cp313-*"
+skip = "*-musllinux_*"
+build-frontend = "build"
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+test-command = "python {project}/tests/wheel_smoke.py"
+
+[tool.cibuildwheel.macos]
+archs = ["x86_64", "arm64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

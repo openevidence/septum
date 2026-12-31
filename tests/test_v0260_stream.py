@@ -107,6 +107,7 @@ assert "scipy" not in sys.modules
 
 def test_stream_pbx_provenance_and_cli(tmp_path, monkeypatch):
     """Verify chunked .pbx streaming parity, exact Merkle provenance match, and CLI --stream."""
+    import csv
     import json
     from septum.cli import main as cli_main
     from test_pbx_ingest import _make_clustered_spatial_pbx
@@ -157,11 +158,12 @@ def test_stream_pbx_provenance_and_cli(tmp_path, monkeypatch):
     assert rc_csv == 0
     s_csv = json.loads((cli_csv / "summary.json").read_text())
     assert s_csv["assignments_file"] == "assignments.csv"
-    csv_lines = (cli_csv / "assignments.csv").read_text(encoding="utf-8").splitlines()
-    assert csv_lines[0] == "row_index,cell_id,posterior"
-    assert len(csv_lines) == ref.n_transcripts + 1
-    got_cid = np.array([int(r.split(",")[1]) for r in csv_lines[1:]], dtype=np.int64)
-    got_post = np.array([float(r.split(",")[2]) for r in csv_lines[1:]], dtype=np.float64)
+    with (cli_csv / "assignments.csv").open(encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert list(rows[0]) == ["row_index", "x", "y", "gene", "cell_id", "posterior", "is_noise"]      # as in memory (0.28.1)
+    assert len(rows) == ref.n_transcripts
+    got_cid = np.array([int(r["cell_id"]) for r in rows], dtype=np.int64)
+    got_post = np.array([float(r["posterior"]) for r in rows], dtype=np.float64)
     assert np.array_equal(got_cid, ref.cell_id)
     assert np.allclose(got_post, ref.posterior, atol=1e-12, rtol=0.0)
 

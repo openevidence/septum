@@ -1,6 +1,7 @@
 """Segmentation result container with AnnData, GeoJSON, Xenium Ranger, and SpatialData export helpers."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
@@ -592,20 +593,24 @@ class SegmentationResult:
         *,
         n_threads: int = 0,
     ) -> Path:
-        """Atomically write single-Polygon RFC-7946 cell boundary GeoJSON for every segmented cell."""
+        """Atomically write single-Polygon RFC-7946 cell boundary GeoJSON for every segmented cell (packed if the name ends in ``.gz``)."""
         out = Path(path)
         _refuse_symlink(out)
+
+        def pack(raw: bytes) -> bytes:
+            return gzip.compress(raw, mtime=0) if out.suffix.lower() == ".gz" else raw
+
         fc = self.polygons
         if fc is None:
             if x is None or y is None:
                 raise ValueError("Pass x and y or set compute_polygons=True when calling segment()")
             try:
                 raw_bytes = _cell_geojson_bytes_fast(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64), self.cell_id, n_threads=n_threads)
-                _atomic_write_bytes(out, raw_bytes)
+                _atomic_write_bytes(out, pack(raw_bytes))
                 return out
             except Exception:
                 fc = _cell_polygons_geojson(np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64), self.cell_id, n_threads=n_threads)
-        _atomic_write_bytes(out, (json.dumps(fc, allow_nan=False) + "\n").encode("utf-8"))
+        _atomic_write_bytes(out, pack((json.dumps(fc, allow_nan=False) + "\n").encode("utf-8")))
         return out
 
     def save_anndata(
@@ -707,16 +712,43 @@ class SegmentationResult:
         prior_cell_id: np.ndarray | None = None,
         n_threads: int = 0,
     ) -> Path:
-        """Export a standards-compliant SpatialData OME-Zarr directory (uniform Zarr v3 on zarr>=3, uniform Zarr v2 otherwise)."""
+        """Export a standards-compliant SpatialData OME-Zarr directory (uniform Zarr v3 on zarr>=3, uniform Zarr v2 otherwise).
+
+        The directory is written beside ``out_dir`` and takes its place when it is whole; if anything fails, what was there stays."""
         import shutil
+
+        final = Path(out_dir)
+        _refuse_symlink(final)
+        if final.exists() and not final.is_dir():
+            raise ValueError(f"{final} is a file; save_spatialdata() writes a directory")
+        for name in ("zarr", "anndata", "pyarrow"):
+            try:
+                __import__(name)
+            except ImportError as exc:
+                raise ImportError(f'save_spatialdata() needs the package {name}. Run: pip install "septum[io]"', name=name) from exc
+        final.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=f".{final.name}.", suffix=".tmp", dir=str(final.parent)))
+        try:
+            new, old = stage / "new", stage / "old"
+            new.mkdir()
+            self._write_spatialdata(new, x, y, gene_id, z, gene_names, weights, prior_cell_id, n_threads)
+            if final.exists():
+                os.replace(final, old)
+            try:
+                os.replace(new, final)
+            except OSError:
+                if old.exists():
+                    os.replace(old, final)
+                raise
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+        return final
+
+    def _write_spatialdata(self, dst: Path, x, y, gene_id, z, gene_names, weights, prior_cell_id, n_threads: int) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
+        import zarr
 
-        dst = Path(out_dir)
-        _refuse_symlink(dst)
-        if dst.exists():
-            shutil.rmtree(dst)
-        dst.mkdir(parents=True, exist_ok=True)
         xv = np.asarray(x, dtype=np.float64)
         yv = np.asarray(y, dtype=np.float64)
         zv = None if z is None else np.asarray(z, dtype=np.float64)
@@ -727,12 +759,7 @@ class SegmentationResult:
         )
 
         # Match the installed zarr major format so root, shapes, points, and tables/table NEVER mix v2 and v3!
-        use_zarr_v3 = False
-        try:
-            import zarr as _zarr
-            use_zarr_v3 = int(str(getattr(_zarr, "__version__", "2")).split(".")[0]) >= 3
-        except Exception:
-            use_zarr_v3 = False
+        use_zarr_v3 = int(str(zarr.__version__).split(".")[0]) >= 3
 
         def _write_group(gdir: Path, attrs: dict[str, Any]) -> None:
             gdir.mkdir(parents=True, exist_ok=True)
@@ -873,38 +900,29 @@ class SegmentationResult:
         # 3. Tables (AnnData Zarr matching exact root Zarr format + ngff:regions_table attrs)
         tbl_root = dst / "tables"
         _write_group(tbl_root, {})
-        try:
-            adata = self.to_anndata(
-                x=xv, y=yv, gene_id=gid, z=zv, gene_names=gnames, weights=weights,
-                prior_cell_id=prior_cell_id, n_threads=n_threads,
-            )
-            if not has_shapes:
-                adata.uns.pop("spatialdata_attrs", None)
-            tbl_dir = tbl_root / "table"
-            try:
-                adata.write_zarr(tbl_dir)
-                reg_attrs: dict[str, Any] = {
-                    "spatialdata-encoding-type": "ngff:regions_table",
-                    "version": "0.2" if use_zarr_v3 else "0.1",
-                }
-                if has_shapes:
-                    reg_attrs.update({
-                        "region": "cell_boundaries",
-                        "region_key": "region",
-                        "instance_key": "cell_id",
-                    })
-                if use_zarr_v3 and (tbl_dir / "zarr.json").is_file():
-                    zj = json.loads((tbl_dir / "zarr.json").read_text(encoding="utf-8"))
-                    zj.setdefault("attributes", {}).update(reg_attrs)
-                    _atomic_write_bytes(tbl_dir / "zarr.json", (json.dumps(zj, indent=2) + "\n").encode("utf-8"))
-                elif (not use_zarr_v3) and (tbl_dir / ".zattrs").is_file():
-                    za = json.loads((tbl_dir / ".zattrs").read_text(encoding="utf-8"))
-                    za.update(reg_attrs)
-                    _atomic_write_bytes(tbl_dir / ".zattrs", (json.dumps(za, indent=2) + "\n").encode("utf-8"))
-            except Exception:
-                if tbl_dir.exists():
-                    shutil.rmtree(tbl_dir, ignore_errors=True)
-                adata.write_h5ad(tbl_root / "table.h5ad")
-        except ImportError:
-            pass
-        return dst
+        adata = self.to_anndata(
+            x=xv, y=yv, gene_id=gid, z=zv, gene_names=gnames, weights=weights,
+            prior_cell_id=prior_cell_id, n_threads=n_threads,
+        )
+        if not has_shapes:
+            adata.uns.pop("spatialdata_attrs", None)
+        tbl_dir = tbl_root / "table"
+        adata.write_zarr(tbl_dir)
+        reg_attrs: dict[str, Any] = {
+            "spatialdata-encoding-type": "ngff:regions_table",
+            "version": "0.2" if use_zarr_v3 else "0.1",
+        }
+        if has_shapes:
+            reg_attrs.update({
+                "region": "cell_boundaries",
+                "region_key": "region",
+                "instance_key": "cell_id",
+            })
+        if use_zarr_v3 and (tbl_dir / "zarr.json").is_file():
+            zj = json.loads((tbl_dir / "zarr.json").read_text(encoding="utf-8"))
+            zj.setdefault("attributes", {}).update(reg_attrs)
+            _atomic_write_bytes(tbl_dir / "zarr.json", (json.dumps(zj, indent=2) + "\n").encode("utf-8"))
+        elif (not use_zarr_v3) and (tbl_dir / ".zattrs").is_file():
+            za = json.loads((tbl_dir / ".zattrs").read_text(encoding="utf-8"))
+            za.update(reg_attrs)
+            _atomic_write_bytes(tbl_dir / ".zattrs", (json.dumps(za, indent=2) + "\n").encode("utf-8"))

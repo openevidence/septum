@@ -591,6 +591,19 @@ def _parse_overlaps_mask(raw: np.ndarray) -> np.ndarray:
     return ov
 
 
+def _renumber(path: Path, dtype, number: np.ndarray) -> None:
+    """Replaces every number in a column on disk by what `number` holds for it."""
+    with path.open("r+b") as f:
+        while True:
+            at = f.tell()
+            v = np.fromfile(f, dtype=dtype, count=1 << 21)
+            if not v.size:
+                return
+            f.seek(at)
+            number[v].astype(dtype).tofile(f)
+            f.seek(at + v.nbytes)
+
+
 def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
                            prior_col: str | None = None,
                            use_prior: bool = True,
@@ -604,7 +617,8 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
                            pixel_size_um: float | None = None,
                            z_step_um: float | None = None) -> tuple[tuple[Column | None, ...], list[str] | None]:
     """Stream .parquet, .pbx, .npz, or .csv into dense native binary Column files with active-gene compaction."""
-    from .io import _UNASSIGNED_STRS, is_control_gene, load_transcripts
+    from .io import _UNASSIGNED_STRS, _check_scales, _no_pbx_columns, is_control_gene, load_transcripts
+    _check_scales(min_qv, pixel_size_um, z_step_um)
     unassigned_set = set(_UNASSIGNED_STRS)
     p_str = str(input_path)
     p = Path(p_str)
@@ -801,6 +815,12 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
             for fh in (fx, fy, fz, fg, fp, fw, fri):
                 if fh is not None:
                     fh.close()
+        if prior_map:
+            # Cells named by text are numbered in the order of their names, as in memory.
+            number = np.zeros(len(prior_map) + 1, dtype=np.int64)
+            for i, name in enumerate(sorted(prior_map), 1):
+                number[prior_map[name]] = i
+            _renumber(stage_dir / "p.i64", np.int64, number)
         (stage_dir / "filter_stats.json").write_text(
             json.dumps({"n_dropped_qv": n_dropped_qv, "n_dropped_controls": n_dropped_controls}),
             encoding="utf-8",
@@ -842,6 +862,8 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
             )
     elif __import__("septum._pbx", fromlist=["is_pbx_source"]).is_pbx_source(p_str):
         from ._pbx import iter_pbx_chunks
+        _no_pbx_columns(x_col, y_col, z_col, gene_col, weight_col)
+        unit_xy, unit_z = (1.0 if v is None else float(v) for v in (pixel_size_um, z_step_um))
         meta, chunks = iter_pbx_chunks(p_str, prior_col=(prior_col if use_prior else None))
         fx = (stage_dir / "x.f64").open("wb")
         fy = (stage_dir / "y.f64").open("wb")
@@ -849,11 +871,21 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
         fg_raw = (stage_dir / "g_raw.i32").open("wb")
         fp = (stage_dir / "p.i64").open("wb") if meta["has_prior"] else None
         fw = (stage_dir / "w.f64").open("wb")
+        fri = (stage_dir / "source_row_index.i64").open("wb")
         used = np.zeros(max(int(meta["n_genes"]), 1), dtype=bool)
+        control = np.array([filter_controls and is_control_gene(g) for g in meta["gene_names"]], dtype=np.bool_)
+        n_rows = n_dropped_controls = 0
         try:
             for xc, yc, zc, gc, pc, wc in chunks:
-                xc.tofile(fx); yc.tofile(fy)
-                if fz is not None and zc is not None: zc.tofile(fz)
+                rows = np.arange(n_rows, n_rows + gc.size, dtype=np.int64)
+                n_rows += gc.size
+                if control.any() and gc.size:
+                    keep = ~control[gc]
+                    n_dropped_controls += int(keep.size - keep.sum())
+                    xc, yc, zc, gc, pc, wc, rows = (None if v is None else np.ascontiguousarray(v[keep]) for v in (xc, yc, zc, gc, pc, wc, rows))
+                rows.tofile(fri)
+                (xc * unit_xy).tofile(fx); (yc * unit_xy).tofile(fy)
+                if fz is not None and zc is not None: (zc * unit_z).tofile(fz)
                 gc.tofile(fg_raw)
                 if gc.size:
                     mx = int(gc.max())
@@ -863,8 +895,9 @@ def _stage_file_to_columns(input_path: str | os.PathLike, stage_dir: Path,
                 if fp is not None and pc is not None: pc.tofile(fp)
                 wc.tofile(fw)
         finally:
-            for fh in (fx, fy, fz, fg_raw, fp, fw):
+            for fh in (fx, fy, fz, fg_raw, fp, fw, fri):
                 if fh is not None: fh.close()
+        (stage_dir / "filter_stats.json").write_text(json.dumps({"n_dropped_qv": 0, "n_dropped_controls": n_dropped_controls}), encoding="utf-8")
         active_ids = np.flatnonzero(used)
         remap = np.full(used.size, -1, dtype=np.int32)
         remap[active_ids] = np.arange(active_ids.size, dtype=np.int32)
@@ -1030,12 +1063,23 @@ def segment_stream(
                             fstats = json.loads(fs_src.read_text(encoding="utf-8"))
                             info["n_dropped_qv"] = int(fstats.get("n_dropped_qv", 0))
                             info["n_dropped_controls"] = int(fstats.get("n_dropped_controls", 0))
+                        # What was read stays beside the result, so that a table of it can be written without reading the file again.
+                        kept = {"x": cols[0], "y": cols[1], "gene_id": cols[2], "z": cols[3]}
+                        for name, col in kept.items():
+                            if col is not None:
+                                _shutil.move(str(col.path), str(out_stage / name))
+                                kept[name] = Column(target / name, col.dtype)
+                                info[name + "_file"] = str(target / name)
+                        cols = (kept["x"], kept["y"], kept["gene_id"], kept["z"], *cols[4:])
+                        for note in in_dir.glob("g_orig.sha256"):
+                            _shutil.move(str(note), str(out_stage / note.name))
                     kernels.trim_heap()
                     _sync(out_stage)
                     out_stage.rename(target)
                     published = True
                     _sync(destination)
                     info["provenance"] = _streaming_provenance(cols, target, info, threads=n_threads)
+                    (target / "g_orig.sha256").unlink(missing_ok=True)
                 except Exception:
                     import shutil
                     shutil.rmtree(out_stage, ignore_errors=True)
