@@ -12,9 +12,11 @@ from septum import _core, reference
 from septum import solver as S
 
 
-def stained(seed: int, per: int, side: int = 16, genes: int = 60):
+def stained(seed: int, per: int, side: int = 16, genes: int = 60, kinds: int = 1):
     """Cells twelve apart that hold `per` molecules on the average.  In the nucleus in the middle its genes are met four times as
-    often as beside it.  Returns x, y, gene, cell and nucleus."""
+    often as beside it.  With several `kinds` of cells, half of the RNA that is not nuclear is of genes that one kind alone has:
+    where cells hold so few molecules that the votes are silent, this is what tells them from random clumps (since 0.28.1).
+    Returns x, y, gene, cell and nucleus."""
     rng = np.random.default_rng(seed)
     row, col = np.divmod(np.arange(side * side), side)
     mx, my = 12.0 * col + rng.normal(0.0, 1.5, row.size), 12.0 * row + rng.normal(0.0, 1.5, row.size)
@@ -22,6 +24,10 @@ def stained(seed: int, per: int, side: int = 16, genes: int = 60):
     turn, far = rng.uniform(0.0, 2.0 * np.pi, cell.size), 6.0 * np.sqrt(rng.random(cell.size))
     nuclear = rng.random(cell.size) < np.where(far < 3.0, 0.6, 0.15)
     gene = np.where(nuclear, rng.integers(0, genes // 3, cell.size), rng.integers(genes // 3, genes, cell.size))
+    if kinds > 1:
+        kind, own = rng.integers(0, kinds, row.size), (genes - genes // 3) // 2 // kinds
+        mark = ~nuclear & (rng.random(cell.size) < 0.5)
+        gene = np.where(mark, genes // 3 + kind[cell] * own + rng.integers(0, own, cell.size), gene)
     return mx[cell] + far * np.cos(turn), my[cell] + far * np.sin(turn), gene, cell + 1, np.where(far < 3.0, cell + 1, 0)
 
 
@@ -37,9 +43,9 @@ def agreement(called: np.ndarray, true: np.ndarray) -> float:
     return 2.0 * right / ((called > 0).sum() + (true > 0).sum())
 
 
-def noise_beside(seed: int, per: int):
+def noise_beside(seed: int, per: int, kinds: int = 1):
     """The same tissue, but on the right even noise with the same genes."""
-    x, y, gene, cell, nucleus = stained(seed, per)
+    x, y, gene, cell, nucleus = stained(seed, per, kinds=kinds)
     rng, right = np.random.default_rng(100 + seed), x > np.median(x)
     x[right], y[right] = rng.uniform(np.median(x), x.max(), right.sum()), rng.uniform(y.min(), y.max(), right.sum())
     gene[right] = rng.permutation(gene[right])
@@ -48,8 +54,8 @@ def noise_beside(seed: int, per: int):
 
 @pytest.mark.parametrize("per", [40, 12, 5])
 def test_one_side_without_nuclei(per):
-    """Down to five molecules in a cell, the cells beside the stain are found, too."""
-    x, y, gene, cell, nucleus = stained(0, per)
+    """Down to five molecules in a cell, the cells beside the stain are found, too, if there are several kinds and enough of them."""
+    x, y, gene, cell, nucleus = stained(0, per, side=32 if per == 5 else 16, kinds=4)
     right, middle = x > np.median(x), x > np.median(x) + 12.0
     r = septum.segment(x, y, gene, prior_cell_id=np.where(right, 0, nucleus), n_threads=4)
     assert agreement(np.where(middle, r.cell_id, 0), np.where(middle, cell, 0)) > 0.55
@@ -61,7 +67,7 @@ def test_one_side_without_nuclei(per):
 @pytest.mark.parametrize("per", [40, 12, 5])
 def test_noise_without_nuclei_holds_no_cells(per, monkeypatch):
     called = lambda r, right: np.unique(r.cell_id[right & (r.cell_id > 0)]).size
-    x, y, gene, nucleus, right = noise_beside(0, per)
+    x, y, gene, nucleus, right = noise_beside(0, per, kinds=4)
     far = right & (x > np.median(x) + 12.0)
     assert called(septum.segment(x, y, gene, prior_cell_id=nucleus, n_threads=4), far) <= 2
     if per == 12:                                  # it is the votes there that say so
@@ -88,7 +94,7 @@ def test_tissue_and_noise_without_nuclei():
 def test_one_nucleus_in_ten(per, least):
     got = []
     for seed in range(3):
-        x, y, gene, cell, nucleus = stained(seed, per)
+        x, y, gene, cell, nucleus = stained(seed, per, kinds=4)
         r = septum.segment(x, y, gene, prior_cell_id=np.where(nucleus % 10 == 1, nucleus, 0), n_threads=4)
         got.append(agreement(r.cell_id, cell))
         assert "without_nuclei" not in r.diagnostics
@@ -98,7 +104,7 @@ def test_one_nucleus_in_ten(per, least):
 def test_half_of_the_nuclei():
     """The count of the cells without a given nucleus is about right, and so are the cells."""
     for per in (40, 8):
-        x, y, gene, cell, nucleus = stained(1, per)
+        x, y, gene, cell, nucleus = stained(1, per, kinds=4)
         some = np.random.default_rng(0).permutation(np.arange(1, 257))[:128]
         r = septum.segment(x, y, gene, prior_cell_id=np.where(np.isin(nucleus, some), nucleus, 0), n_threads=4)
         assert 0.3 < r.diagnostics["nuclei_given"] < 0.6
@@ -122,7 +128,7 @@ def test_how_far_flat_cells_go():
 
 def test_nuclei_of_single_molecules():
     """Nuclei that hold one molecule each tell no width.  The RNA does, if it shows any cells."""
-    x, y, gene, cell, nucleus = stained(0, 8)
+    x, y, gene, cell, nucleus = stained(0, 8, kinds=4)
     single = np.zeros_like(nucleus)
     first = np.unique(nucleus, return_index=True)[1]
     single[first] = nucleus[first]
@@ -162,7 +168,7 @@ def test_unit_order_and_kernels_do_not_matter():
 @pytest.mark.skipif(not sys.platform.startswith(("linux", "darwin")), reason="POSIX pread/pwrite required")
 @pytest.mark.parametrize("case", ["left", "left, deep", "tenth", "noise", "weights"])
 def test_disk_says_the_same(tmp_path, case):
-    x, y, gene, _, nucleus = stained(4, 12)
+    x, y, gene, _, nucleus = stained(4, 12, kinds=4)
     if case == "noise":
         x, y, gene, nucleus, _ = noise_beside(4, 12)
     elif case == "tenth":

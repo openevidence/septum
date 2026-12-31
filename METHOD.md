@@ -253,6 +253,37 @@ $$\tfrac12\sum_{j\,:\,\text{another gene}}\ln\bigl(1+v\,h(u_j)\bigr).$$
 - **Fixed numbers.** Bumps of 0.7 to 1.4 spacings give nearly the same evidence. Weaker strengths, down to $1/64$, find one set more in 150. The bar for a square may lie at 0.5 or 0.7. `C3_CONSTANT_AUDIT.md` has every new number halved and doubled.
 - **What remains.** (1) Cells with two or three molecules are not found. (2) Noise beside thin tissue is often taken along: at a tenth of the depth cells lie deep in the noise half of 54 of 156 sets (18 before). (3) Pieces of glass that are cut out along the border of the tissue and run as a field of their own get cells more often than before (27 of 49, 5 before); rectangles of glass do not. In whole slides at full depth 2.3 % of the cells lie on glass (2.1 % before), at a third of the depth 2.4 % (1.6 % before).
 
+### Do the genes in the crowds go together? (`0.28.1`)
+A molecule that is read three times under other names, a tenth of a micrometer apart, makes a crowd of three. A cell that holds three molecules makes one, too. Held against all distances in the field the two look alike as soon as the copies lie about as far apart as the molecules do, and `0.28.0` filled whole fields of such noise with cells. What tells them apart is which genes crowd. A cell of one kind holds genes that go with each other, and there are more such cells elsewhere. Copies under random names hold what was dealt.
+
+- **What is asked (`_kinship`, `K.pairs`).** Which genes lie near each other in one part of the field has to come true in the others. The field is cut into blocks of 8 by 8 squares, as wide as the disc in which a molecule has its 200 neighbors. Every block is tried with what all the others teach, never with what it taught itself.
+- **What is learned.** Let $N_{ab}$ be how often genes $a\neq b$ are near, each pair counted by $e^{-\pi r^2/8}$ with $r$ in spacings (as wide as the widest crowd that is asked for), and $D_a=\sum_b N_{ab}$. As in an analysis of correspondence, take $S=D^{-1/2}ND^{-1/2}$. Two directions say nothing about kinds of cells and are taken out of it: $\sqrt{D}$, what chance gives, and how much every gene crowds with all others alike, as false names do. What is left, $s_{ab}=S'_{ab}/\sqrt{D_aD_b}$, is above zero for genes that go together.
+- **How sure that is.** In block $k$ the pairs add up to $T_k=\sum (w-\bar w)\,s^{(-k)}_{ab}$, where $s^{(-k)}$ was learned without block $k$ and $\bar w$ is the mean weight around the same molecule. Where names are dealt at random every term is as likely to be for as against, so the squares $V$ of the terms tell the error; as two blocks teach each other the same, it is counted twice. The evidence is $(\sum T_k)^2/(4V)$ nats, and none if the sum is below zero.
+- **The bar is the same as that of the crowds**, $\ln M$ for $M$ squares. If the genes do not pass it, there are no cells. Given nuclei change nothing in this question.
+- **The same three times.** The counts are whole numbers, the sums are made block by block, and the field is read in strips, so that memory, disk and the plain reference give the same bits.
+
+| F1 without nuclei, `0.28.0` → `0.28.1` | Full depth | A third | A tenth | A thirtieth | A hundredth |
+|---|---:|---:|---:|---:|---:|
+| Brain (12) | 0.611 → 0.612 | 0.597 | 0.565 | 0.527 → 0.488 | 0.490 → 0.422 |
+| Prostate (20) | 0.559 | 0.520 | 0.504 | 0.490 | 0.364 → 0.302 |
+| Colon cancer (24) | 0.387 | 0.339 | 0.341 → 0.331 | 0.287 | 0.170 |
+| Ovary (24) | 0.614 | 0.563 | 0.516 → 0.490 | 0.463 → 0.438 | 0.332 → 0.204 |
+| Lung (CosMx) (19) | 0.588 | 0.570 | 0.509 | 0.473 → 0.453 | 0.392 → 0.215 |
+| Ileum (MERFISH) (8) | 0.364 | 0.357 | 0.259 | 0.215 | 0.193 → 0.150 |
+| Xenium v1 (41) | 0.548 | 0.541 | 0.522 | 0.332 → 0.314 | 0.065 → 0.055 |
+| Cultured cells (8) | 0.740 | 0.740 | 0.707 | 0.682 → 0.681 | 0.639 → 0.592 |
+| **Mean of the eight** | 0.551 → 0.552 | 0.528 | 0.490 → 0.486 | 0.434 → 0.421 | 0.331 → 0.264 |
+| Sets without any cell | 0 | 2 | 3 → 5 | 21 → 25 | 53 → 72 |
+| Sets that lose more than 0.03 / gain as much | 0 / 0 | 0 / 0 | 2 / 0 | 4 / 0 | 19 / 0 |
+
+  The same 156 development sets as in the table above. All that changes is that some thin sets have no cells again.
+
+- **Noise.** Of 126 fields of even noise and blurred tissue with doubled, threefold and fivefold molecules, all of which had cells in `0.28.0` and none in `0.26.0`, none has any. Six real slides blurred by 30 um, a tenth of their molecules read three times: no cell without nuclei, with painted ones, and with their own nuclei blurred along (`0.28.0`: up to 1.3 million in one slide). A box of 200,000 molecules in 3D with triplets: 0 (70,000 to 76,000).
+- **What it costs.** Small thin fields with cells of one kind only have no cells now: nothing in them tells which genes go together. In simulated tissue with one kind of cells, 256 cells with 12 molecules each are lost, 1,024 are found; with 8 molecules 1,024 cells are found in two fields of five and 4,096 in all; with 5, one field of fifteen has any. With two kinds or more, 1,024 cells are found down to 5 molecules each; of 256 cells, fields are lost at 8 molecules each with two kinds, and at 5 with any number of kinds.
+- **With nuclei given** the same question is asked for the places without any. At full depth nothing changes on 156 sets, whichever nuclei are given. With a tenth of the nuclei F1 goes from 0.516 to 0.511 at a tenth of the depth, from 0.473 to 0.460 at a thirtieth and from 0.369 to 0.302 at a hundredth.
+- **What remains.** Noise that keeps something of the tissue can still pass. Healthy kidney, thinned to a tenth, blurred by 10 um only and with triplets added, passed in 2 of 40 fields.
+- **Time and memory.** Sixty runs on whole slides take 1,231 s, with 0.28.0 in turn on the same machines 1,232 s; small fields in which the question is asked take up to 0.3 s longer. While it is asked the table of genes takes up to 128 MB: with panels of 5,000 genes a small field that took 71 MB from disk takes 175 MB. A section with 53 million molecules and its nuclei takes 437 MB from disk on 8 threads, as before.
+
 ### Cells in a field with a depth: layers, or one bent sheet (`0.28.0`)
 Molecules often come with a third coordinate. Two things have to be known: whether cells lie above each other, and, if they do not, which molecules lie so far above or below a cell that they are not its own.
 
@@ -260,6 +291,27 @@ Molecules often come with a third coordinate. Two things have to be known: wheth
 - **With nuclei:** the third axis is stretched until the nuclei are as tall as they are wide. The field is deep if more nuclear molecules then have a molecule of their own nucleus as nearest neighbour than without a depth. If no width of cells was found in the plane at all, it is deep as well when nothing is lost that way and the field is taller than two nuclear radii.
 - **Without nuclei:** the votes of the two gene halves are taken from layer to layer, at the width of the cells if one is known, and else at every width looked at up to four spacings of the molecules. More than half of the votes have to come in pairs. If several widths are tried, each pays `log(n)` for its `n` votes (Schwarz), so that trying many finds nothing in noise.
 - A field of fewer than 4 layers without nuclei, or 2 with them, is segmented in the plane. A warning tells so.
+
+**At the ends of the field, and plane or layers (`0.28.1`)**
+- **A body may lie at the very top or bottom.** A layer votes by being fuller or emptier than those three layers above and below it, so the outermost layers were never asked. In a field with cells at the bottom and a slab of loose molecules at the top both bodies were overlooked. An empty layer now lies outside of the field on both sides: a body may end there, a gap may not.
+- **The depth is measured at the width of the cells.** If no width was known in the plane, the depth came from the width at which most votes agreed, which need not be that of the cells. Once cells have been seen in the layers, it is measured again at their width.
+- **Plane or layers.** Before, layers always won when they were found. Now, if cells show in both and no nuclei are given, the one with more evidence is taken: the greatest of the plane, or the greatest of the layers times their number.
+
+| F1 without nuclei, ten fields each | `0.28.0` | `0.28.1` |
+|---|---:|---:|
+| 200 cells below a slab of 20,000 loose molecules | 0.984 | 0.994 |
+| the same, 40,000 | 0.885 | 0.998 |
+| the same, 80,000 | 0.000 | 0.994 |
+| Three layers of 49 cells, 6 um apart | 0.581 | 0.613 |
+| the same, 9 um apart | 0.813 | 0.931 |
+| Eight layers of 64 cells | 0.035 | 0.916 |
+| Four layers of 64 cells, a third of all molecules loose | 0.754 | 0.703 |
+| A flat sheet of 49 cells, loose molecules above | 0.933 | 0.933 |
+| the same, bent by 5 um | 0.932 | 0.905 |
+| the same, bent by 7.5 um | 0.932 | 0.879 |
+| 105 real tiles (lymph node 62, brain 43) | 0.478 | 0.478 |
+
+  Bent sheets are the price: one of ten at 5 um and two of ten at 7.5 um are now cut into layers. **In dense brain sections the layers win wrongly.** Five of the 105 tiles, with 5 to 7 million molecules each, are cut into 133 to 265 layers, and F1 is 0.05 to 0.10; without the third coordinate the same tiles give 0.61 to 0.66. This was so in `0.28.0`. Without nuclei, leave the third coordinate out for dense sections that are one cell thick.
 
 **One sheet, flat or bent (`_middles`, `_on_sheet`, `_sheet_z_keep_rz`).** In the plane a molecule far above a cell looks like one of its own. So every cell gets a middle along the depth, and what lies too far from it is left out. As every cell has its own middle, the sheet may be bent or tilted.
 

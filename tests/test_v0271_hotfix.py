@@ -132,7 +132,7 @@ def test_bug1_filtered_row_index_and_transcript_id_csv_no_pyarrow_fallback(tmp_p
         rc = cli_main([str(inp), "-o", str(od), "-t", "2", *extra])
         assert rc == 0
         df_out = pd.read_csv(od / "assignments.csv")
-        assert list(df_out.columns) == ["row_index", "transcript_id", "cell_id", "posterior"]
+        assert [c for c in df_out.columns if c != "z"] == ["row_index", "transcript_id", "x", "y", "gene", "cell_id", "posterior", "is_noise"]
         ridx = df_out["row_index"].to_numpy(dtype=np.int64)
         assert np.array_equal(ridx, expected_keep)
         assert np.array_equal(df_out["transcript_id"].to_numpy(dtype=np.int64), raw["transcript_id"][ridx])
@@ -140,6 +140,7 @@ def test_bug1_filtered_row_index_and_transcript_id_csv_no_pyarrow_fallback(tmp_p
 
 def test_bug2_spatialdata_uniform_zarr_metadata_and_live_read_zarr(tmp_path: Path):
     pytest.importorskip("pyarrow")
+    pytest.importorskip("zarr")               # refused without it (tests/test_v0281_io.py)
     rng = np.random.default_rng(273)
     xs, ys, zs, gs = [], [], [], []
     for ix in range(3):
@@ -181,6 +182,7 @@ def test_bug2_spatialdata_uniform_zarr_metadata_and_live_read_zarr(tmp_path: Pat
 
 
 def test_bug2_spatialdata_zero_cells_and_empty_transcripts_live_read_zarr(tmp_path: Path):
+    pytest.importorskip("zarr")
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
 

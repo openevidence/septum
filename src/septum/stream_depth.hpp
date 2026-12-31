@@ -158,17 +158,26 @@ struct Ring {
     Phases<L> wide;
     Score total{};
     vector<I> votes;
-    vector<D> lateral,smoothed;
+    vector<D> lateral,smoothed,nothing;
     Ring(const GridImage& scene,const Plan& g,const Array<Pair>& a):im(scene),p(g),
         mid(a),before(a),after(a),bins(im.scene){}
     template<class Word,class Observer>void count(const Tile& t,Phases<Word>& stage,Observer& point){
         const L area=t.h*t.w;
         const L na=min(p.depth,2*p.mz()+1),nb=min(p.depth,2*p.rad+1);
-        stage.prepare(t,p);votes.assign(3*area,0);lateral.resize(2*na*area);smoothed.resize(2*nb*area);
+        stage.prepare(t,p);votes.assign(3*area,0);lateral.resize(2*na*area);smoothed.resize(2*nb*area);nothing.assign(2*area,0.);
         auto flat=[&](L q){return lateral.data()+q%na*(2*area);};
         auto full=[&](L q){return smoothed.data()+q%nb*(2*area);};
         const L border=((p.depth-1)/2)%2;
         L next=0;
+        // Every layer is asked, those at the ends against an empty layer outside.
+        auto ask=[&](L c){
+            if(c<0||c%2!=border)return;
+            const bool below=c>=p.rad,above=c+p.rad<p.depth;
+            Pair x=mid[c],y{1.,1.},h{1.,1.};
+            if(below)y=before[c-p.rad];
+            if(above)h=after[c+p.rad];
+            test(full(c),below?full(c-p.rad):nothing.data(),above?full(c+p.rad):nothing.data(),x,y,h,area,votes.data());
+        };
         for(L z=0;z<p.depth;++z){
             while(next<=min(p.depth-1,z+p.mz())){
                 stage.plane(im,t,bins,p,next,flat(next));
@@ -187,11 +196,9 @@ struct Ring {
                 }
             }
             point(true,z,out);
-            L c=z-p.rad;
-            if(c<p.rad||c%2!=border)continue;
-            Pair x=mid[c],y=before[c-p.rad],h=after[c+p.rad];
-            test(full(c),full(c-p.rad),out,x,y,h,area,votes.data());
+            ask(z-p.rad);
         }
+        for(L c=max<L>(0,p.depth-p.rad);c<p.depth;++c)ask(c);
         require(bins.position==L(bins.stamps.size()),"unused axial record");
         for(L i=0;i<t.h;++i)for(L j=0;j<t.w;++j){
             if((i+t.y)*p.step+p.step/2>=p.h||(j+t.x)*p.step+p.step/2>=p.w)continue;

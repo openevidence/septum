@@ -20,8 +20,11 @@ class OptionalBuildExt(build_ext):
                 ext.extra_compile_args = ["/O2", "/std:c++20", "/fp:strict"]
                 ext.extra_link_args = []
             else:
-                ext.extra_compile_args = ["-O3", "-ffp-contract=off", "-std=c++20", "-Wall", "-Wextra", "-fvisibility=hidden", "-pthread"]
-                ext.extra_link_args = ["-pthread"]
+                # Python's own flags ask for debug symbols, which make the libraries sixteen times as large: none here, and none linked in.
+                ext.extra_compile_args = ["-O3", "-g0", "-ffp-contract=off", "-std=c++20", "-Wall", "-Wextra", "-fvisibility=hidden", "-pthread"]
+                ext.extra_link_args = ["-pthread", "-Wl,-x" if sys.platform == "darwin" else "-Wl,--strip-all"]
+        if self.parallel is None and not is_msvc:
+            self.parallel = min(len(self.extensions), os.cpu_count() or 1)
         super().build_extensions()
 
     def build_extension(self, ext: Extension) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -12,7 +13,7 @@ from typing import Any
 import numpy as np
 
 from . import __version__, segment
-from .io import load_transcripts
+from .io import _check_scales, load_transcripts
 from .result import _atomic_write_bytes, _refuse_symlink
 
 
@@ -23,191 +24,149 @@ def _csv_escape(v: Any) -> str:
     return s
 
 
-def _write_assignments_csv(
-    path: Path,
-    cell_id: np.ndarray,
-    posterior: np.ndarray,
-    chunk_size: int = 2_000_000,
-    row_index: np.ndarray | None = None,
-    transcript_id: Any = None,
-    transcript_id_path: Path | None = None,
-) -> None:
-    """Atomic bounded-RAM CSV fallback when optional pyarrow is not installed."""
+class _Table:
+    """What is told of every molecule, some rows at a time: always the same columns in the same order, wherever it comes from.
+
+    row_index, transcript_id, x, y, z, gene, cell_id, posterior, is_noise; what the input does not have is left out."""
+
+    def __init__(self, cell_id: np.ndarray, posterior: np.ndarray, *, row_index: np.ndarray | None = None, transcript_id: Any = None,
+                 x: Any = None, y: Any = None, z: Any = None, gene_id: Any = None, gene_names: Any = None) -> None:
+        self.n = int(len(cell_id))
+        self.cell_id, self.posterior, self.row_index = cell_id, posterior, row_index
+        self.transcript_id = transcript_id
+        self.place = [(k, v) for k, v in (("x", x), ("y", y), ("z", z)) if v is not None]
+        self.gene_id = gene_id
+        self.genes = None if gene_id is None else np.array([str(g) for g in (gene_names or [])], dtype=object)
+
+    @classmethod
+    def of_stream(cls, res: Any) -> "_Table":
+        """The table of a result on disk, with the columns that were read from the input."""
+        told = res.diagnostics
+
+        def column(name: str, dtype: Any) -> np.ndarray | None:
+            path = told.get(name)
+            if not path or not Path(path).is_file():
+                return None
+            return np.memmap(path, dtype=dtype, mode="r") if res.n_transcripts else np.empty(0, dtype=dtype)
+
+        path = told.get("transcript_id_file")
+        return cls(
+            res.cell_id, res.posterior, row_index=column("source_row_index_file", np.int64), transcript_id=Path(path) if path else None,
+            x=column("x_file", np.float64), y=column("y_file", np.float64), z=column("z_file", np.float64),
+            gene_id=column("gene_id_file", np.int32), gene_names=res.gene_names,
+        )
+
+    def columns(self) -> list[str]:
+        return [
+            "row_index", *(["transcript_id"] if self.transcript_id is not None else []), *(k for k, _ in self.place),
+            *(["gene"] if self.gene_id is not None else []), "cell_id", "posterior", "is_noise",
+        ]
+
+    def rows(self, at: int, end: int, names: Any) -> dict[str, Any]:
+        """Rows `at` to `end`; `names` holds their transcript_id."""
+        cell = np.asarray(self.cell_id[at:end], dtype=np.int64)
+        out: dict[str, Any] = {"row_index": np.arange(at, end, dtype=np.int64) if self.row_index is None else np.asarray(self.row_index[at:end], dtype=np.int64)}
+        if self.transcript_id is not None:
+            out["transcript_id"] = names
+        for k, v in self.place:
+            out[k] = np.asarray(v[at:end], dtype=np.float64)
+        if self.gene_id is not None:
+            g = np.asarray(self.gene_id[at:end], dtype=np.int64)
+            out["gene"] = self.genes[g] if self.genes.size else np.array([f"gene_{i}" for i in g.tolist()], dtype=object)
+        out.update(cell_id=cell, posterior=np.asarray(self.posterior[at:end], dtype=np.float64), is_noise=cell <= 0)
+        return out
+
+
+def _replace_with(path: Path, suffix: str, write: Any) -> None:
+    """Writes beside `path` first, and puts the file in its place when it is whole."""
     _refuse_symlink(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    has_tx_arr = transcript_id is not None
-    has_tx_txt = (not has_tx_arr) and (transcript_id_path is not None) and transcript_id_path.is_file() and transcript_id_path.suffix == ".txt"
-    has_tx = has_tx_arr or has_tx_txt
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp.csv", dir=str(path.parent))
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp" + suffix, dir=str(path.parent))
+    os.close(fd)
     try:
-        tx_fh = transcript_id_path.open("r", encoding="utf-8") if has_tx_txt else None
+        write(tmp)
+        os.replace(tmp, path)
+    except Exception:
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                f.write("row_index,transcript_id,cell_id,posterior\n" if has_tx else "row_index,cell_id,posterior\n")
-                n = int(len(cell_id))
-                for off in range(0, n, chunk_size):
-                    end = min(n, off + chunk_size)
-                    ridx = np.asarray(row_index[off:end], dtype=np.int64).tolist() if row_index is not None else list(range(off, end))
-                    cids = np.asarray(cell_id[off:end], dtype=np.int64).tolist()
-                    posts = np.asarray(posterior[off:end], dtype=np.float64).tolist()
-                    if has_tx_arr:
-                        txs = np.asarray(transcript_id[off:end]).tolist()
-                        f.writelines(
-                            f"{int(ri)},{_csv_escape(tx)},{int(c)},{float(p):.17g}\n"
-                            for ri, tx, c, p in zip(ridx, txs, cids, posts)
-                        )
-                    elif tx_fh is not None:
-                        txs = [tx_fh.readline().rstrip("\r\n") for _ in range(end - off)]
-                        f.writelines(
-                            f"{int(ri)},{_csv_escape(tx)},{int(c)},{float(p):.17g}\n"
-                            for ri, tx, c, p in zip(ridx, txs, cids, posts)
-                        )
-                    else:
-                        f.writelines(
-                            f"{int(ri)},{int(c)},{float(p):.17g}\n"
-                            for ri, c, p in zip(ridx, cids, posts)
-                        )
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _write_assignments_csv(path: Path, table: _Table, chunk_size: int = 1 << 19) -> None:
+    """Atomic bounded-RAM CSV fallback when optional pyarrow is not installed."""
+    def write(tmp: str) -> None:
+        names = table.transcript_id
+        lines = names.open("r", encoding="utf-8") if isinstance(names, Path) else None
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                f.write(",".join(table.columns()) + "\n")
+                for at in range(0, table.n, chunk_size):
+                    end = min(table.n, at + chunk_size)
+                    ids = None if names is None else [lines.readline().rstrip("\r\n") for _ in range(end - at)] if lines else np.asarray(names[at:end]).tolist()
+                    text = []
+                    for name, v in table.rows(at, end, ids).items():
+                        v = v if isinstance(v, list) else v.tolist()
+                        text.append([f"{p:.17g}" for p in v] if name in ("x", "y", "z", "posterior") else [_csv_escape(p) for p in v])
+                    f.writelines(",".join(row) + "\n" for row in zip(*text))
                 f.flush()
                 os.fsync(f.fileno())
         finally:
-            if tx_fh is not None:
-                tx_fh.close()
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            if lines is not None:
+                lines.close()
+
+    _replace_with(path, ".csv", write)
 
 
-def _write_assignments_parquet_stream(
-    path: Path,
-    cell_id: np.ndarray,
-    posterior: np.ndarray,
-    chunk_size: int = 2_000_000,
-    row_index: np.ndarray | None = None,
-    transcript_id_path: Path | None = None,
-) -> None:
+def _write_assignments_parquet(path: Path, table: _Table, chunk_size: int = 2_000_000) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    _refuse_symlink(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tx_pf = None
-    fields: list[tuple[str, Any]] = [("row_index", pa.int64())]
-    if transcript_id_path is not None and transcript_id_path.is_file() and transcript_id_path.suffix == ".parquet":
-        tx_pf = pq.ParquetFile(transcript_id_path)
-        fields.append(("transcript_id", tx_pf.schema_arrow.field("transcript_id").type))
-    fields.extend([
-        ("cell_id", pa.int64()),
-        ("posterior", pa.float64()),
-        ("is_noise", pa.bool_()),
-    ])
-    schema = pa.schema(fields)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp.parquet", dir=str(path.parent))
-    os.close(fd)
-    try:
-        n = int(len(cell_id))
+    kinds = dict(row_index=pa.int64(), x=pa.float64(), y=pa.float64(), z=pa.float64(), gene=pa.string(), cell_id=pa.int64(), posterior=pa.float64(), is_noise=pa.bool_())
+    names = table.transcript_id
+    stored = pq.ParquetFile(names) if isinstance(names, Path) else None
+    if stored is not None:
+        kinds["transcript_id"] = stored.schema_arrow.field("transcript_id").type
+    elif names is not None:
+        kinds["transcript_id"] = pa.array(names).type
+    schema = pa.schema([(c, kinds[c]) for c in table.columns()])
+
+    def parts() -> Any:
+        """The rows, a few million at a time, with the names of their molecules."""
+        if stored is None:
+            for at in range(0, table.n, chunk_size):
+                yield at, min(table.n, at + chunk_size), None if names is None else names[at:at + chunk_size]
+            return
+        at = 0
+        for batch in stored.iter_batches(batch_size=chunk_size, columns=["transcript_id"]):
+            if batch.num_rows:
+                yield at, at + batch.num_rows, batch.column("transcript_id")
+                at += batch.num_rows
+        if at != table.n:
+            raise RuntimeError(f"transcript_id sidecar row count ({at}) != n_transcripts ({table.n})")
+
+    def write(tmp: str) -> None:
         with pq.ParquetWriter(tmp, schema, compression="zstd") as writer:
-            if n == 0:
-                empty_cols: dict[str, Any] = {"row_index": pa.array([], type=pa.int64())}
-                if tx_pf is not None:
-                    empty_cols["transcript_id"] = pa.array([], type=schema.field("transcript_id").type)
-                empty_cols["cell_id"] = pa.array([], type=pa.int64())
-                empty_cols["posterior"] = pa.array([], type=pa.float64())
-                empty_cols["is_noise"] = pa.array([], type=pa.bool_())
-                writer.write_table(pa.table(empty_cols, schema=schema))
-            elif tx_pf is not None:
-                off = 0
-                for tx_batch in tx_pf.iter_batches(batch_size=chunk_size, columns=["transcript_id"]):
-                    k = int(tx_batch.num_rows)
-                    if k == 0:
-                        continue
-                    end = off + k
-                    ridx_c = np.asarray(row_index[off:end], dtype=np.int64) if row_index is not None else np.arange(off, end, dtype=np.int64)
-                    cid_c = np.asarray(cell_id[off:end], dtype=np.int64)
-                    writer.write_table(pa.table({
-                        "row_index": pa.array(ridx_c),
-                        "transcript_id": tx_batch.column("transcript_id"),
-                        "cell_id": pa.array(cid_c),
-                        "posterior": pa.array(np.asarray(posterior[off:end], dtype=np.float64)),
-                        "is_noise": pa.array(cid_c <= 0),
-                    }, schema=schema))
-                    off = end
-                if off != n:
-                    raise RuntimeError(f"transcript_id sidecar row count ({off}) != n_transcripts ({n})")
-            else:
-                for off in range(0, n, chunk_size):
-                    end = min(n, off + chunk_size)
-                    ridx_c = np.asarray(row_index[off:end], dtype=np.int64) if row_index is not None else np.arange(off, end, dtype=np.int64)
-                    cid_c = np.asarray(cell_id[off:end], dtype=np.int64)
-                    writer.write_table(pa.table({
-                        "row_index": pa.array(ridx_c),
-                        "cell_id": pa.array(cid_c),
-                        "posterior": pa.array(np.asarray(posterior[off:end], dtype=np.float64)),
-                        "is_noise": pa.array(cid_c <= 0),
-                    }, schema=schema))
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+            written = False
+            for at, end, ids in parts():
+                writer.write_table(pa.table({c: v if isinstance(v, pa.Array) else pa.array(v, type=kinds[c]) for c, v in table.rows(at, end, ids).items()}, schema=schema))
+                written = True
+            if not written:
+                writer.write_table(schema.empty_table())
+
+    _replace_with(path, ".parquet", write)
 
 
-def _write_assignments_parquet(
-    path: Path,
-    cell_id: np.ndarray,
-    posterior: np.ndarray,
-    data: dict[str, Any] | None = None,
-) -> None:
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    _refuse_symlink(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    cid = np.asarray(cell_id, dtype=np.int64)
-    post = np.asarray(posterior, dtype=np.float64)
-    ridx = (
-        np.asarray(data["source_row_index"], dtype=np.int64)
-        if (data is not None and data.get("source_row_index") is not None)
-        else np.arange(len(cid), dtype=np.int64)
-    )
-    cols: dict[str, Any] = {
-        "row_index": pa.array(ridx),
-    }
-    if data is not None:
-        if "transcript_id" in data and data["transcript_id"] is not None:
-            cols["transcript_id"] = pa.array(data["transcript_id"])
-        cols["x"] = pa.array(np.asarray(data["x"], dtype=np.float64))
-        cols["y"] = pa.array(np.asarray(data["y"], dtype=np.float64))
-        if data.get("z") is not None:
-            cols["z"] = pa.array(np.asarray(data["z"], dtype=np.float64))
-        gnames = data.get("gene_names") or []
-        gid = np.asarray(data["gene_id"], dtype=np.int64)
-        if gnames and gid.size:
-            cols["gene"] = pa.array([gnames[int(i)] for i in gid], type=pa.string())
-        elif gid.size:
-            cols["gene"] = pa.array([f"gene_{int(i)}" for i in gid], type=pa.string())
-        else:
-            cols["gene"] = pa.array([], type=pa.string())
-    cols["cell_id"] = pa.array(cid)
-    cols["posterior"] = pa.array(post)
-    cols["is_noise"] = pa.array(cid <= 0)
-    tbl = pa.table(cols)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp.parquet", dir=str(path.parent))
-    os.close(fd)
+def _write_assignments(folder: Path, table: _Table) -> str:
+    """Writes assignments.parquet, or assignments.csv where pyarrow is not installed, and returns the name."""
     try:
-        pq.write_table(tbl, tmp, compression="zstd")
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+        import pyarrow.parquet  # noqa: F401
+    except ImportError:
+        _write_assignments_csv(folder / "assignments.csv", table)
+        return "assignments.csv"
+    _write_assignments_parquet(folder / "assignments.parquet", table)
+    return "assignments.parquet"
 
 
 def _parse_min_qv(val: str | None) -> float | None:
@@ -217,6 +176,8 @@ def _parse_min_qv(val: str | None) -> float | None:
     if s in ("none", "off", "false", ""):
         return None
     v = float(s)
+    if not math.isfinite(v):
+        raise ValueError(f"--min-qv must be a finite number (or 'none'), got {val!r}")
     return None if v < 0.0 else v
 
 
@@ -252,6 +213,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         min_qv = _parse_min_qv(args.min_qv)
+        _check_scales(min_qv, args.pixel_size_um, args.z_step_um)
+        if args.output_dir == "-":
+            raise ValueError("-o needs the path of a folder; results cannot be written to standard output")
         filter_controls = not args.no_filter_controls
         if args.stream:
             unsupported = [
@@ -290,26 +254,7 @@ def main(argv: list[str] | None = None) -> int:
                 scratch=args.scratch_dir,
                 n_threads=args.threads,
             )
-            sri_path = res.diagnostics.get("source_row_index_file")
-            sri_mm = (
-                np.memmap(sri_path, dtype=np.int64, mode="r")
-                if (sri_path and Path(sri_path).is_file() and res.n_transcripts > 0)
-                else (np.empty(0, dtype=np.int64) if sri_path else None)
-            )
-            tx_path_s = res.diagnostics.get("transcript_id_file")
-            tx_path = Path(tx_path_s) if tx_path_s else None
-            try:
-                _write_assignments_parquet_stream(
-                    out_dir / "assignments.parquet", res.cell_id, res.posterior,
-                    row_index=sri_mm, transcript_id_path=tx_path,
-                )
-                assignments_file = "assignments.parquet"
-            except ImportError:
-                _write_assignments_csv(
-                    out_dir / "assignments.csv", res.cell_id, res.posterior,
-                    row_index=sri_mm, transcript_id_path=tx_path,
-                )
-                assignments_file = "assignments.csv"
+            assignments_file = _write_assignments(out_dir, _Table.of_stream(res))
             summary = {
                 "version": __version__,
                 "mode": "stream",
@@ -366,15 +311,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         out_dir = Path(args.output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            _write_assignments_parquet(out_dir / "assignments.parquet", res.cell_id, res.posterior, data=data)
-            assignments_file = "assignments.parquet"
-        except ImportError:
-            _write_assignments_csv(
-                out_dir / "assignments.csv", res.cell_id, res.posterior,
-                row_index=data.get("source_row_index"), transcript_id=data.get("transcript_id"),
-            )
-            assignments_file = "assignments.csv"
+        assignments_file = _write_assignments(out_dir, _Table(
+            res.cell_id, res.posterior, row_index=data.get("source_row_index"), transcript_id=data.get("transcript_id"),
+            x=data["x"], y=data["y"], z=data["z"], gene_id=data["gene_id"], gene_names=data["gene_names"],
+        ))
         summary: dict[str, Any] = {
             "version": __version__,
             "assignments_file": assignments_file,
@@ -414,6 +354,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except (ValueError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except ModuleNotFoundError as exc:
+        if exc.name is None or exc.name.split(".")[0] in ("septum", "numpy"):
+            print(f"runtime error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(f'error: this needs the package {exc.name.split(".")[0]}, which is not installed. Run: pip install "septum[io]"', file=sys.stderr)
         return 2
     except Exception as exc:
         print(f"runtime error: {type(exc).__name__}: {exc}", file=sys.stderr)

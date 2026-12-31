@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import os
+import subprocess
+import sys
 import threading
 import time
 
@@ -294,21 +296,42 @@ def test_uint64_overflow_raises_accurate_value_error():
         septum.segment(x, y, g_ok, prior_cell_id=pr_over)
 
 
-def test_locate_stain_docstring_and_zero_lingering_threads():
+def test_locate_stain_docstring_and_zero_lingering_threads(tmp_path):
     """locate_stain must expose its full public docstring and leave zero lingering detached pool threads."""
     assert septum.locate_stain.__doc__ and "nuclear-stain misregistration" in septum.locate_stain.__doc__
-    x, y, g, pr = _make_tissue(seed=37, n_side=5)
+    if not os.path.isfile("/proc/self/status"):
+        pytest.skip("threads are counted in /proc")
+    # In a process of its own.  Before 1.18, scipy.fft starts one thread per core when it is first asked for more than one worker, and
+    # keeps them: they are SciPy's, so they are started before the count.  The first call of ours, on one thread, loads what is loaded
+    # late.  The kernel may count a joined thread for a moment longer, so the count has time to fall.
+    probe = """
+import sys, time
+import numpy as np
+import scipy.fft
+import septum
 
-    def _os_thread_count() -> int:
-        if os.path.isfile("/proc/self/status"):
-            with open("/proc/self/status", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.startswith("Threads:"):
-                        return int(line.split()[1])
-        return -1
 
-    before = _os_thread_count()
+def threads():
+    with open("/proc/self/status", encoding="utf-8") as fh:
+        return next(int(line.split()[1]) for line in fh if line.startswith("Threads:"))
+
+
+x, y, g, pr = np.load(sys.argv[1])
+g, pr = g.astype(np.int64), pr.astype(np.int64)
+scipy.fft.rfft2(np.ones((64, 64)), workers=2)
+septum.locate_stain(x, y, g, pr, n_threads=1)
+time.sleep(0.5)
+before = threads()
+for _ in range(2):
     septum.locate_stain(x, y, g, pr, n_threads=4)
-    after = _os_thread_count()
-    if before > 0 and after > 0:
-        assert after <= before, f"locate_stain leaked lingering threads: {before} -> {after}"
+until = time.monotonic() + 5.0
+while threads() > before and time.monotonic() < until:
+    time.sleep(0.001)
+print("THREADS", before, threads())
+"""
+    np.save(tmp_path / "tissue.npy", np.stack([np.asarray(v, dtype=np.float64) for v in _make_tissue(seed=37, n_side=5)]))
+    one = {k: "1" for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")}
+    proc = subprocess.run([sys.executable, "-c", probe, str(tmp_path / "tissue.npy")], capture_output=True, text=True, timeout=120, env={**os.environ, **one})
+    assert proc.returncode == 0, proc.stderr
+    before, after = (int(v) for v in proc.stdout.split("THREADS")[1].split())
+    assert after <= before, f"locate_stain left threads behind: {before} -> {after}"

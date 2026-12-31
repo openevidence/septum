@@ -1,6 +1,7 @@
-// Do molecules of different genes crowd, and where?  Two kernels, with NumPy references in reference.py.
+// Do molecules of different genes crowd, where, and do their genes go together?  Three kernels, with NumPy references in reference.py.
 //
 // neighbors: every place looks at its k nearest places, and sums whole numbers over those that hold another gene, by distance.
+// pairs:     which genes are near each other, and does one part of the field tell which ones are in the others?
 // regions:   how likely is every square to be tissue?  All ways to divide the field that a tree of squares allows are weighed.
 //
 // Results are whole numbers, or come from sums, products and quotients in a fixed order: any number of threads and any division of
@@ -15,8 +16,15 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <mutex>
+#include <new>
 #include <stdexcept>
+#include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 #include "team.hpp"
 
@@ -53,27 +61,20 @@ struct Bins {
 };
 
 // A place is where at least one molecule lies; the rarest gene there stands for it (genes are numbered from the most frequent on).
-// Beyond its edges the field (0 to Lx, 0 to Ly) goes on as in a mirror.  A place says nothing if fewer than k others lie within
-// `reach`.  Otherwise r is the distance to the k-th, and every nearer one with another gene adds row floor(steps * d / r) of
-// `table`.  The sums of all places in a square of `step` pixels, halved since both places of a pair count it, are rounded to
-// 1/1024 and cut at `most`.  Asked are the squares in rows `from` to `to`; all molecules within `reach` of them must be there.
-// Fills these rows of `gain`, adds to `seen` how many neighbors lie at every distance, and returns how many squares were asked.
-inline i64 neighbors(In<float> X, In<float> Y, In<i32> gene, double Lx, double Ly, double gap, double reach, double px, i64 step,
-                     i64 from, i64 to, i32 k, In<i32> table, i32 most, In<i16> gain, In<i64> seen, int nt) {
-    const i64 n = X.size(), steps = table.ndim() == 2 ? table.shape(0) : 0, lanes = steps ? table.shape(1) : 0;
-    if (Y.size() != n || gene.size() != n || !(gap > 0.0) || !(reach > 0.0) || !(px > 0.0) || step < 1 || k < 1 || nt < 1 || steps < 1 ||
-        lanes < 1 || seen.size() != steps || gain.ndim() != 3 || gain.shape(2) != lanes || from < 0 || to < from || to > gain.shape(0)) {
-        throw std::invalid_argument("invalid neighbors support");
-    }
-    const float *xs = X.data(), *ys = Y.data();
-    const i32 *gs = gene.data(), *law = table.data();
-    const i64 rows = gain.shape(0), cols = gain.shape(1);
-    i16* out = gain.mutable_data() + from * cols * lanes;
-    i64* told = seen.mutable_data();
-    py::gil_scoped_release nogil;
+// Beyond its edges the field (0 to Lx, 0 to Ly) goes on as in a mirror.  Places in one bin lie side by side; those from `real` on
+// in the list of spots are images in the mirror.
+struct Places {
     struct Spot { double x, y; i32 g; };
-    std::vector<Spot> spot;
-    {
+    // The bins looked at around a place, how many places they hold, and the squared distance to the k-th nearest (0: too far away).
+    struct Window { i64 a = 0, b = -1, l = 0, r = -1; size_t many = 0; double far = 0.0; };
+    i64 real = 0;
+    double reach;
+    Bins box;
+    std::vector<double> x, y;
+    std::vector<i32> g;
+
+    static std::vector<Spot> spots(const float* xs, const float* ys, const i32* gs, i64 n, double Lx, double Ly, double gap, double reach, i64& real) {
+        std::vector<Spot> spot;
         const Bins box(n, 2.0 * gap, [&](i64 i) { return std::pair<double, double>(xs[i], ys[i]); });
         std::vector<i64> here;
         for (size_t b = 0; b + 1 < box.start.size(); ++b) {
@@ -85,26 +86,101 @@ inline i64 neighbors(In<float> X, In<float> Y, In<i32> gene, double Lx, double L
                 if (j == 0 || xs[i] != xs[here[j - 1]] || ys[i] != ys[here[j - 1]]) spot.push_back({xs[i], ys[i], gs[i]});
             }
         }
+        real = static_cast<i64>(spot.size());
+        for (i64 i = 0; i < real; ++i) {
+            const Spot s = spot[static_cast<size_t>(i)];
+            const double across[3] = {s.x, -s.x, 2.0 * Lx - s.x}, along[3] = {s.y, -s.y, 2.0 * Ly - s.y};
+            const bool has_x[3] = {true, s.x > 0.0 && s.x < reach, s.x < Lx && s.x > Lx - reach}, has_y[3] = {true, s.y > 0.0 && s.y < reach, s.y < Ly && s.y > Ly - reach};
+            for (int b = 0; b < 3; ++b) for (int a = 0; a < 3; ++a) if ((a || b) && has_x[a] && has_y[b]) spot.push_back({across[a], along[b], s.g});
+        }
+        return spot;
     }
-    const i64 real = static_cast<i64>(spot.size());
-    for (i64 i = 0; i < real; ++i) {
-        const Spot s = spot[static_cast<size_t>(i)];
-        const double across[3] = {s.x, -s.x, 2.0 * Lx - s.x}, along[3] = {s.y, -s.y, 2.0 * Ly - s.y};
-        const bool has_x[3] = {true, s.x > 0.0 && s.x < reach, s.x < Lx && s.x > Lx - reach}, has_y[3] = {true, s.y > 0.0 && s.y < reach, s.y < Ly && s.y > Ly - reach};
-        for (int b = 0; b < 3; ++b) for (int a = 0; a < 3; ++a) if ((a || b) && has_x[a] && has_y[b]) spot.push_back({across[a], along[b], s.g});
+
+    Places(std::vector<Spot> spot, i64 real_, double gap, double reach_)
+        : real(real_), reach(reach_), box(static_cast<i64>(spot.size()), 2.0 * gap, [&](i64 i) { return std::pair<double, double>(spot[static_cast<size_t>(i)].x, spot[static_cast<size_t>(i)].y); }),
+          x(spot.size()), y(spot.size()), g(spot.size()) {
+        for (size_t i = 0; i < spot.size(); ++i) { const Spot& s = spot[static_cast<size_t>(box.of[i])]; x[i] = s.x; y[i] = s.y; g[i] = s.g; }
     }
-    const i64 all = static_cast<i64>(spot.size());
-    const Bins box(all, 2.0 * gap, [&](i64 i) { return std::pair<double, double>(spot[static_cast<size_t>(i)].x, spot[static_cast<size_t>(i)].y); });
-    std::vector<double> px_(static_cast<size_t>(all)), py_(static_cast<size_t>(all));
-    std::vector<i32> pg_(static_cast<size_t>(all));
+
+    bool image(i64 i) const { return box.of[static_cast<size_t>(i)] >= real; }
+
+    // What `v` says of the places in a window, one after the other.
+    template <class T> void gather(const Window& w, const std::vector<T>& v, std::vector<T>& out) const {
+        if (out.size() < w.many) out.resize(w.many);
+        auto to = out.begin();
+        for (i64 q = w.a; q <= w.b; ++q) to = std::copy(v.begin() + box.start[static_cast<size_t>(q * box.nx + w.l)], v.begin() + box.start[static_cast<size_t>(q * box.nx + w.r + 1)], to);
+    }
+
+    // The window around place t that holds its k nearest, and in `d` the squared distances (its own: infinite).  `m` is how many bins
+    // the last window reached to either side.
+    Window nearest(i64 t, i32 k, i64& m, std::vector<double>& d, std::vector<double>& tie, std::vector<i32>& bin) const {
+        constexpr int BINS = 256;
+        const double x0 = x[static_cast<size_t>(t)], y0 = y[static_cast<size_t>(t)];
+        const i64 row = box.row(y0), col = box.col(x0);
+        const double inx = x0 - box.x0 - static_cast<double>(col) * box.side, iny = y0 - box.y0 - static_cast<double>(row) * box.side;
+        const double inside = std::min(std::min(inx, box.side - inx), std::min(iny, box.side - iny));
+        Window w;
+        for (m = std::max<i64>(1, m - 1);; ++m) {
+            w.a = std::max<i64>(0, row - m); w.b = std::min(box.ny - 1, row + m); w.l = std::max<i64>(0, col - m); w.r = std::min(box.nx - 1, col + m);
+            w.many = 0;
+            for (i64 v = w.a; v <= w.b; ++v) w.many += static_cast<size_t>(box.start[static_cast<size_t>(v * box.nx + w.r + 1)] - box.start[static_cast<size_t>(v * box.nx + w.l)]);
+            if (d.size() < w.many) { d.resize(w.many); bin.resize(w.many); }
+            size_t at = 0;
+            for (i64 v = w.a; v <= w.b; ++v) {
+                const i64 from = box.start[static_cast<size_t>(v * box.nx + w.l)], len = box.start[static_cast<size_t>(v * box.nx + w.r + 1)] - from;
+                const double *ux = x.data() + from, *uy = y.data() + from;
+                double* o = d.data() + at;
+                for (i64 u = 0; u < len; ++u) { const double dx = ux[u] - x0, dy = uy[u] - y0; o[u] = dx * dx + dy * dy; }
+                if (t >= from && t < from + len) o[t - from] = std::numeric_limits<double>::infinity();
+                at += static_cast<size_t>(len);
+            }
+            // Within `sure` of the place nothing is missing.
+            const double sure = static_cast<double>(m) * box.side + inside;
+            const bool whole = w.a == 0 && w.b == box.ny - 1 && w.l == 0 && w.r == box.nx - 1;
+            const double limit = whole || sure > reach ? reach * reach : sure * sure, scale = BINS / limit * (1.0 - 0x1p-50);
+            for (size_t u = 0; u < w.many; ++u) bin[u] = static_cast<i32>(std::min(d[u] * scale, BINS + 0.0));
+            std::array<i32, BINS + 1> held{};
+            for (size_t u = 0; u < w.many; ++u) ++held[static_cast<size_t>(bin[u])];
+            i64 below = 0;
+            i32 c = 0;
+            while (c < BINS && below + held[static_cast<size_t>(c)] < k) below += held[static_cast<size_t>(c++)];
+            if (c < BINS) {
+                tie.clear();
+                for (size_t u = 0; u < w.many; ++u) if (bin[u] == c) tie.push_back(d[u]);
+                std::nth_element(tie.begin(), tie.begin() + (k - 1 - below), tie.end());
+                if (tie[static_cast<size_t>(k - 1 - below)] <= limit) { w.far = tie[static_cast<size_t>(k - 1 - below)]; break; }
+            }
+            if (whole || sure > reach) break;
+        }
+        return w;
+    }
+};
+
+// A place says nothing if fewer than k others lie within `reach`.  Otherwise r is the distance to the k-th, and every nearer one
+// with another gene adds row floor(steps * d / r) of `table`.  The sums of all places in a square of `step` pixels, halved since
+// both places of a pair count it, are rounded to 1/1024 and cut at `most`.  Asked are the squares in rows `from` to `to`; all
+// molecules within `reach` of them must be there.  Fills these rows of `gain`, adds to `seen` how many neighbors lie at every
+// distance, and returns how many squares were asked.
+inline i64 neighbors(In<float> X, In<float> Y, In<i32> gene, double Lx, double Ly, double gap, double reach, double px, i64 step,
+                     i64 from, i64 to, i32 k, In<i32> table, i32 most, In<i16> gain, In<i64> seen, int nt) {
+    const i64 n = X.size(), steps = table.ndim() == 2 ? table.shape(0) : 0, lanes = steps ? table.shape(1) : 0;
+    if (Y.size() != n || gene.size() != n || !(gap > 0.0) || !(reach > 0.0) || !(px > 0.0) || step < 1 || k < 1 || nt < 1 || steps < 1 ||
+        lanes < 1 || seen.size() != steps || gain.ndim() != 3 || gain.shape(2) != lanes || from < 0 || to < from || to > gain.shape(0)) {
+        throw std::invalid_argument("invalid neighbors support");
+    }
+    const i32* law = table.data();
+    const i64 rows = gain.shape(0), cols = gain.shape(1);
+    i16* out = gain.mutable_data() + from * cols * lanes;
+    i64* told = seen.mutable_data();
+    const float *xs = X.data(), *ys = Y.data();
+    const i32* gs = gene.data();
+    py::gil_scoped_release nogil;
+    i64 real = 0;
+    std::vector<Places::Spot> spot = Places::spots(xs, ys, gs, n, Lx, Ly, gap, reach, real);
+    const Places at(std::move(spot), real, gap, reach);
     const auto square = [&](double v, i64 size) { return std::min<i64>(static_cast<i64>((v + 0.5 * px) / px) / step, size - 1); };
     std::vector<i64> ask;
-    for (i64 i = 0; i < all; ++i) {
-        const Spot& s = spot[static_cast<size_t>(box.of[static_cast<size_t>(i)])];
-        px_[static_cast<size_t>(i)] = s.x; py_[static_cast<size_t>(i)] = s.y; pg_[static_cast<size_t>(i)] = s.g;
-        if (box.of[static_cast<size_t>(i)] < real) { const i64 r = square(s.y, rows); if (r >= from && r < to) ask.push_back(i); }
-    }
-    spot = {};
+    for (i64 i = 0; i < static_cast<i64>(at.x.size()); ++i) if (!at.image(i)) { const i64 r = square(at.y[static_cast<size_t>(i)], rows); if (r >= from && r < to) ask.push_back(i); }
     const i64 asked = static_cast<i64>(ask.size());
     std::vector<i32> own(static_cast<size_t>(asked * lanes), 0);
     const i64 wide = (lanes + 7) & ~i64(7);               // rows of whole vectors
@@ -114,58 +190,21 @@ inline i64 neighbors(In<float> X, In<float> Y, In<i32> gene, double Lx, double L
     std::vector<std::atomic<i64>> count(static_cast<size_t>(steps));
     for (auto& c : count) c.store(0, std::memory_order_relaxed);
     septum_mt::slices(nt, 0, asked, [&](int64_t lo, int64_t hi) {
-        constexpr int BINS = 256;
         std::vector<double> d, tie, root;
         std::vector<i32> g, bin, sum(static_cast<size_t>(wide));
         std::vector<i64> tally(static_cast<size_t>(steps), 0);
         i64 m = 1;
         for (i64 q = lo; q < hi; ++q) {
             const i64 t = ask[static_cast<size_t>(q)];
-            const double x = px_[static_cast<size_t>(t)], y = py_[static_cast<size_t>(t)];
-            const i64 row = box.row(y), col = box.col(x);
-            const double inx = x - box.x0 - static_cast<double>(col) * box.side, iny = y - box.y0 - static_cast<double>(row) * box.side;
-            const double inside = std::min(std::min(inx, box.side - inx), std::min(iny, box.side - iny));
-            double far = 0.0;                             // squared distance to the k-th
-            size_t many = 0;
-            for (m = std::max<i64>(1, m - 1);; ++m) {
-                const i64 a = std::max<i64>(0, row - m), b = std::min(box.ny - 1, row + m), l = std::max<i64>(0, col - m), r = std::min(box.nx - 1, col + m);
-                many = 0;
-                for (i64 v = a; v <= b; ++v) many += static_cast<size_t>(box.start[static_cast<size_t>(v * box.nx + r + 1)] - box.start[static_cast<size_t>(v * box.nx + l)]);
-                if (d.size() < many) { d.resize(many); g.resize(many); bin.resize(many); root.resize(many); }
-                size_t at = 0;
-                for (i64 v = a; v <= b; ++v) {
-                    const i64 from_ = box.start[static_cast<size_t>(v * box.nx + l)], len = box.start[static_cast<size_t>(v * box.nx + r + 1)] - from_;
-                    const double *ux = px_.data() + from_, *uy = py_.data() + from_;
-                    double* o = d.data() + at;
-                    for (i64 u = 0; u < len; ++u) { const double dx = ux[u] - x, dy = uy[u] - y; o[u] = dx * dx + dy * dy; }
-                    std::copy_n(pg_.data() + from_, len, g.data() + at);
-                    if (t >= from_ && t < from_ + len) o[t - from_] = std::numeric_limits<double>::infinity();
-                    at += static_cast<size_t>(len);
-                }
-                // Within `sure` of the place nothing is missing.
-                const double sure = static_cast<double>(m) * box.side + inside;
-                const bool whole = a == 0 && b == box.ny - 1 && l == 0 && r == box.nx - 1;
-                const double limit = whole || sure > reach ? reach * reach : sure * sure, scale = BINS / limit * (1.0 - 0x1p-50);
-                for (size_t u = 0; u < many; ++u) bin[u] = static_cast<i32>(std::min(d[u] * scale, BINS + 0.0));
-                std::array<i32, BINS + 1> held{};
-                for (size_t u = 0; u < many; ++u) ++held[static_cast<size_t>(bin[u])];
-                i64 below = 0;
-                i32 c = 0;
-                while (c < BINS && below + held[static_cast<size_t>(c)] < k) below += held[static_cast<size_t>(c++)];
-                if (c < BINS) {
-                    tie.clear();
-                    for (size_t u = 0; u < many; ++u) if (bin[u] == c) tie.push_back(d[u]);
-                    std::nth_element(tie.begin(), tie.begin() + (k - 1 - below), tie.end());
-                    if (tie[static_cast<size_t>(k - 1 - below)] <= limit) { far = tie[static_cast<size_t>(k - 1 - below)]; break; }
-                }
-                if (whole || sure > reach) break;
-            }
-            if (!(far > 0.0)) continue;
+            const Places::Window w = at.nearest(t, k, m, d, tie, bin);
+            if (!(w.far > 0.0)) continue;
             heard[static_cast<size_t>(q)] = 1;
-            const double scale = static_cast<double>(steps) / std::sqrt(far);
-            const i32 mine = pg_[static_cast<size_t>(t)];
+            at.gather(w, at.g, g);
+            if (root.size() < w.many) root.resize(w.many);
+            const double scale = static_cast<double>(steps) / std::sqrt(w.far);
+            const i32 mine = at.g[static_cast<size_t>(t)];
             size_t other = 0;
-            for (size_t u = 0; u < many; ++u) { root[other] = d[u]; other += static_cast<size_t>(d[u] < far) & static_cast<size_t>(g[u] != mine); }
+            for (size_t u = 0; u < w.many; ++u) { root[other] = d[u]; other += static_cast<size_t>(d[u] < w.far) & static_cast<size_t>(g[u] != mine); }
             for (size_t u = 0; u < other; ++u) bin[u] = std::min(static_cast<i32>(steps - 1), static_cast<i32>(std::sqrt(root[u]) * scale));
             std::fill(sum.begin(), sum.end(), 0);
             for (size_t u = 0; u < other; ++u) {
@@ -183,12 +222,168 @@ inline i64 neighbors(In<float> X, In<float> Y, In<i32> gene, double Lx, double L
     std::vector<std::uint8_t> some(static_cast<size_t>(cells), 0);
     for (i64 q = 0; q < asked; ++q) if (heard[static_cast<size_t>(q)]) {
         const size_t t = static_cast<size_t>(ask[static_cast<size_t>(q)]);
-        const i64 c = (square(py_[t], rows) - from) * cols + square(px_[t], cols);
+        const i64 c = (square(at.y[t], rows) - from) * cols + square(at.x[t], cols);
         some[static_cast<size_t>(c)] = 1;
         for (i64 v = 0; v < lanes; ++v) total[static_cast<size_t>(c * lanes + v)] += own[static_cast<size_t>(q * lanes + v)];
     }
     for (i64 c = 0; c < cells * lanes; ++c) out[c] = static_cast<i16>(std::clamp<i64>((total[static_cast<size_t>(c)] + 1024) >> 11, -32767, most));
     return static_cast<i64>(std::count(some.begin(), some.end(), std::uint8_t(1)));
+}
+
+// Memory straight from the system and back.  What a thread frees otherwise stays with that thread, megabytes for each of them.
+template <class T>
+struct Pages {
+    using value_type = T;
+    Pages() = default;
+    template <class U> Pages(const Pages<U>&) noexcept {}
+    static T* allocate(size_t n) {
+#ifdef _WIN32
+        return static_cast<T*>(::operator new(n * sizeof(T)));
+#else
+        void* p = mmap(nullptr, n * sizeof(T), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) throw std::bad_alloc();
+        return static_cast<T*>(p);
+#endif
+    }
+    static void deallocate(T* p, size_t n) noexcept {
+#ifdef _WIN32
+        (void)n;
+        ::operator delete(p);
+#else
+        munmap(p, n * sizeof(T));
+#endif
+    }
+    template <class U> bool operator==(const Pages<U>&) const noexcept { return true; }
+};
+
+// Which genes are near each other?  The field is cut into blocks of 8 x 8 squares.  Every place is held against those of its k
+// nearest that lie in its block and have another gene, both among the first `names`.  Such a pair weighs `law` at its distance, and
+// its surplus is that weight less the mean weight of all pairs of the place: names that are dealt to the places at random have none.
+// Without `score`: adds the weights of all pairs of two genes to `near` (a < b), and their surplus to `more` of either gene.
+// With it: tries every block with what all others teach.  `score` holds for two genes how much more they are near each other than
+// others, R (1 - QQ') R near R (1 - QQ') R with R = `root` on the diagonal and two `axes` Q; what the block itself added is taken
+// out.  Fills `told`, for every block: the sum of surplus times score over all pairs of genes, and the sum of its squares.
+inline void pairs(In<float> X, In<float> Y, In<i32> gene, double Lx, double Ly, double gap, double reach, double px, i64 step, i64 from,
+                  i64 to, i32 k, i64 rows, i64 cols, In<i32> law, i64 names, In<i64> near, In<i64> more, In<double> score, In<double> root,
+                  In<double> axes, In<double> told, int nt) {
+    const i64 n = X.size(), steps = law.size(), high = (rows + 7) >> 3, wide = (cols + 7) >> 3;
+    const bool learn = score.size() == 0;
+    if (Y.size() != n || gene.size() != n || !(gap > 0.0) || !(reach > 0.0) || !(px > 0.0) || step < 1 || k < 1 || nt < 1 || steps < 1 || names < 1 ||
+        rows < 1 || cols < 1 || from < 0 || to < from || to > rows || (from & 7) || ((to & 7) && to != rows) ||
+        (learn ? near.size() != names * names || more.size() != names
+               : score.size() != names * names || root.size() != names || axes.size() != 2 * names || told.size() != 2 * high * wide)) {
+        throw std::invalid_argument("invalid pairs support");
+    }
+    const float *xs = X.data(), *ys = Y.data();
+    const i32 *gs = gene.data(), *weigh = law.data();
+    i64 *table = learn ? near.mutable_data() : nullptr, *extra = learn ? more.mutable_data() : nullptr;
+    const double *S = score.data(), *R = root.data(), *Q = axes.data();
+    double* out = learn ? nullptr : told.mutable_data();
+    py::gil_scoped_release nogil;
+    i64 real = 0;
+    std::vector<Places::Spot> spot = Places::spots(xs, ys, gs, n, Lx, Ly, gap, reach, real);
+    const Places at(std::move(spot), real, gap, reach);
+    const auto square = [&](double v, i64 size) { return std::min<i64>(static_cast<i64>((v + 0.5 * px) / px) / step, size - 1); };
+    const i64 first = (from >> 3) * wide, blocks = (((to + 7) >> 3) * wide) - first;
+    std::vector<i32> block(at.x.size(), -1);              // -1: an image, or a gene too rare
+    std::vector<i64> start(static_cast<size_t>(std::max<i64>(blocks, 0)) + 1, 0), list;
+    for (size_t i = 0; i < block.size(); ++i) if (!at.image(static_cast<i64>(i)) && at.g[i] < names) {
+        const i64 r = square(at.y[i], rows);
+        if (r < from || r >= to) continue;
+        block[i] = static_cast<i32>((r >> 3) * wide + (square(at.x[i], cols) >> 3) - first);
+        ++start[static_cast<size_t>(block[i]) + 1];
+    }
+    for (size_t b = 0; b + 1 < start.size(); ++b) start[b + 1] += start[b];
+    list.resize(static_cast<size_t>(start.back()));
+    { std::vector<i64> next(start.begin(), start.end() - 1); for (size_t i = 0; i < block.size(); ++i) if (block[i] >= 0) list[static_cast<size_t>(next[static_cast<size_t>(block[i])]++)] = static_cast<i64>(i); }
+    constexpr i64 SHARDS = 64;
+    std::array<std::mutex, SHARDS> gate;                  // one for every 64th of the genes
+    std::mutex last;
+    septum_mt::dynamic_pool(nt, blocks, [&](std::atomic<i64>& cursor) {
+        struct Pair { i32 a, b; i64 w, s; };              // two genes, weight and surplus
+        std::vector<Pair, Pages<Pair>> pair, sorted;
+        std::vector<double> d, tie, qx(static_cast<size_t>(2 * names), 0.0);
+        std::vector<i32> g, bin, home, touched;
+        std::vector<i64> upto(static_cast<size_t>(names) + 1), w(static_cast<size_t>(names), 0), s(static_cast<size_t>(names), 0), mine(static_cast<size_t>(names), 0);
+        std::vector<std::uint8_t> on(static_cast<size_t>(names), 0);
+        // One entry for every pair of genes, in their order.
+        const auto merge = [&] {
+            std::fill(upto.begin(), upto.end(), 0);
+            for (const Pair& p : pair) ++upto[static_cast<size_t>(p.a) + 1];
+            for (size_t a = 0; a + 1 < upto.size(); ++a) upto[a + 1] += upto[a];
+            sorted.resize(pair.size());
+            for (const Pair& p : pair) sorted[static_cast<size_t>(upto[static_cast<size_t>(p.a)]++)] = p;
+            pair.clear();
+            for (size_t i = 0; i < sorted.size();) {
+                const i32 a = sorted[i].a;
+                touched.clear();
+                for (; i < sorted.size() && sorted[i].a == a; ++i) {
+                    const size_t b = static_cast<size_t>(sorted[i].b);
+                    if (!on[b]) { on[b] = 1; touched.push_back(sorted[i].b); }
+                    w[b] += sorted[i].w; s[b] += sorted[i].s;
+                }
+                std::sort(touched.begin(), touched.end());
+                for (const i32 b_ : touched) { const size_t b = static_cast<size_t>(b_); pair.push_back({a, b_, w[b], s[b]}); w[b] = s[b] = 0; on[b] = 0; }
+            }
+        };
+        i64 m = 1;
+        for (i64 q; (q = cursor.fetch_add(1, std::memory_order_relaxed)) < blocks;) {
+            pair.clear();
+            size_t room = size_t(1) << 16;
+            for (i64 j = start[static_cast<size_t>(q)]; j < start[static_cast<size_t>(q) + 1]; ++j) {
+                const i64 t = list[static_cast<size_t>(j)];
+                const Places::Window v = at.nearest(t, k, m, d, tie, bin);
+                if (!(v.far > 0.0)) continue;
+                at.gather(v, at.g, g); at.gather(v, block, home);
+                const double scale = static_cast<double>(steps) / std::sqrt(v.far);
+                const i32 me = at.g[static_cast<size_t>(t)];
+                const size_t old = pair.size();
+                i64 all = 0;
+                for (size_t u = 0; u < v.many; ++u) if (home[u] == q && d[u] < v.far && g[u] != me) {
+                    const i64 e = weigh[std::min(static_cast<i64>(std::sqrt(d[u]) * scale), steps - 1)];
+                    pair.push_back({std::min(me, g[u]), std::max(me, g[u]), e, 0});
+                    all += e;
+                }
+                const i64 many = static_cast<i64>(pair.size() - old);
+                if (!many) continue;
+                const i64 mean = (2 * all + many) / (2 * many);
+                for (size_t u = old; u < pair.size(); ++u) pair[u].s = pair[u].w - mean;
+                if (pair.size() > room) { merge(); room = std::max(room, 2 * pair.size()); }
+            }
+            if (pair.empty()) continue;
+            merge();
+            if (learn) {
+                size_t i = 0;
+                for (i64 h = 0; h < SHARDS && i < pair.size(); ++h) {
+                    const i64 end = (h + 1) * names / SHARDS;
+                    if (pair[i].a >= end) continue;
+                    const std::lock_guard<std::mutex> hold(gate[static_cast<size_t>(h)]);
+                    for (; i < pair.size() && pair[i].a < end; ++i) table[pair[i].a * names + pair[i].b] += pair[i].w;
+                }
+                for (const Pair& p : pair) { mine[static_cast<size_t>(p.a)] += p.s; mine[static_cast<size_t>(p.b)] += p.s; }
+                continue;
+            }
+            const auto own = [&](const Pair& p) { return static_cast<double>(p.w) * R[p.a] * R[p.b]; };
+            for (const Pair& p : pair) {
+                const double x = own(p);
+                for (i64 e = 0; e < 2; ++e) { qx[static_cast<size_t>(e * names + p.a)] += Q[e * names + p.b] * x; qx[static_cast<size_t>(e * names + p.b)] += Q[e * names + p.a] * x; }
+            }
+            double c[2][2] = {{0.0, 0.0}, {0.0, 0.0}}, sum = 0.0, square_sum = 0.0;
+            for (i64 e = 0; e < 2; ++e) for (i64 f = 0; f < 2; ++f) for (i64 a = 0; a < names; ++a) c[e][f] += qx[static_cast<size_t>(e * names + a)] * Q[f * names + a];
+            for (const Pair& p : pair) {
+                double y = own(p);
+                for (i64 e = 0; e < 2; ++e) {
+                    y -= Q[e * names + p.a] * qx[static_cast<size_t>(e * names + p.b)] + Q[e * names + p.b] * qx[static_cast<size_t>(e * names + p.a)];
+                    for (i64 f = 0; f < 2; ++f) y += Q[e * names + p.a] * c[e][f] * Q[f * names + p.b];
+                }
+                const double v = static_cast<double>(p.s) * (S[p.a * names + p.b] - y * R[p.a] * R[p.b]);
+                sum += v; square_sum += v * v;
+            }
+            for (const Pair& p : pair) for (i64 e = 0; e < 2; ++e) qx[static_cast<size_t>(e * names + p.a)] = qx[static_cast<size_t>(e * names + p.b)] = 0.0;
+            out[2 * (first + q)] = sum; out[2 * (first + q) + 1] = square_sum;
+        }
+        if (learn) { const std::lock_guard<std::mutex> hold(last); for (size_t a = 0; a < mine.size(); ++a) extra[a] += mine[a]; }
+    });
 }
 
 // --- All divisions of a field into tissue and noise that a tree of squares allows ---

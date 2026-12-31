@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.28.1] - 2026-12-31
+
+A repair of faults in 0.28.0. It also makes the package smaller and easier to install.
+
+### False cells
+- **Molecules that are read several times under other names are no longer taken for cells.** In 0.28.0 noise in which a tenth of the molecules is read three times, a few tenths of a micrometer apart, was filled with cells: up to 1.3 million on a blurred CosMx slide, 70,000 in a 3D box with 200,000 molecules. Now there are none, with and without nuclei, in memory and from disk, in all 126 fields and six slides that were tried. Molecules that lie close together count as cells only if the genes that go together in one part of the field do so in the others.
+- **The price: small thin fields with one kind of cells.** Without votes from the density, a field in which all cells are of one kind and hold about ten molecules or fewer now often has no cells, even if some nuclei are given (if half of them are, their cells stay). 256 cells with 12 molecules each are lost, 1,024 are found; with 5 molecules hardly any are. With several kinds of cells little is lost.
+- **Thin tissue loses a part of what 0.28.0 had gained.** F1 without nuclei, mean of eight tissues: at a tenth of the depth 0.490 to 0.486, at a thirtieth 0.434 to 0.421, at a hundredth 0.331 to 0.264 (0.27.0: 0.435, 0.323, 0.189). At full depth and at a third nothing changes. Single sets lose all their cells: 2 of 156 at a tenth, 4 at a thirtieth, 19 of 150 at a hundredth.
+
+### In 3D, without nuclei
+- **Cells below or above a slab of loose molecules are found.** 200 cells under a slab of 80,000 molecules: none in 0.28.0, all now. Under 40,000: F1 0.885 to 0.998, and no molecule of the slab is assigned.
+- **Cells above each other are told apart more often.** Three layers 9 um apart: 0.813 to 0.931; eight layers: 0.035 to 0.917.
+- **Worse: sheets of cells that are bent, with loose molecules above them.** One of ten simulated sheets bent by 5 um, and two of ten bent by 7.5 um, are now cut into layers (mean F1 0.932 to 0.905 and to 0.879). Four layers with a third of all molecules loose: 0.754 to 0.703.
+- **Not repaired: dense brain sections.** Five of 105 real tiles, with 5 to 7 million molecules each, are cut into more than a hundred layers, and F1 is 0.05 to 0.10; without the third coordinate it is 0.61 to 0.66. This was so in 0.28.0. Leave the third coordinate out there if no nuclei are given.
+- **The plain reference now has the third dimension without nuclei.** Until now it took such fields for flat, so that it did not give the same cells as the compiled program (none in place of 217 in one stack). The statement that they always agree was wrong there. They agree now, bit for bit.
+
+### Installing and running
+- **Built packages for Linux and macOS**, Python 3.10 to 3.13. The compiled modules take 5.2 MB in place of 85 MB, and the sources are only in the source package.
+- **Plain text tables need no other package.** `.csv`, `.tsv`, `.gem` and their `.gz` are read without pandas, in memory and with `--stream`. For Parquet the program says what to install.
+- **The same table in memory and from disk:** the same columns (`row_index`, `transcript_id`, `x`, `y`, `z`, `gene`, `cell_id`, `posterior`, `is_noise`), and the same numbers for cells that are named by text.
+- **Impossible numbers are refused** (exit code 2): `--min-qv nan`, pixel sizes and z steps that are not above zero. `-o -` no longer makes a folder named `-`.
+- **`save_geojson("....geojson.gz")` is really packed.** `save_spatialdata()` writes beside the old store and changes them at the end, refuses to replace a file, and says so if `zarr` is missing.
+- **`.pbx` files:** `filter_controls`, `pixel_size_um` and `z_step_um` work there, too. Column names, which such files do not have, are refused.
+
+### Speed and memory
+- The same on whole slides (60 runs, 1,232 s and 1,231 s), and the same memory on a section with 53 million molecules (437 MB from disk on 8 threads). Small fields in which the genes in the crowds are asked for take up to 0.3 s longer and up to 128 MB more, for the table of genes (with a panel of 5,000 genes, 71 to 175 MB from disk).
+- Not repaired: a colon slide with 18 million molecules takes 2.3 GB from disk without nuclei, as in 0.28.0. The other whole slides stay below 0.6 GB.
+
+### For those who check
+- Open empirical constants: 15 (13 before). The two new ones matter in the thinnest tissue only (`C3_CONSTANT_AUDIT.md`, section 1j).
+- New tests: `tests/test_v0281_optical_triplets.py`, `tests/test_v0281_depth.py`, `tests/test_v0281_io.py`, `tests/wheel_smoke.py`. In `tests/test_partial_nuclei.py` seven tests had fields with one kind of cells; they now have four kinds, and what they ask for is the same.
+
 ## [0.28.0] - 2026-12-30
 
 ### Blind confirmation on human colon cancer

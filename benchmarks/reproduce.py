@@ -15,7 +15,6 @@ import argparse
 import json
 import math
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -219,26 +218,34 @@ def _make_synthetic_tissue(seed: int = 2026) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
     n_genes = 60
     n_types = 6
-    profiles = rng.dirichlet(np.full(n_genes, 0.25), size=n_types)
+    # Genes 0..14 are nuclear-enriched across cell types; genes 15..59 are cell-type-specific cytoplasmic markers
+    nuc_prof = rng.dirichlet(np.concatenate([np.full(15, 2.0), np.full(45, 0.04)]), size=n_types)
+    cyto_prof = rng.dirichlet(np.concatenate([np.full(15, 0.04), np.full(45, 0.35)]), size=n_types)
     xs, ys, gs, gt, pr = [], [], [], [], []
     cid = 0
-    # 10x10 grid of cells with two distinct physical cell radii (4.5 um and 8.0 um)
+    # 10x10 grid of cells with two distinct physical cell radii (4.8 um and 8.0 um)
     for row in range(10):
         for col in range(10):
             cid += 1
             ctype = (row * 3 + col) % n_types
-            cx = col * 18.0 + rng.normal(0.0, 1.4)
-            cy = row * 18.0 + rng.normal(0.0, 1.4)
+            cx = col * 20.0 + rng.normal(0.0, 1.2)
+            cy = row * 20.0 + rng.normal(0.0, 1.2)
             rad = 8.0 if ctype in (0, 1) else 4.8
             nuc_rad = 2.6 if ctype in (0, 1) else 2.0
-            m = int(rng.poisson(140 if ctype in (0, 1) else 90))
+            m = int(rng.poisson(150 if ctype in (0, 1) else 100))
             th = rng.uniform(0.0, 2.0 * math.pi, m)
             r = rad * np.sqrt(rng.random(m))
             x = cx + r * np.cos(th)
             y = cy + r * np.sin(th)
-            g = rng.choice(n_genes, size=m, p=profiles[ctype]).astype(np.int32)
+            phys_nuc = r <= nuc_rad
+            g = np.empty(m, dtype=np.int32)
+            n_in = int(phys_nuc.sum())
+            if n_in:
+                g[phys_nuc] = rng.choice(n_genes, size=n_in, p=nuc_prof[ctype])
+            if m - n_in:
+                g[~phys_nuc] = rng.choice(n_genes, size=m - n_in, p=cyto_prof[ctype])
             # Leave type 5 completely unstained to test partial-prior discovery
-            in_nuc = (r <= nuc_rad) & (ctype != 5)
+            in_nuc = phys_nuc & (ctype != 5)
             xs.append(x); ys.append(y); gs.append(g)
             gt.append(np.full(m, cid, dtype=np.int64))
             pr.append(np.where(in_nuc, cid, 0).astype(np.int64))
@@ -378,16 +385,13 @@ def _download_xenium_transcripts(name: str, spec: dict[str, str], data_dir: Path
 
 
 def run_all(data_dir: Path, datasets: list[str] | None, n_threads: int = 0) -> dict[str, Any]:
-    """Download official CC BY 4.0 Xenium multimodal slides and benchmark SEPTUM vs Voronoi (+ optional ProSeg/Baysor)."""
+    """Download official CC BY 4.0 Xenium multimodal slides and benchmark SEPTUM against 5 um Voronoi nuclear expansion."""
     t0 = time.perf_counter()
     nulls = run_null_suite(n_threads=n_threads)
     selected = datasets or list(PUBLIC_DATASETS.keys())
 
     # Report optional external incumbents on PATH without requiring them
-    incumbents = {tool: shutil.which(tool) for tool in ("proseg", "baysor")}
-    for tool, path in incumbents.items():
-        if path is None:
-            print(f"[hint] Optional baseline '{tool}' not found on PATH; skipping (install '{tool}' to include it).", flush=True)
+    print("[info] Benchmarking SEPTUM (prior-guided and stain-free) against 5 um Voronoi nuclear expansion.", flush=True)
 
     results: dict[str, Any] = {}
     for name in selected:

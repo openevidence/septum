@@ -876,6 +876,9 @@ PYBIND11_MODULE(_core, m) {
     m.def("neighbors", &crowd::neighbors, nc("X"), nc("Y"), nc("gene"), py::arg("Lx"), py::arg("Ly"), py::arg("gap"), py::arg("reach"),
           py::arg("px"), py::arg("step"), py::arg("first"), py::arg("last"), py::arg("k"), nc("table"), py::arg("most"), nc("gain"), nc("seen"),
           py::arg("threads"));
+    m.def("pairs", &crowd::pairs, nc("X"), nc("Y"), nc("gene"), py::arg("Lx"), py::arg("Ly"), py::arg("gap"), py::arg("reach"), py::arg("px"),
+          py::arg("step"), py::arg("first"), py::arg("last"), py::arg("k"), py::arg("rows"), py::arg("cols"), nc("law"), py::arg("names"),
+          nc("near"), nc("more"), nc("score"), nc("root"), nc("axes"), nc("told"), py::arg("threads"));
     m.def("regions", &crowd::regions, nc("gain"), py::arg("first"), py::arg("strengths"), nc("power"), nc("prior"), nc("change"), nc("shift"),
           nc("weight"), nc("noise"), py::arg("threads"));
     m.def("trim_heap", &accel::trim_heap);

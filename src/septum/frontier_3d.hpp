@@ -540,6 +540,11 @@ struct Predicate {
                 }
             }
         }
+        // Outside the field lies an empty layer.
+        for (int b : {0, 2}) {
+            const i64 z = center + (b - 1) * rad;
+            if (z < 0 || z >= a.L) { A[b] = Integer(); P[b] = Integer(1); }
+        }
         const int sign = compare(A[1], A[0]);
         if (sign == 0 || sign != compare(A[1], A[2])) return 0;
         for (int b : {0, 2}) if (sign != compare(A[1] * P[b], A[b] * P[1])) return 0;
@@ -579,7 +584,6 @@ inline py::tuple depth_votes_stream(
         std::vector<double> raw(mass.begin(), mass.end()), profile(mass.size());
         for (i64 z = 0; z < L; ++z) axial_ring(K, raw.data(), L, L, 2, z, profile.data() + 2 * z);
         const i64 n_xy = ny0 * nx0;
-        const i64 aligned = rad + (border != rad % 2);
         const i64 n1 = diameter(L, K.mz()), n2 = diameter(L, rad);
         const i64 min_band = std::max<i64>(1, K.mz() + 1);
         const i64 z_chunks = (n_xy < threads && L >= 2 * min_band)
@@ -592,7 +596,7 @@ inline py::tuple depth_votes_stream(
         std::vector<std::vector<std::array<i64, 3>>> chunk_votes(static_cast<size_t>(n_tasks));
         septum_mt::dynamic_pool(threads, n_tasks, [&](std::atomic<i64>& next) {
             Buffer b;
-            std::vector<double> twoD, threeD;
+            std::vector<double> twoD, threeD, nothing;
             for (i64 task; (task = next.fetch_add(1)) < n_tasks;) {
                 const i64 t = task / z_chunks, zc = task % z_chunks;
                 const i64 y = (t / nx0) * tile, x = (t % nx0) * tile;
@@ -612,26 +616,29 @@ inline py::tuple depth_votes_stream(
                 auto& votes = chunk_votes[static_cast<size_t>(task)];
                 votes.assign(static_cast<size_t>(n_sites / 2), {});
                 i64 known = z2_lo;
-                for (i64 z = z3_lo; z < z_b; ++z) {
+                // Every layer is asked, those at the ends against an empty layer outside.
+                nothing.assign(static_cast<size_t>(n_sites), 0.0);
+                for (i64 z = z3_lo; z < (z_b == L ? L + rad : z_b); ++z) {
                     const i64 upto = std::min(z + std::min(K.mz(), L - 1), L - 1);
                     while (known <= upto) {
                         cross_plane(source, known, step, ny_t, nx_t, twoD.data() + (known % n1) * n_sites);
                         ++known;
                     }
                     auto plane = [&](i64 idx) { return threeD.data() + (idx % n2) * n_sites; };
-                    axial_ring(K, twoD.data(), L, n1, n_sites, z, plane(z));
+                    if (z < L) axial_ring(K, twoD.data(), L, n1, n_sites, z, plane(z));
                     if (z < z_a) continue;
                     const i64 center = z - rad;
-                    if (center < aligned || center % 2 != border) continue;
-                    const double *mid = plane(center), *lo = plane(center - rad), *hi = plane(z);
+                    if (center < 0 || center % 2 != border) continue;
+                    const bool below = center >= rad, above = z < L;
+                    const double *mid = plane(center), *lo = below ? plane(center - rad) : nothing.data(), *hi = above ? plane(z) : nothing.data();
                     auto sign = [&](i64 j) {
                         const i64 l = 2 * center + (j & 1);
                         const double c = mid[j], u = lo[j], d = hi[j], p = profile[l];
                         if (pred.factor) {
                             const auto a = pred.possible(c, u), b = pred.possible(c, d);
                             if (!(a & b)) return 0;
-                            const auto f = pred.possible(c * profile[l - 2 * rad], u * p);
-                            const auto t = pred.possible(c * profile[l + 2 * rad], d * p);
+                            const auto f = pred.possible(c * (below ? profile[l - 2 * rad] : 1.0), u * p);
+                            const auto t = pred.possible(c * (above ? profile[l + 2 * rad] : 1.0), d * p);
                             if (!(a & b & f & t)) return 0;
                             if ((a | b | f | t) == 1) return 1;
                             if ((a | b | f | t) == 2) return -1;
