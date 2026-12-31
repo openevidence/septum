@@ -348,146 +348,6 @@ inline bool axis_connected(Buf<double> values, double room) {
     return true;
 }
 
-// --- Bounding-box-pruned 2D/3D nearest-nucleus lookup (single & joint 2D+3D) ---
-struct BestHit {
-    double cost = std::numeric_limits<double>::infinity();
-    i32 answer = -1;
-    void offer(double d, i32 rank) {
-        if (d < cost || (d == cost && rank < answer)) {
-            cost = d;
-            answer = rank;
-        }
-    }
-    bool open(double bound) const { return answer < 0 || bound <= cost; }
-};
-
-struct BoxFrame {
-    float x0, x1, y0, y1, z0, z1;
-    i32 start, end;
-    static double outside(double t, double lo, double hi) {
-        return t < lo ? lo - t : (t > hi ? t - hi : 0.0);
-    }
-};
-
-struct NucCatalog {
-    const float *x, *y, *z;
-    const i32* label;
-    const i64* start;
-    const i64 n, nx, ny;
-    const double side;
-    std::vector<i32> lookup;
-    std::vector<BoxFrame> blocks;
-    std::vector<i32> ids;
-
-    NucCatalog(const float* u, const float* v, const float* height, const i32* labs, const i64* first,
-               i64 size, i64 width, i64 rows, double unit)
-        : x(u), y(v), z(height), label(labs), start(first),
-          n(size), nx(width), ny(rows), side(unit), lookup(static_cast<size_t>(width * rows), -1) {}
-
-    void index(int nt) {
-        const i64 nc = nx * ny;
-        const size_t occupied = static_cast<size_t>(std::count_if(label, label + n, [](i32 q) { return q >= 0; }));
-        blocks.reserve(std::min<size_t>(occupied, static_cast<size_t>(nc)));
-        i64 count = 0;
-        for (i64 j = 0; j < nc; ++j) {
-            const i64 begin = count;
-            for (i64 t = start[j]; t < start[j + 1]; ++t) count += (label[t] >= 0);
-            if (count == begin) continue;
-            lookup[j] = static_cast<i32>(blocks.size());
-            blocks.push_back({0.f, 0.f, 0.f, 0.f, 0.f, 0.f, static_cast<i32>(begin), static_cast<i32>(count)});
-        }
-        ids.resize(static_cast<size_t>(count));
-        auto less = [&](i32 a, i32 b) {
-            if (x[a] != x[b]) return x[a] < x[b];
-            if (y[a] != y[b]) return y[a] < y[b];
-            if (z && z[a] != z[b]) return z[a] < z[b];
-            if (label[a] != label[b]) return label[a] < label[b];
-            return a < b;
-        };
-        auto same = [&](i32 a, i32 b) { return x[a] == x[b] && y[a] == y[b] && (!z || z[a] == z[b]); };
-        septum_mt::slices(nt, 0, nc, [&](i64 lo, i64 hi) {
-            for (i64 j = lo; j < hi; ++j) {
-                if (lookup[j] < 0) continue;
-                auto& box = blocks[lookup[j]];
-                i32 p = box.start;
-                if (p == box.end) continue;
-                for (i64 q = start[j]; q < start[j + 1]; ++q) {
-                    if (label[q] >= 0) ids[p++] = static_cast<i32>(q);
-                }
-                std::sort(ids.begin() + box.start, ids.begin() + box.end, less);
-                i32 k = box.start, t = ids[k];
-                box.x0 = x[t];
-                box.x1 = x[ids[p - 1]];
-                box.y0 = box.y1 = y[t];
-                box.z0 = box.z1 = z ? z[t] : 0.f;
-                for (i32 q = k; q < p;) {
-                    const i32 i = ids[q];
-                    i32 end = q + 1;
-                    while (end < p && same(ids[end], i)) ++end;
-                    ids[k++] = i;
-                    if (q + 1 < end) ids[k++] = ids[q + 1];
-                    box.y0 = std::min(box.y0, y[i]);
-                    box.y1 = std::max(box.y1, y[i]);
-                    if (z) {
-                        box.z0 = std::min(box.z0, z[i]);
-                        box.z1 = std::max(box.z1, z[i]);
-                    }
-                    q = end;
-                }
-                box.end = k;
-            }
-        });
-    }
-
-    template <bool planar, bool spatial>
-    std::pair<BestHit, BestHit> query(i32 i) const {
-        BestHit a, b;
-        if (ids.size() <= static_cast<size_t>(label[i] >= 0)) return {a, b};
-        const double px = x[i], py = y[i], zval = spatial ? z[i] : 0.0;
-        const i64 u = std::clamp<i64>(static_cast<i64>(px / side), 0, nx - 1);
-        const i64 v = std::clamp<i64>(static_cast<i64>(py / side), 0, ny - 1);
-        const i64 far = std::max(nx, ny);
-        for (i64 r = 0; r <= far; ++r) {
-            const double dist = static_cast<double>(r - 1) * side, lower = dist * dist;
-            const bool A = planar && (!r || a.open(lower));
-            const bool B = spatial && (!r || b.open(lower));
-            if (!A && !B) break;
-            auto look = [&](i64 row, i64 col) {
-                const i32 local = lookup[row * nx + col];
-                if (local < 0) return;
-                const auto& box = blocks[local];
-                const double dx = BoxFrame::outside(px, box.x0, box.x1);
-                const double dy = BoxFrame::outside(py, box.y0, box.y1);
-                const double dz = spatial ? BoxFrame::outside(zval, box.z0, box.z1) : 0.0;
-                const double lb = dx * dx + dy * dy;
-                if ((!A || lb > a.cost) && (!B || lb + dz * dz > b.cost)) return;
-                for (i32 j = box.start; j < box.end; ++j) {
-                    const i32 q = ids[j];
-                    if (q == i) continue;
-                    const double ex = static_cast<double>(x[q]) - px;
-                    const double ey = static_cast<double>(y[q]) - py;
-                    const double cost = ex * ex + ey * ey;
-                    if (A) a.offer(cost, label[q]);
-                    if (B) {
-                        const double ez = static_cast<double>(z[q]) - zval;
-                        b.offer(cost + ez * ez, label[q]);
-                    }
-                }
-            };
-            for (i64 yb = std::max<i64>(0, v - r); yb <= std::min(ny - 1, v + r); ++yb) {
-                if (yb == v - r || yb == v + r) {
-                    for (i64 xa = std::max<i64>(0, u - r); xa <= std::min(nx - 1, u + r); ++xa) look(yb, xa);
-                } else {
-                    if (u - r >= 0) look(yb, u - r);
-                    if (u + r < nx) look(yb, u + r);
-                }
-            }
-        }
-        return {a, b};
-    }
-};
-
-
 // --- Exact bottom-up bounding-box quadtree 2D/3D nearest-nucleus lookup ---
 // Bounds are formed strictly from real candidate coordinates with exterior
 // strip certificates; 100% bit-exact (including self-exclusion and label ties).
@@ -941,27 +801,13 @@ inline py::tuple nearest_visit(
     {
         py::gil_scoped_release go;
         if (n > 0) {
+            // However far the nearest nucleus is, the tree finds it in few steps: whole parts of a slide may have none.
             if (has_z) {
                 NearTree<3>(X.data(), Y.data(), Z.data(), label, n, start.data(), nx, ny)
                     .run(n, active, other, joint, keep, d, out, p, aux, match2, match3, nt);
             } else {
-                // Parallel flat 2D cell-box scan (zero quadtree build overhead, 100% bit-identical to NearTree<2>!)
-                NucCatalog lib(X.data(), Y.data(), nullptr, label, start.data(), n, nx, ny, side);
-                lib.index(nt);
-                constexpr i64 span = 4096;
-                septum_mt::dynamic_pool(nt, (n + span - 1) / span, [&](std::atomic<i64>& next) {
-                    for (i64 a; (a = next.fetch_add(1) * span) < n;) {
-                        for (i32 i = static_cast<i32>(a); i < std::min(n, a + span); ++i) {
-                            BestHit hit;
-                            if (label[i] >= 0 && !other) hit = {0.0, label[i]};
-                            else if (active[i]) hit = lib.query<true, false>(i).first;
-                            if (keep) {
-                                d[i] = static_cast<float>(hit.cost);
-                                out[i] = hit.answer;
-                            }
-                        }
-                    }
-                });
+                NearTree<2>(X.data(), Y.data(), nullptr, label, n, start.data(), nx, ny)
+                    .run(n, active, other, false, keep, d, out, p, aux, match2, match3, nt);
             }
         }
     }
@@ -1654,10 +1500,18 @@ inline py::tuple hill_genes(Buf<i32> gene, Buf<i32> hill, Buf<bool> inner, Buf<d
         max_g = std::max(max_g, gp[i]);
     }
     std::partial_sum(first.begin(), first.end(), first.begin());
-    std::unique_ptr<i64[]> at(new i64[static_cast<std::size_t>(first.back())]);  // the molecules, hill by hill
+    // The molecules, hill by hill, in four bytes each where that is enough.
+    const bool few = n <= static_cast<i64>(std::numeric_limits<std::uint32_t>::max());
+    const auto on_hills = static_cast<std::size_t>(first.back());
+    std::unique_ptr<std::uint32_t[]> at4(few ? new std::uint32_t[on_hills] : nullptr);
+    std::unique_ptr<i64[]> at8(few ? nullptr : new i64[on_hills]);
     {
         std::vector<i64> next(first.begin(), first.end() - 1);
-        for (i64 i = 0; i < n; ++i) if (hp[i] >= 0) at[static_cast<std::size_t>(next[static_cast<std::size_t>(hp[i])]++)] = i;
+        for (i64 i = 0; i < n; ++i) {
+            if (hp[i] < 0) continue;
+            const auto j = static_cast<std::size_t>(next[static_cast<std::size_t>(hp[i])]++);
+            if (few) at4[j] = static_cast<std::uint32_t>(i); else at8[j] = i;
+        }
     }
     constexpr i64 span = 64;
     // Runs over the hills; `done` gets every hill with its genes in order and their two sums.
@@ -1670,7 +1524,7 @@ inline py::tuple hill_genes(Buf<i32> gene, Buf<i32> hill, Buf<bool> inner, Buf<d
                 for (i64 h = b; h < std::min(nh, b + span); ++h) {
                     seen.clear();
                     for (i64 j = first[static_cast<std::size_t>(h)]; j < first[static_cast<std::size_t>(h) + 1]; ++j) {
-                        const i64 i = at[static_cast<std::size_t>(j)];
+                        const i64 i = few ? static_cast<i64>(at4[static_cast<std::size_t>(j)]) : at8[static_cast<std::size_t>(j)];
                         const auto g = static_cast<std::size_t>(gp[i]);
                         if (!has[g]) {
                             has[g] = 1;
@@ -1714,14 +1568,18 @@ inline py::tuple hill_genes(Buf<i32> gene, Buf<i32> hill, Buf<bool> inner, Buf<d
 
 
 // --- The points nearest to a point, its own left out ---
-// The points lie in bins of about four.  Rings of bins are read until none beyond them can be nearer.  Ties go to the lower
-// index.
+// The points lie in bins of about four, and squares of 2 x 2 bins, of 4 x 4 and so on tell which of them hold any.  The nearest
+// square is always looked into first, and none that is farther than the k-th point so far: wide places without points cost
+// nothing.  Ties go to the lower index.
 struct Nearby {
     using Hit = std::pair<double, i64>;
     const double* p;
     i64 m = 0, nx = 1, ny = 1;
-    double x0 = std::numeric_limits<double>::infinity(), y0 = x0, side = 1.0;
+    double x0 = std::numeric_limits<double>::infinity(), y0 = x0, z0 = x0, z1 = -x0, side = 1.0;
+    double slack = 0.0;                    // a point may lie outside of its bin by rounding
     std::vector<i64> start, of;
+    struct Level { i64 nx, ny; std::vector<u8> held; };
+    std::vector<Level> level;
     i64 bin(double x, double lo, i64 size) const {
         if (size <= 1 || !(x > lo)) return 0;
         const double t = std::floor((x - lo) / side);
@@ -1733,6 +1591,7 @@ struct Nearby {
             ++m;
             x0 = std::min(x0, p[i * 3]); x1 = std::max(x1, p[i * 3]);
             y0 = std::min(y0, p[i * 3 + 1]); y1 = std::max(y1, p[i * 3 + 1]);
+            z0 = std::min(z0, p[i * 3 + 2]); z1 = std::max(z1, p[i * 3 + 2]);
         }
         const double wide = m ? x1 - x0 : 0.0, tall = m ? y1 - y0 : 0.0, some = 4.0 / std::max<double>(static_cast<double>(m), 1.0);
         side = std::max(std::sqrt(wide * tall * some), std::max(wide, tall) * some);
@@ -1746,11 +1605,23 @@ struct Nearby {
         std::partial_sum(start.begin(), start.end(), start.begin());
         std::vector<i64> next(start.begin(), start.end() - 1);
         for (i64 i = 0; i < all; ++i) if (on[i]) of[static_cast<size_t>(next[cell(i)]++)] = i;
+        if (m) slack = 8.0 * std::numeric_limits<double>::epsilon() * std::max({std::abs(x0), std::abs(x1), std::abs(y0), std::abs(y1), side});
+        level.push_back({nx, ny, std::vector<u8>(static_cast<size_t>(nx * ny))});
+        for (size_t c = 0; c < level[0].held.size(); ++c) level[0].held[c] = start[c + 1] > start[c];
+        while (level.back().nx > 1 || level.back().ny > 1) {
+            const Level& fine = level.back();
+            Level next_up{(fine.nx + 1) / 2, (fine.ny + 1) / 2, {}};
+            next_up.held.assign(static_cast<size_t>(next_up.nx * next_up.ny), 0);
+            for (i64 cx = 0; cx < fine.nx; ++cx) for (i64 cy = 0; cy < fine.ny; ++cy) {
+                next_up.held[static_cast<size_t>(cx / 2 * next_up.ny + cy / 2)] |= fine.held[static_cast<size_t>(cx * fine.ny + cy)];
+            }
+            level.push_back(std::move(next_up));
+        }
     }
     // Fills `best` with the k nearest, from near to far, and returns how many there are.
     i32 find(i64 self, i32 k, Hit* best) const {
+        if (m == 0) return 0;
         const double x = p[self * 3], y = p[self * 3 + 1], z = p[self * 3 + 2];
-        const i64 bx = m > 0 ? bin(x, x0, nx) : 0, by = m > 0 ? bin(y, y0, ny) : 0;
         i32 have = 0;
         const auto read = [&](i64 cx, i64 cy) {
             const size_t c = static_cast<size_t>(cx * ny + cy);
@@ -1765,24 +1636,61 @@ struct Nearby {
                 best[t] = got;
             }
         };
-        for (i64 r = 0; m > 0; ++r) {
-            const i64 xa = bx - r, xb = bx + r, ya = by - r, yb = by + r;
-            for (i64 cx = std::max<i64>(xa, 0); cx <= std::min(xb, nx - 1); ++cx) {
-                if (cx == xa || cx == xb) {
-                    for (i64 cy = std::max<i64>(ya, 0); cy <= std::min(yb, ny - 1); ++cy) read(cx, cy);
-                } else {
-                    if (ya >= 0) read(cx, ya);
-                    if (yb < ny) read(cx, yb);
-                }
+        struct Square { double near; i64 cx, cy; size_t l; };
+        // The least distance from a place to a square, along one axis.
+        const auto away = [&](double at, double lo, i64 c, double wide) {
+            const double from = lo + static_cast<double>(c) * wide - at;
+            return std::max(std::max(from, -from - wide) - slack, 0.0);
+        };
+        Square open[4 * 64];
+        int count = 0;
+        open[count++] = {0.0, 0, 0, level.size() - 1};
+        while (count) {
+            const Square at = open[--count];
+            if (have == k && at.near > best[k - 1].first) continue;
+            if (at.l == 0) {
+                read(at.cx, at.cy);
+                continue;
             }
-            double room = std::numeric_limits<double>::infinity();
-            if (xa > 0) room = std::min(room, x - (x0 + static_cast<double>(xa) * side));
-            if (xb < nx - 1) room = std::min(room, x0 + static_cast<double>(xb + 1) * side - x);
-            if (ya > 0) room = std::min(room, y - (y0 + static_cast<double>(ya) * side));
-            if (yb < ny - 1) room = std::min(room, y0 + static_cast<double>(yb + 1) * side - y);
-            if (std::isinf(room) || (have == k && room > 0.0 && room * room * (1.0 - 1e-9) > best[k - 1].first)) break;
+            const Level& down = level[at.l - 1];
+            const double wide = std::ldexp(side, static_cast<int>(at.l) - 1);
+            const int first = count;
+            for (i64 cx = 2 * at.cx; cx < std::min(2 * at.cx + 2, down.nx); ++cx) for (i64 cy = 2 * at.cy; cy < std::min(2 * at.cy + 2, down.ny); ++cy) {
+                if (!down.held[static_cast<size_t>(cx * down.ny + cy)]) continue;
+                const double dx = away(x, x0, cx, wide), dy = away(y, y0, cy, wide);
+                const Square got{dx * dx + dy * dy, cx, cy, at.l - 1};
+                int t = count++;
+                for (; t > first && got.near > open[t - 1].near; --t) open[t] = open[t - 1];
+                open[t] = got;                 // the nearest one comes last and is looked into first
+            }
         }
         return have;
+    }
+    // How many points lie nearer than the square root of r2, the place itself among them if it is one, up to `most`.  Only bins
+    // on the edge of the disc are read.
+    i64 within(i64 self, double r2, i64 most) const {
+        if (m == 0 || !(r2 > 0.0)) return 0;
+        const double x = p[self * 3], y = p[self * 3 + 1], z = p[self * 3 + 2], r = std::sqrt(r2);
+        const double deep = std::max(std::abs(z - z0), std::abs(z - z1));
+        i64 count = 0;
+        const auto read = [&](i64 from, i64 to) {
+            for (i64 s = start[static_cast<size_t>(from)]; s < start[static_cast<size_t>(to)]; ++s) {
+                const i64 j = of[static_cast<size_t>(s)];
+                const double dx = p[j * 3] - x, dy = p[j * 3 + 1] - y, dz = p[j * 3 + 2] - z;
+                count += dx * dx + dy * dy + dz * dz < r2;
+            }
+        };
+        for (i64 cx = bin(x - r, x0, nx), end = bin(x + r, x0, nx); cx <= end && count < most; ++cx) {
+            const double left = x0 + static_cast<double>(cx) * side - x, dx = std::max(std::abs(left), std::abs(left + side));
+            const i64 lo = bin(y - r, y0, ny), hi = bin(y + r, y0, ny) + 1;
+            const double room = r2 * (1.0 - 1e-9) - dx * dx - deep * deep, h = room > 0.0 ? std::sqrt(room) : 0.0;
+            const i64 a = room > 0.0 ? static_cast<i64>(std::clamp(std::ceil((y - h - y0) / side), static_cast<double>(lo), static_cast<double>(hi))) : hi;
+            const i64 b = room > 0.0 ? static_cast<i64>(std::clamp(std::floor((y + h - y0) / side), static_cast<double>(a), static_cast<double>(hi))) : hi;
+            read(cx * ny + lo, cx * ny + a);
+            count += start[static_cast<size_t>(cx * ny + b)] - start[static_cast<size_t>(cx * ny + a)];
+            read(cx * ny + b, cx * ny + hi);
+        }
+        return std::min(count, most);
     }
 };
 
@@ -1814,6 +1722,25 @@ inline py::array_t<double> near_mean(
                 }
             }
         });
+    }
+    return out;
+}
+
+// How many points, up to `most`, lie nearer to a place than the square root of r2, itself among them if it is one?
+inline py::array_t<i64> near_count(Buf<double> at, Buf<bool> point, Buf<i64> ask, Buf<double> r2, i64 most, int nt) {
+    if (at.ndim() != 2 || point.ndim() != 1 || ask.ndim() != 1 || r2.ndim() != 1 || at.shape(1) != 3 ||
+        at.shape(0) != point.shape(0) || ask.shape(0) != r2.shape(0) || most < 1 || nt < 1) {
+        throw std::invalid_argument("invalid near_count support");
+    }
+    const i64 all = at.shape(0), n = ask.size(), *a = ask.data();
+    const double* far = r2.data();
+    for (i64 i = 0; i < n; ++i) if (a[i] < 0 || a[i] >= all) throw std::invalid_argument("near_count query out of range");
+    const Nearby search(at.data(), point.data(), all);
+    py::array_t<i64> out(n);
+    i64* o = out.mutable_data();
+    {
+        py::gil_scoped_release nogil;
+        septum_mt::slices(nt, 0, n, [&](int64_t from, int64_t to) { for (i64 i = from; i < to; ++i) o[i] = search.within(a[i], far[i], most); });
     }
     return out;
 }

@@ -108,7 +108,7 @@ template<class T>struct Incidence {
     }
 };
 struct Gene {
-    D lean,old,noise;
+    D lean,old,noise,step;
     L pull;
 };
 struct Fit {
@@ -277,7 +277,7 @@ struct Solve {
                     Z& x=d->cost[2*g];inside+=x;x=0;
                     Z& y=d->cost[2*g+1];even+=y;y=0;
                 }
-                auto& v=batch[i];v.old=initial?0.:v.lean;v.pull=0;
+                auto& v=batch[i];v.old=initial?0.:v.lean;v.pull=0;if(initial)v.step=0.;
                 const D c=D(weight[g])/p.grain,a=D(inside)*u,e=D(even)*u;
                 v.lean=std::log((a+few)/(e+few))-std::log((c-a+few)/(c-e+few));
                 v.noise=1./max(a,few)+1./max(c-a,few);
@@ -285,15 +285,28 @@ struct Solve {
             }
             genes.store(j,batch.data(),n);
         }
-        D moved=0.,size=0.;L max_pull=0;
+        D moved=0.,onward=0.,size=0.;L max_pull=0;
         for(L j=0;j<p.genes;j+=row_block){
             L n=min(row_block,p.genes-j);genes.load(j,batch.data(),n);
             for(L i=0;i<n;++i){
                 auto& v=batch[i];v.lean=std::nearbyint((v.lean-middle)*1048576.)/1048576.;
-                v.pull=fixed(v.lean,p.one);max_pull=max(max_pull,std::abs(v.pull));
                 const D c=D(weight[i+j])/all;
-                moved+=c*(v.lean-v.old)*(v.lean-v.old);
-                size+=c*(v.lean*v.lean+v.noise);
+                if(!initial){
+                    const D d=v.lean-v.old;moved+=c*d*d;onward+=c*d*v.step;v.step=d;
+                    size+=c*(v.lean*v.lean+v.noise);
+                }
+            }
+            genes.store(j,batch.data(),n);
+        }
+        const bool settled=!initial&&moved<=law.tight*law.tight*size;
+        // Each half learns from the other, so the weights may swing for
+        // ever. Where they turn back they go half the way.
+        const bool back=!settled&&model.rounds+1<law.most&&onward<0.;
+        for(L j=0;j<p.genes;j+=row_block){
+            L n=min(row_block,p.genes-j);genes.load(j,batch.data(),n);
+            for(L i=0;i<n;++i){
+                auto& v=batch[i];if(back)v.lean=std::nearbyint((v.old+.5*v.step)*1048576.)/1048576.;
+                v.pull=fixed(v.lean,p.one);max_pull=max(max_pull,std::abs(v.pull));
             }
             genes.store(j,batch.data(),n);
         }
@@ -304,7 +317,7 @@ struct Solve {
         // Point count times absolute maximum single contribution also
         // bounds every intermediate signed sum and any possible ordering.
         model.stats.exact_wide=Z(max_pull)*p.largest*table.largest*beam::unit*beam::unit>INT64_MAX;
-        return moved<=law.tight*law.tight*size;
+        return settled;
     }
     void finish(const Array<L>& count,Arena& destination){
         D spread=0.,gain=0.,size=0.;L met=0;

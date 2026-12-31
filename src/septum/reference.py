@@ -826,7 +826,7 @@ def two_phases(X, Y, Zl, half, Wq, gene, hill, start, side, nx, ny, px, h, w, L,
                 min(max(b / max(c, tiny), tiny), 1.0 - tiny))
 
     lean, noise, r1, r0, nu = fit(S)
-    rounds = 0
+    rounds, turn = 0, np.zeros(genes)
     while True:
         old = lean
         load[on] = m * fixed(lean, one)[G]
@@ -836,13 +836,17 @@ def two_phases(X, Y, Zl, half, Wq, gene, hill, start, side, nx, ny, px, h, w, L,
         S = (1.0 / (1.0 + exp(-(odds + window * (v - near * mean[key ^ 1] + near * step - flat[key] * rise))).astype(np.float64))).astype(np.float32).astype(np.float64)
         lean, noise, r1, r0, nu = fit(S)
         rounds += 1
-        moved = size = 0.0
+        moved = onward = size = 0.0
+        last, turn = turn, lean - old
         for q in range(genes):
             c = float(of_gene[q]) / everything
-            moved += c * (lean[q] - old[q]) * (lean[q] - old[q])
+            moved += c * turn[q] * turn[q]
+            onward += c * turn[q] * last[q]
             size += c * (lean[q] * lean[q] + noise[q])
         if moved <= tight * tight * size or rounds >= most:
             break
+        if onward < 0.0:                                              # where the weights turn back they go half the way
+            lean = np.rint((old + 0.5 * turn) * 1048576.0) / 1048576.0
     spread = size = 0.0
     for q in range(genes):
         spread += float(of_gene[q]) / everything * (lean[q] * lean[q] - noise[q])
@@ -976,6 +980,21 @@ def near_mean(at, value, point, ask, k, threads):
     return out
 
 
+def near_count(at, point, ask, r2, most, threads):
+    """Exact pure-NumPy reference for accel::near_count: how many points, up to `most`, lie nearer to a place than the square root of
+    r2, itself among them if it is one."""
+    at, point, ask, r2 = np.asarray(at, dtype=np.float64), np.asarray(point, dtype=np.bool_), np.asarray(ask, dtype=np.int64), np.asarray(r2, dtype=np.float64)
+    if at.ndim != 2 or point.ndim != 1 or ask.ndim != 1 or r2.shape != ask.shape or at.shape[1] != 3 or at.shape[0] != point.size or int(most) < 1 or int(threads) < 1:
+        raise ValueError("invalid near_count support")
+    if ask.size and (int(ask.min()) < 0 or int(ask.max()) >= point.size):
+        raise ValueError("near_count query out of range")
+    out = np.zeros(ask.size, dtype=np.int64)
+    for i, a in enumerate(ask):
+        d = at[point] - at[a]
+        out[i] = min(np.count_nonzero(d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2] < r2[i]), int(most))
+    return out
+
+
 def near_points(at, point, k, threads):
     """Exact pure-NumPy reference for accel::near_points: the k points nearest to every point, from near to far; ties go to the
     lower index, and -1 stands where there are fewer or where the place itself is none of the points."""
@@ -1042,3 +1061,89 @@ def foreign_rna(gene, hill, mark, low, mass, near, ask, held, grain, unit, threa
 
 def trim_heap():
     return None
+
+
+def neighbors(X, Y, gene, Lx, Ly, gap, reach, px, step, first, last, k, table, most, gain, seen, threads):
+    """Exact pure-NumPy reference for crowd::neighbors: every place against its k nearest places, those with another gene counted by
+    distance; the field goes on beyond its edges as in a mirror.  Fills rows first to last of `gain`, adds to `seen`, and returns how
+    many squares were asked."""
+    x, y, g = np.asarray(X, dtype=np.float64), np.asarray(Y, dtype=np.float64), np.asarray(gene, dtype=np.int64)
+    table, steps = np.asarray(table, dtype=np.int64), len(table)
+    if (y.size != x.size or g.size != x.size or gap <= 0.0 or reach <= 0.0 or px <= 0.0 or step < 1 or k < 1 or threads < 1 or steps < 1 or seen.size != steps
+            or gain.ndim != 3 or gain.shape[2] != table.shape[1] or not 0 <= first <= last <= gain.shape[0]):
+        raise ValueError("invalid neighbors support")
+    order = np.lexsort((-g, x, y))
+    x, y, g = x[order], y[order], g[order]
+    new = np.ones(x.size, dtype=np.bool_)
+    new[1:] = (x[1:] != x[:-1]) | (y[1:] != y[:-1])
+    x, y, g = x[new], y[new], g[new]
+    across = ((x, np.ones(x.size, dtype=np.bool_)), (-x, (x > 0.0) & (x < reach)), (2.0 * Lx - x, (x < Lx) & (x > Lx - reach)))
+    along = ((y, np.ones(y.size, dtype=np.bool_)), (-y, (y > 0.0) & (y < reach)), (2.0 * Ly - y, (y < Ly) & (y > Ly - reach)))
+    spots = [(u[i & j], v[i & j], g[i & j]) for v, j in along for u, i in across]
+    xs, ys, gs = (np.concatenate(v) for v in zip(*spots))
+    order = np.argsort(ys, kind="stable")
+    xs, ys, gs, own = xs[order], ys[order], gs[order], np.argsort(order)
+    rows, cols, lanes = gain.shape
+    row, col = (np.minimum(((v + 0.5 * px) / px).astype(np.int64) // step, m - 1) for v, m in ((y, rows), (x, cols)))
+    total, asked = np.zeros((rows, cols, lanes), dtype=np.int64), np.zeros((rows, cols), dtype=np.bool_)
+    for i in np.nonzero((row >= first) & (row < last))[0]:
+        band = slice(*np.searchsorted(ys, (y[i] - 1.001 * reach, y[i] + 1.001 * reach)))
+        dx, dy = xs[band] - x[i], ys[band] - y[i]
+        d = np.delete(dx * dx + dy * dy, own[i] - band.start)
+        if d.size < k:
+            continue
+        far = np.partition(d, k - 1)[k - 1]
+        if not far > 0.0 or far > reach * reach:
+            continue
+        asked[row[i], col[i]] = True
+        d = d[(d < far) & (np.delete(gs[band], own[i] - band.start) != g[i])]
+        z = np.minimum((np.sqrt(d) * (steps / math.sqrt(far))).astype(np.int64), steps - 1)
+        seen += np.bincount(z, minlength=steps)
+        total[row[i], col[i]] += table[z].sum(axis=0)
+    gain[first:last] = np.clip((total[first:last] + 1024) >> 11, -32767, most)
+    return int(asked.sum())
+
+
+def regions(gain, first, strengths, power, prior, change, shift, weight, noise, threads):
+    """Exact pure-NumPy reference for crowd::regions: all divisions of a field into noise and tissue of some strengths that a tree of
+    squares allows, summed; and, given a weight for every way to lay the tree, fills `noise`: how likely every square is noise."""
+    gain, power, prior, weight = np.asarray(gain), np.asarray(power, dtype=np.float64), np.asarray(prior, dtype=np.float64), np.asarray(weight, dtype=np.float64)
+    labels, ways = int(strengths) + 1, len(change) * len(shift)
+    if (gain.ndim != 3 or first < 0 or strengths < 1 or first + strengths > gain.shape[2] or prior.size != labels or not power.size or not ways or threads < 1
+            or not gain.size or weight.size not in (0, ways) or weight.size and noise.shape != gain.shape[:2]):
+        raise ValueError("invalid regions support")
+    value = gain[:, :, first:first + strengths].astype(np.int64)
+    top = np.maximum(value.max(axis=2), 0)
+    leaf = power[np.minimum(np.concatenate([top[..., None], top[..., None] - value], axis=2), power.size - 1)]
+    nats, twos, rest = np.zeros(ways, dtype=np.int64), np.zeros(ways, dtype=np.int64), np.zeros(ways)
+    if weight.size:
+        noise[:] = 0.0
+    mix = lambda w, v: sum((w[k] * v[..., k] for k in range(1, labels)), w[0] * v[..., 0])
+    ones = np.ones(labels)
+    for q in range(ways):
+        if weight.size and weight[q] == 0.0:
+            continue
+        y = x = int(shift[q // len(change)])
+        e = float(change[q % len(change)])
+        have, floors = leaf, []
+        while len(floors) < 3 or have.shape[0] * have.shape[1] > 1:
+            sent = (1.0 - e) * have + (e * mix(prior, have))[..., None]
+            i, j = ((np.arange(m) + a >> 1) - (a >> 1) for m, a in zip(have.shape, (y, x)))
+            up = np.ones((i[-1] + 1, j[-1] + 1, labels))
+            for a in (0, 1):
+                for b in (0, 1):
+                    r, c = np.nonzero(np.arange(i.size) + y & 1 == a)[0], np.nonzero(np.arange(j.size) + x & 1 == b)[0]
+                    up[np.ix_(i[r], j[c])] *= sent[np.ix_(r, c)]
+            power_of_two = np.frexp(up.max(axis=2))[1]
+            twos[q] += int(power_of_two.sum())
+            floors.append((have, sent, i, j))
+            have, y, x = np.ldexp(up, -power_of_two[..., None]), y >> 1, x >> 1
+        nats[q], rest[q] = int(top.sum()), float(mix(prior, have[0, 0]))
+        if weight.size:
+            above = prior * have / rest[q]
+            for have, sent, i, j in reversed(floors):
+                other = above[np.ix_(i, j)] / sent
+                above = have * ((1.0 - e) * other + (e * prior) * mix(ones, other)[..., None])
+                above = above / mix(ones, above)[..., None]
+            noise += weight[q] * above[..., 0]
+    return nats, twos, rest

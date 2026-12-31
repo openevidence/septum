@@ -10,7 +10,9 @@ inline int sync_data(int fd) noexcept {
     if (::fcntl(fd, F_FULLFSYNC) == 0) return 0;
     return ::fsync(fd);
 #else
-    return ::fdatasync(fd);
+    int rc = ::fdatasync(fd);
+    if (rc == 0) evict_clean(fd, 0, 0);
+    return rc;
 #endif
 }
 struct Budget {
@@ -231,16 +233,25 @@ struct Answers {
             keys.visit([&](L id){if(id!=last){++report.unique;last=id;}});
         }
     }
-    Report finish(Team& team,Arena& temp,int cells,int posterior){
+    Report finish(Team& team,Arena& temp,int cells,int posterior,const vector<int>* dead_fds=nullptr){
         Files check;check.check(cells,0);check.check(posterior,0);
         report.blocks+=claims.segments;report.assignments=claims.records;
-        Arena::Scope working(temp);
-        if(inverse>=0){
-            check.check(inverse,physical*4);
-            Partition<Claim> raw(temp,physical,budget,team.size());
-            expand(team,temp,raw);deliver(raw,team,temp,cells,posterior);
-        }else deliver(claims,team,temp,cells,posterior);
+        {
+            Arena::Scope working(temp);
+            if(inverse>=0){
+                check.check(inverse,physical*4);
+                Partition<Claim> raw(temp,physical,budget,team.size());
+                expand(team,temp,raw);deliver(raw,team,temp,cells,posterior);
+            }else deliver(claims,team,temp,cells,posterior);
+        }
         require(report.positive<=physical&&report.unique<=report.positive,"invalid assignment count");
+        // Discard dead unlinked temporary scratch extents before fdatasync so
+        // ext4/APFS journal commits do not flush gigabytes of doomed scratch pages.
+        if(dead_fds){
+            for(int fd:*dead_fds){
+                if(fd>=0){if(::ftruncate(fd,0)!=0){}}
+            }
+        }
         if(sync_data(cells)||sync_data(posterior))system_error();
         Files done;done.check(cells,physical*8);done.check(posterior,physical*8);return report;
     }

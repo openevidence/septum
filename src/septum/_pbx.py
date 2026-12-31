@@ -15,6 +15,7 @@ import base64
 import json
 import math
 import os
+import sys
 from pathlib import Path
 import struct
 import urllib.request
@@ -543,6 +544,12 @@ def iter_pbx_chunks(
                 f"PBX file {src!r} lacks physical spatial coordinates (cell/spatial); "
                 "dissociated embedding-only cell/xy files cannot be segmented."
             )
+        print(
+            "septum: note — reading physical cell/spatial coordinates from .pbx; "
+            "SEPTUM expects sub-cellular transcripts or spatial bins (e.g. 2 um Visium HD), "
+            "not already-segmented single-cell matrices.",
+            file=sys.stderr,
+        )
         coords = np.asarray(coords, dtype=np.float64)
         if coords.ndim != 2 or coords.shape[0] != reader.n_cells or coords.shape[1] < 2:
             raise ValueError(

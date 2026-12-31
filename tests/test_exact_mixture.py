@@ -18,13 +18,16 @@ def _hills(seed: int, n: int, many: int):
 def test_no_law_can_add_to_the_mixture(n, many, seed):
     rank, like = _hills(seed, n, many)
     for others in ([], [like * _falls(rank, n, max(n // 3, 1))]):
-        chance, fit = _mixed(rank, like, n, others)
+        chance, fit, found = _mixed(rank, like, n, others)
         assert np.all(np.isfinite(fit)) and fit.min() > 0.0
         assert chance.min() >= 0.0 and chance.max() <= 1.0 + 1e-9
         # At the likeliest mixture the mean of (law / mixture) over the hills is one at most, for every law there is.
         assert _more(rank, n, 1.0 / fit).max() / many <= 1.0 + 1e-8
         for law in (like, *others):
             assert (law / fit).mean() <= 1.0 + 1e-8
+        # It is found from any other mixture as well, be it one that cannot make some of the hills at all.
+        for start in (found, (np.array([1, n + 1]), np.full(len(others) + 3, 0.2)), (np.array([1]), np.r_[np.zeros(len(others) + 1), 1.0])):
+            assert np.log(_mixed(rank, like, n, others, start)[1]).sum() == pytest.approx(np.log(fit).sum(), abs=1e-6 * many)
 
 
 def test_the_order_of_the_hills_does_not_matter():

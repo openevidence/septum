@@ -292,7 +292,7 @@ def test_mixture_is_the_likeliest(third):
         rank = np.where(cell, rng.integers(0, n + 1, size), low)
         like = np.exp(np.where(cell | (third & drift), 1.0, -1.0) + rng.normal(0.0, 1.0, size))
         others = [like * S._falls(low, n, 20)] if third else []
-        p, f = S._mixed(rank, like, n, others)
+        p, f, _ = S._mixed(rank, like, n, others)
         assert p.min() >= 0.0 and p.max() <= 1.0 + 1e-12
         A = np.column_stack([like, *others] + [S._falls(rank, n, k) for k in range(1, n + 2)])
         w = np.full(A.shape[1], 1.0 / A.shape[1])

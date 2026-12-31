@@ -418,7 +418,7 @@ struct Sites {
     Reader source;
     vector<L> raw;
     vector<Stamp> stamps;
-    L stride=0,pixels=0,slots=0,next=0,max_stamps=0,position=0;
+    L stride=0,pixels=0,slots=0,keep_span=0,next=0,max_stamps=0,position=0;
     L visits=0,hits=0,flushes=0;
     bool replay=false;
     explicit Sites(const Scene& scene):source(scene){max_stamps=scene.budget.stamps/sizeof(Stamp);}
@@ -468,7 +468,7 @@ struct Sites {
     };
     void allocate(const Box& b,L span){
         require(b.h>=1&&b.w>=1&&b.w<=INT32_MAX/2-2&&b.h+2<=INT32_MAX/(2*(b.w+2)),"aperture too large");
-        stride=2*(b.w+2);pixels=(b.h+2)*stride;slots=span;next=position=0;replay=false;
+        stride=2*(b.w+2);pixels=(b.h+2)*stride;slots=span;keep_span=span;next=position=0;replay=false;
         require(slots>0&&slots<=INT64_MAX/pixels/L(sizeof(L)),"axial aperture overflow");
         raw.resize(slots*pixels);
     }
@@ -482,18 +482,40 @@ struct Sites {
         require(lo==0&&hi>=source.scene.f.n,"split axial read");
         stamps.clear();
         bool found=source.visit(image,b,Stage{*this,b});
-        if(replay){++flushes;stamps.clear();}
+        if(replay){
+            ++flushes;stamps.clear();
+            // When stamps overflow on deep 3D stacks, widen the axial ring buffer
+            // up to the bounded tile budget so each replay pass fills a whole slab
+            // of planes instead of rescanning all molecules once per z-plane.
+            const L plane_bytes=pixels*L(sizeof(L));
+            const L budget_bytes=source.scene.budget.stamps>0?max(source.scene.budget.stamps,L(8LL<<20)):0;
+            if(plane_bytes>0&&budget_bytes>keep_span*plane_bytes){
+                const L widened=min(depth,budget_bytes/plane_bytes);
+                if(widened>slots){
+                    slots=widened;
+                    raw.resize(slots*pixels);
+                }
+            }
+        }
         else std::sort(stamps.begin(),stamps.end(),[](auto& x,auto& y){return x.layer<y.layer;});
         return found;
     }
     void through(const GridImage& image,const Box& b,L last){
         if(next>last)return;
         require(last<image.s.layers,"invalid axial request");
+        if(replay){
+            const L live_lo=max<L>(0,last+1-keep_span);
+            const L start=max(next,live_lo);
+            const L stop=min(image.s.layers,max(last+1,live_lo+slots));
+            for(L j=start;j<stop;++j)std::fill_n(at(j),pixels,0);
+            source.visit(image,b,Write{*this,b,start,stop});
+            next=stop;
+            return;
+        }
         next=max(next,last+1-slots);
         while(position<L(stamps.size())&&stamps[position].layer<next)++position;
         for(L j=next;j<=last;++j)std::fill_n(at(j),pixels,0);
-        if(replay)source.visit(image,b,Write{*this,b,next,last+1});
-        else while(position<L(stamps.size())&&stamps[position].layer<=last){
+        while(position<L(stamps.size())&&stamps[position].layer<=last){
             const Stamp& p=stamps[position++];
             put(at(p.layer)+p.index,stride,p.fraction>>fractional,p.fraction&(unit-1),p.mass);++hits;
         }

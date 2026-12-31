@@ -1,6 +1,7 @@
 #pragma once
 #include "stream_ascent.hpp"
 #include "stream_publish.hpp"
+#include "stream_sheet_z.hpp"
 
 namespace septum_stream::settle {
 using ascent::Roots;
@@ -118,7 +119,7 @@ inline void distances(const Field& physical,const Plan& p,const Roots& roots,con
 }
 // `mine` holds for every step of suspicion the chance that a molecule is its cell's, or less than 0 where it is left out.
 inline Decision assign(const Field& physical,const Plan& p,const Roots& roots,const Column& alive,L fresh,const Law& law,
-                     const vector<D>& tall,const vector<D>& mine,publish::Answers& result,Arena& temp,Team& team,Budget cap={}){
+                     const vector<D>& tall,const vector<D>& mine,const sheet_z::Spec& sheet,publish::Answers& result,Arena& temp,Team& team,Budget cap={}){
     require(law.far>=0&&law.far<=INT16_MAX&&law.fine>0&&fresh>0&&roots.again.n==physical.n&&mine.size()>1&&L(tall.size())==alive.n&&
             roots.own.n==physical.n&&roots.level.n==physical.n&&roots.hill.n==physical.n,"incomplete posterior law");
     Decision d(law.far);Map labels(temp,roots,alive,cap.summits);d.live=labels.live;
@@ -127,11 +128,14 @@ inline Decision assign(const Field& physical,const Plan& p,const Roots& roots,co
     distances(physical,p,roots,labels,law,cap,team,d);d.watch.measure();
     result.insert(team,physical.n,[&](L lo,L hi,int,auto send){
         Look<Row> ranks(labels.values);L m=min(hi-lo,row_block);
+        Window win(physical);const bool check_z=sheet.active()&&bool(physical.layers);
         vector<I> hill(m),row(m);vector<F> own(m),level(m);vector<int16_t> bin(m);
         for(L at=lo;at<hi;at+=row_block){
             L n=min(hi-at,row_block);roots.hill.read(hill.data(),at,n);physical.order.read(row.data(),at,n);
             d.far.read(bin.data(),at,n);roots.own.read(own.data(),at,n);roots.level.read(level.data(),at,n);
+            if(check_z)win.load(at,n,layer);
             for(L j=0;j<n;++j)if(bin[j]>=0){
+                if(check_z&&!sheet.allows(hill[j],win.z(j)))continue;
                 L rank=ranks.read(hill[j]).number;
                 require(rank>0,"unsupported summit");
                 const D q=mine[suspected(level[j],tall[hill[j]],own[j],L(mine.size())-1)];

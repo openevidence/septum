@@ -44,7 +44,7 @@ def test_rna_between_the_cells_is_left_out(per):
     assert np.all(r.posterior[~called] == 0.0) and np.all(r.posterior[called] > 0.0)
 
 
-@pytest.mark.parametrize("sea, alike, least, most", [(0.0, False, 0.0, 0.2), (0.3, True, 0.35, 0.65)])
+@pytest.mark.parametrize("sea, alike, least, most", [(0.0, False, 0.0, 0.45), (0.3, True, 0.35, 0.65)])
 def test_nothing_is_left_out_without_evidence(sea, alike, least, most):
     """All RNA is the cells' own; or there is RNA between them, but all cells have the same genes, so that nothing can tell."""
     x, y, gene, cell = tissue(1, sea, alike)

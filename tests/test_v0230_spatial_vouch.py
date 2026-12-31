@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 import numpy as np
 import septum
+from septum import solver
 
 
 def _make_sparse_real_tissue(seed: int = 2301, is_3d: bool = False):
@@ -42,8 +43,10 @@ def _make_sparse_real_tissue(seed: int = 2301, is_3d: bool = False):
     return x, y, z, g, pr
 
 
-def test_v0230_spatial_vouch_rescues_silent_low_depth_cpu_eq_ref_and_zero_scipy():
+def test_v0230_spatial_vouch_rescues_silent_low_depth_cpu_eq_ref_and_zero_scipy(monkeypatch):
     x, y, _, g, pr = _make_sparse_real_tissue(seed=2301, is_3d=False)
+    assert septum.segment(x, y, g, prior_cell_id=pr, n_threads=2).n_cells >= 40
+    monkeypatch.setattr(solver, "_crowd", lambda f: None)      # crowds of molecules would show the tissue, too
     r_sf = septum.segment(x, y, g, n_threads=1)
     assert r_sf.n_cells == 0, "Fixture must be stain-free silent so spatial vouching is exercised"
     r1 = septum.segment(x, y, g, prior_cell_id=pr, n_threads=1, backend="cpu")
@@ -160,7 +163,11 @@ def test_v0230_spatial_vouch_2d_silent_3d_stack_separates_cpu_eq_ref():
     g = np.concatenate(gs).astype(np.int32)
     pr = np.concatenate(prs).astype(np.int64)
     r_sf = septum.segment(x, y, g, z=z, n_threads=1)
-    assert r_sf.n_cells == 0, f"Expected stain-free silent 3D stack, got {r_sf.n_cells}"
+    assert r_sf.diagnostics["dim"] == 3 and r_sf.n_cells >= 150
+    keep_thin = np.arange(x.size) % 3 == 0
+    assert septum.segment(x[keep_thin], y[keep_thin], g[keep_thin], z=z[keep_thin], n_threads=1).n_cells == 0
+    r_thin = septum.segment(x[keep_thin], y[keep_thin], g[keep_thin], z=z[keep_thin], prior_cell_id=pr[keep_thin], n_threads=2)
+    assert r_thin.diagnostics["dim"] == 3 and r_thin.n_cells >= 80
     r1 = septum.segment(x, y, g, z=z, prior_cell_id=pr, n_threads=1, backend="cpu")
     r4 = septum.segment(x, y, g, z=z, prior_cell_id=pr, n_threads=4, backend="cpu")
     rr = septum.segment(x, y, g, z=z, prior_cell_id=pr, n_threads=1, backend="reference")

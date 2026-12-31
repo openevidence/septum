@@ -20,9 +20,11 @@
 #include "dual_cut.hpp"
 #include "vote_packets.hpp"
 #include "field_accel.hpp"
+#include "field_assign.hpp"
 #include "frontier_3d.hpp"
 #include "volume_cut.hpp"
 #include "two_phases.hpp"
+#include "crowd.hpp"
 
 #if defined(__x86_64__) && defined(__GLIBC__) && defined(__GNUC__) && !defined(__clang__)
 #define SEPTUM_WIDE __attribute__((target_clones("arch=x86-64-v4", "arch=x86-64-v3", "default")))
@@ -175,29 +177,60 @@ accel::Shape shape_of(const In<i64>& score, const std::vector<double>& shape, i6
 }  // namespace
 
 // Molecules grouped by square cells of the given side: first molecule of every cell, and permutation order.
-static py::tuple cell_sort(In<float> X, In<float> Y, double side, i64 nx, i64 ny) {
+static py::tuple cell_sort(In<float> X, In<float> Y, double side, i64 nx, i64 ny, int threads = 1) {
     const i64 n = X.size();
     if (Y.size() != n || n >= std::numeric_limits<i32>::max() || nx < 1 || ny < 1 || !(side > 0.0)) {
         throw std::invalid_argument("bad cell_sort arguments");
     }
-    py::array_t<i64> start_(static_cast<py::ssize_t>(nx * ny + 1));
+    const i64 nc = nx * ny;
+    py::array_t<i64> start_(static_cast<py::ssize_t>(nc + 1));
     py::array_t<i32> order_(static_cast<py::ssize_t>(n));
     i64* start = start_.mutable_data();
     i32* order = order_.mutable_data();
     const float *x = X.data(), *y = Y.data();
     {
         py::gil_scoped_release go;
-        std::fill(start, start + nx * ny + 1, 0);
-        auto cell = [&](i64 i) {
+        auto cell = [&](i64 i) -> i64 {
             const i64 cy = std::clamp<i64>(static_cast<i64>(static_cast<double>(y[i]) / side), 0, ny - 1);
             const i64 cx = std::clamp<i64>(static_cast<i64>(static_cast<double>(x[i]) / side), 0, nx - 1);
             return cy * nx + cx;
         };
-        for (i64 i = 0; i < n; ++i) ++start[cell(i) + 1];
-        for (i64 c = 0; c < nx * ny; ++c) start[c + 1] += start[c];
-        for (i64 i = 0; i < n; ++i) order[start[cell(i)]++] = static_cast<i32>(i);
-        for (i64 c = nx * ny; c > 0; --c) start[c] = start[c - 1];
-        start[0] = 0;
+        const int nt = septum_mt::effective_threads(threads, std::max<i64>(n / 32768, 1));
+        if (nt <= 1 || static_cast<i64>(nt) * nc > 16000000LL) {
+            std::fill(start, start + nc + 1, 0);
+            for (i64 i = 0; i < n; ++i) ++start[cell(i) + 1];
+            for (i64 c = 0; c < nc; ++c) start[c + 1] += start[c];
+            for (i64 i = 0; i < n; ++i) order[start[cell(i)]++] = static_cast<i32>(i);
+            for (i64 c = nc; c > 0; --c) start[c] = start[c - 1];
+            start[0] = 0;
+        } else {
+            const i64 chunk = (n + nt - 1) / nt;
+            std::vector<std::vector<i64>> cnt(static_cast<size_t>(nt), std::vector<i64>(static_cast<size_t>(nc), 0));
+            septum_mt::slices(nt, 0, nt, [&](i64 t_lo, i64 t_hi) {
+                for (i64 t = t_lo; t < t_hi; ++t) {
+                    const i64 lo = t * chunk, hi = std::min(n, lo + chunk);
+                    i64* lc = cnt[static_cast<size_t>(t)].data();
+                    for (i64 i = lo; i < hi; ++i) ++lc[cell(i)];
+                }
+            });
+            i64 run = 0;
+            start[0] = 0;
+            for (i64 c = 0; c < nc; ++c) {
+                for (int t = 0; t < nt; ++t) {
+                    const i64 v = cnt[static_cast<size_t>(t)][static_cast<size_t>(c)];
+                    cnt[static_cast<size_t>(t)][static_cast<size_t>(c)] = run;
+                    run += v;
+                }
+                start[c + 1] = run;
+            }
+            septum_mt::slices(nt, 0, nt, [&](i64 t_lo, i64 t_hi) {
+                for (i64 t = t_lo; t < t_hi; ++t) {
+                    const i64 lo = t * chunk, hi = std::min(n, lo + chunk);
+                    i64* off = cnt[static_cast<size_t>(t)].data();
+                    for (i64 i = lo; i < hi; ++i) order[off[cell(i)]++] = static_cast<i32>(i);
+                }
+            });
+        }
     }
     return py::make_tuple(start_, order_);
 }
@@ -576,6 +609,13 @@ static void validate_hull_spans(
     const int64_t nc = static_cast<int64_t>(starts_in.size());
     const i64* starts = starts_in.data();
     const i64* ends = ends_in.data();
+    const double* sx = sx_in.data();
+    const double* sy = sy_in.data();
+    for (int64_t i = 0; i < n_pts; ++i) {
+        if (!std::isfinite(sx[i]) || !std::isfinite(sy[i])) {
+            throw py::value_error("sx and sy must contain only finite coordinates");
+        }
+    }
     for (int64_t k = 0; k < nc; ++k) {
         if (starts[k] < 0 || ends[k] <= starts[k] || ends[k] > n_pts) {
             throw py::value_error("cell span [starts[k], ends[k]) out of bounds");
@@ -712,7 +752,7 @@ static py::bytes geojson_bytes(
 PYBIND11_MODULE(_core, m) {
     m.doc() = "SEPTUM v0.15.0 hardened C++20 spatial field kernels.";
     auto nc = [](const char* s) { return py::arg(s).noconvert(); };
-    m.def("cell_sort", &cell_sort, nc("X"), nc("Y"), py::arg("side"), py::arg("nx"), py::arg("ny"));
+    m.def("cell_sort", &cell_sort, nc("X"), nc("Y"), py::arg("side"), py::arg("nx"), py::arg("ny"), py::arg("threads") = 1);
     m.def("vote_map", [](In<float> X, In<float> Y, In<i32> Zl, In<u8> half, In<i64> Wq, In<i64> start,
                          double side, i64 nx, i64 ny, double px, i64 h, i64 w, i64 L,
                          In<double> k, In<double> kz, i64 step, i64 rad, i64 tile, int threads, const py::tuple& gone) {
@@ -829,9 +869,15 @@ PYBIND11_MODULE(_core, m) {
     m.def("nuclear_bridge_half", &accel::nuclear_bridge_half, nc("cx"), nc("cy"), nc("cz"), nc("rms"), py::arg("threads"));
     m.def("hill_genes", &accel::hill_genes, nc("gene"), nc("hill"), nc("inner"), nc("mass"), py::arg("nh"), py::arg("threads"));
     m.def("near_mean", &accel::near_mean, nc("at"), nc("value"), nc("point"), nc("ask"), py::arg("k"), py::arg("threads"));
+    m.def("near_count", &accel::near_count, nc("at"), nc("point"), nc("ask"), nc("r2"), py::arg("most"), py::arg("threads"));
     m.def("near_points", &accel::near_points, nc("at"), nc("point"), py::arg("k"), py::arg("threads"));
     m.def("foreign_rna", &accel::foreign_rna, nc("gene"), nc("hill"), nc("mark"), nc("low"), nc("mass"), nc("near"), nc("ask"), nc("held"),
           py::arg("grain"), py::arg("unit"), py::arg("threads"));
+    m.def("neighbors", &crowd::neighbors, nc("X"), nc("Y"), nc("gene"), py::arg("Lx"), py::arg("Ly"), py::arg("gap"), py::arg("reach"),
+          py::arg("px"), py::arg("step"), py::arg("first"), py::arg("last"), py::arg("k"), nc("table"), py::arg("most"), nc("gain"), nc("seen"),
+          py::arg("threads"));
+    m.def("regions", &crowd::regions, nc("gain"), py::arg("first"), py::arg("strengths"), nc("power"), nc("prior"), nc("change"), nc("shift"),
+          nc("weight"), nc("noise"), py::arg("threads"));
     m.def("trim_heap", &accel::trim_heap);
     m.def("label_2d", &accel::label_2d, nc("mask"));
     py::class_<volcut::Tape, volcut::Surface>(m, "VolumeTape", py::module_local())
@@ -865,4 +911,15 @@ PYBIND11_MODULE(_core, m) {
     m.def("distinct", &distinct, nc("at"));
     m.def("cell_hulls", &hulls::cell_hulls, nc("sx"), nc("sy"), nc("starts"), nc("ends"), py::arg("fallback_r"), py::arg("threads"));
     m.def("geojson_bytes", &hulls::geojson_bytes, nc("sx"), nc("sy"), nc("starts"), nc("ends"), nc("cell_ids"), py::arg("fallback_r"), py::arg("threads"));
+    m.def("gather_init", &septum_assign::gather_init, nc("order"), nc("X"), nc("Y"), nc("gene"), nc("rank"), nc("nuc"), py::arg("threads"));
+    m.def("homes_fast", &septum_assign::homes_fast, nc("nuc"), nc("hill"), nc("mass"), py::arg("n_nuc"), py::arg("n_hills"), py::arg("threads"));
+    m.def("tall_held_share", &septum_assign::tall_held_share, nc("hill"), nc("level"), nc("low"), py::arg("nh"), py::arg("need_held"), py::arg("threads"));
+    m.def("owner_depths", &septum_assign::owner_depths, nc("owner"), nc("on"), nc("z"), py::arg("owners"), py::arg("shortest"), py::arg("least"), py::arg("threads"));
+    m.def("around_fast", &septum_assign::around_fast, nc("hill"), nc("alive"), nc("nuc"), nc("d2"), nc("who"), nc("d2_next"), nc("after"), py::arg("step"), py::arg("far_lim"), py::arg("threads"));
+    m.def("learned_fast", &septum_assign::learned_fast, nc("hill"), nc("home"), nc("given"), nc("share"), nc("inside"), nc("live"), nc("far"), nc("who"), nc("d2_next"), nc("after"), py::arg("step"), py::arg("far_lim"), py::arg("threads"));
+    m.def("unexplained_fast", &septum_assign::unexplained_fast, nc("hill"), nc("home"), nc("d2"), nc("who"), nc("d2_next"), nc("after"), nc("lut"), py::arg("step"), py::arg("far_lim"), py::arg("threads"));
+    m.def("sf_prep_fast", &septum_assign::sf_prep_fast, nc("at"), nc("peak"), nc("hill"), nc("alive"), nc("lvl"), nc("sh"), nc("tall"), py::arg("hw"), py::arg("w_px"), py::arg("fine"), py::arg("far_lim"), py::arg("grain"), py::arg("threads"));
+    m.def("sf_scatter_fast", &septum_assign::sf_scatter_fast, nc("order"), nc("alive"), nc("hill"), nc("low"), nc("far"), nc("sh"), nc("own"), nc("chance"), nc("number"), nc("cell_sub"), nc("post_sub"), py::arg("threads"));
+    m.def("scale_and_f32", &septum_assign::scale_and_f32, nc("X64"), nc("Y64"), py::arg("scale"), py::arg("threads"));
+    m.def("prior_scatter_fast", &septum_assign::prior_scatter_fast, nc("order"), nc("live"), nc("far"), nc("far2"), nc("who"), nc("home"), nc("names"), nc("sure"), nc("told"), py::arg("reach"), py::arg("n_given"), nc("cell_sub"), nc("post_sub"), py::arg("threads"));
 }

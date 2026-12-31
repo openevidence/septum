@@ -80,7 +80,7 @@ struct Measure {
         D mass;
         bool operator<(const OffRec& o)const noexcept{return key<o.key;}
     };
-    void scan(Paged<Peak>& hills,Paged<I>& where){
+    void scan(Paged<Peak>& hills,Paged<I>& where,Team& team){
         Window w(f);CellCursor cursor(f);beam::Sample image(plan.pitch,plan.depth);
         const L block=min(n,row_block);
         vector<I> h(block);vector<F> level(block);vector<B> flags(block),code(block*out.seed.bytes);
@@ -113,26 +113,79 @@ struct Measure {
             });
             if(have&&sum<typical)faint.push_back(cur);
         }
-        for(L j=0;j<n;j+=block){
-            L k=min(block,n-j);w.load(j,k,xy|layer|weights|nuclei);
-            roots.hill.read(h.data(),j,k);roots.level.read(level.data(),j,k);
-            for(L t=0;t<k;++t){
-                I owner=w.nucleus(t),home_id=owner>=0?where[owner]:-1;
-                bool label=home_id>=0;
-                bool keep=label&&(!f.weight||h[t]==home_id||faint.empty()||
-                    !std::binary_search(faint.begin(),faint.end(),(Q(U(owner))<<32)|Q(U(h[t]))));
-                save_code(code.data()+t*out.seed.bytes,out.seed.bytes,keep?owner+1:0);
-                auto& v=hills[h[t]];D weight=w.mass(t);
-                auto [x,y]=w.position(t,cursor.at(j+t));
-                bool at_top=close(v.key,x,y,plan.depth>1?image.height(w.z(t)):0);
-                // A molecule in another hill's active nucleus belongs to
-                // that nucleus. All other live rows vote for their hill.
-                const bool own=v.alive&&(!label||h[t]==home_id);
-                flags[t]=B(v.alive|(B(label)<<1)|(B(at_top)<<2)|(B(own)<<3));
-                v.mass+=weight;v.high=max(v.high,D(level[t]));
-                v.count+=own;
+        if(team.size()>1 && n>=65536 && m<=(1LL<<22) && f.nuclei<=(1LL<<23)){
+            vector<L> h_key(static_cast<size_t>(m));
+            vector<B> h_alive(static_cast<size_t>(m));
+            for(L i=0;i<m;++i){const Peak p=hills[i];h_key[size_t(i)]=p.key;h_alive[size_t(i)]=p.alive;}
+            vector<I> w_arr(static_cast<size_t>(f.nuclei));
+            for(L i=0;i<f.nuclei;++i)w_arr[size_t(i)]=where[i];
+            vector<std::atomic<uint64_t>> tot_units(static_cast<size_t>(m));
+            vector<std::atomic<I>> tot_own(static_cast<size_t>(m));
+            vector<std::atomic<U>> max_lvl(static_cast<size_t>(m));
+            const U zero_key=key(F(0.));
+            for(L i=0;i<m;++i){
+                tot_units[size_t(i)].store(0,std::memory_order_relaxed);
+                tot_own[size_t(i)].store(0,std::memory_order_relaxed);
+                max_lvl[size_t(i)].store(zero_key,std::memory_order_relaxed);
             }
-            out.members.write(flags.data(),j,k);out.seed.write(code.data(),j,k);
+            team.each(n,[&](L lo,L hi,int){
+                Window tw(f);CellCursor tcur(f);beam::Sample timg(plan.pitch,plan.depth);
+                const L tb=min(hi-lo,row_block);
+                vector<I> th(static_cast<size_t>(tb));vector<F> tlvl(static_cast<size_t>(tb));
+                vector<B> tflg(static_cast<size_t>(tb)),tcod(static_cast<size_t>(tb*out.seed.bytes));
+                for(L j=lo;j<hi;j+=tb){
+                    const L k=min(tb,hi-j);
+                    tw.load(j,k,xy|layer|weights|nuclei);
+                    roots.hill.read(th.data(),j,k);roots.level.read(tlvl.data(),j,k);
+                    for(L t=0;t<k;++t){
+                        const I owner=tw.nucleus(t),home_id=owner>=0?w_arr[size_t(owner)]:-1;
+                        const bool label=home_id>=0;
+                        const I hid=th[size_t(t)];
+                        const bool keep=label&&(!f.weight||hid==home_id||faint.empty()||
+                            !std::binary_search(faint.begin(),faint.end(),(Q(U(owner))<<32)|Q(U(hid))));
+                        save_code(tcod.data()+t*out.seed.bytes,out.seed.bytes,keep?owner+1:0);
+                        const B alive=h_alive[size_t(hid)];
+                        auto [x,y]=tw.position(t,tcur.at(j+t));
+                        const bool at_top=close(h_key[size_t(hid)],x,y,plan.depth>1?timg.height(tw.z(t)):0);
+                        const bool own=alive&&(!label||hid==home_id);
+                        tflg[size_t(t)]=B(alive|(B(label)<<1)|(B(at_top)<<2)|(B(own)<<3));
+                        tot_units[size_t(hid)].fetch_add(uint64_t(tw.units(t)),std::memory_order_relaxed);
+                        if(own)tot_own[size_t(hid)].fetch_add(1,std::memory_order_relaxed);
+                        const U lk=key(tlvl[size_t(t)]);
+                        U cur=max_lvl[size_t(hid)].load(std::memory_order_relaxed);
+                        while(lk>cur && !max_lvl[size_t(hid)].compare_exchange_weak(cur,lk,std::memory_order_relaxed)){}
+                    }
+                    out.members.write(tflg.data(),j,k);out.seed.write(tcod.data(),j,k);
+                }
+            });
+            for(L i=0;i<m;++i){
+                auto& v=hills[i];
+                const uint64_t u=tot_units[size_t(i)].load(std::memory_order_relaxed);
+                v.mass=f.weight?D(u)/Mass::scale:D(u);
+                v.count=tot_own[size_t(i)].load(std::memory_order_relaxed);
+                const U mk=max_lvl[size_t(i)].load(std::memory_order_relaxed);
+                v.high=max(v.high,D(value<F>(mk)));
+            }
+        } else {
+            for(L j=0;j<n;j+=block){
+                L k=min(block,n-j);w.load(j,k,xy|layer|weights|nuclei);
+                roots.hill.read(h.data(),j,k);roots.level.read(level.data(),j,k);
+                for(L t=0;t<k;++t){
+                    I owner=w.nucleus(t),home_id=owner>=0?where[owner]:-1;
+                    bool label=home_id>=0;
+                    bool keep=label&&(!f.weight||h[t]==home_id||faint.empty()||
+                        !std::binary_search(faint.begin(),faint.end(),(Q(U(owner))<<32)|Q(U(h[t]))));
+                    save_code(code.data()+t*out.seed.bytes,out.seed.bytes,keep?owner+1:0);
+                    auto& v=hills[h[t]];D weight=w.mass(t);
+                    auto [x,y]=w.position(t,cursor.at(j+t));
+                    bool at_top=close(v.key,x,y,plan.depth>1?image.height(w.z(t)):0);
+                    const bool own=v.alive&&(!label||h[t]==home_id);
+                    flags[t]=B(v.alive|(B(label)<<1)|(B(at_top)<<2)|(B(own)<<3));
+                    v.mass+=weight;v.high=max(v.high,D(level[t]));
+                    v.count+=own;
+                }
+                out.members.write(flags.data(),j,k);out.seed.write(code.data(),j,k);
+            }
         }
         Column::Buffer<Summary> dest(out.summary);
         for(L i=0;i<m;++i){Summary s=hills[i];out.terms+=s.count;dest.append(s);}
@@ -176,16 +229,16 @@ struct Measure {
         }
         values.finish(out.labelled);
     }
-    void populate(){
+    void populate(Team& team){
         Arena::Scope work(temp);
         Paged<Peak> hills(temp,m,cap.peaks);Paged<I> where(temp,f.nuclei,cap.labels);
         labels(hills,where);
-        scan(hills,where);
+        scan(hills,where,team);
     }
 };
 inline Evidence inspect(const Field& field,const Plan& p,const Roots& r,const Column& home,const Column& on,
-                        D width,D radius2,D depth,Arena& store,Arena& temp,Budget cap={}){
+                        D width,D radius2,D depth,Arena& store,Arena& temp,Team& team,Budget cap={}){
     Arena::Scope within(temp);
-    Measure h(field,p,r,home,on,width,radius2,store,temp,cap);h.populate();h.centers(depth);return h.out;
+    Measure h(field,p,r,home,on,width,radius2,store,temp,cap);h.populate(team);h.centers(depth);return h.out;
 }
 } // namespace septum_stream::crown

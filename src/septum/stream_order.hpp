@@ -19,7 +19,14 @@ struct Arena {
     struct Scope {
         Arena& owner;const L initial;
         explicit Scope(Arena& a):owner(a),initial(a.next){}
-        ~Scope(){owner.next=initial;}
+        ~Scope(){
+            const L hi=owner.next;
+            if(hi-initial>=(1LL<<20)){
+                punch_dead_extent(owner.file,initial,hi);
+                evict_clean(owner.file,initial,hi-initial);
+            }
+            owner.next=initial;
+        }
     };
 };
 

@@ -28,7 +28,7 @@ def _eager_scan(f: S._Field, deep: bool):
 
     def risen(k: int) -> float:
         s = first * S.STEP ** k
-        return seen[k][2] / np.sqrt(s) if 0.5 * f.gap <= s * (1.0 + 1e-9) and look(k) else -np.inf
+        return seen[k][2] / np.sqrt(s) if s >= S._finest(f) and look(k) else -np.inf
 
     k = 0
     while look(k):

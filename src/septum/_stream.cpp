@@ -73,6 +73,13 @@ FieldRef relight_frame(FieldRef fr,const vector<D>& lean_vec,py::object exp,File
         py::gil_scoped_acquire lock;py::array_t<D> data(n,raw,py::none());exp(data,data);
     });
 }
+// Which places, told in squares of a planar mask, lie on it.
+py::array_t<bool> stands(const Mask& mask,py::array_t<D,py::array::c_style> row,py::array_t<D,py::array::c_style> col){
+    require(mask.z==1&&row.ndim()==1&&col.ndim()==1&&row.size()==col.size(),"invalid places");
+    py::array_t<bool> out(row.size());const Mask::Lookup look(mask);
+    for(L i=0;i<row.size();++i)out.mutable_at(i)=look.test(std::clamp(L(row.at(i)),L(0),mask.h-1)*mask.w+std::clamp(L(col.at(i)),L(0),mask.w-1));
+    return out;
+}
 void expose(py::module_& m){
     py::class_<Book,File>(m,"Book");m.def("lease",&lease);
     py::class_<Job,Session>(m,"Job")
@@ -95,7 +102,7 @@ void expose(py::module_& m){
         .def("gene_mass",&Frame::gene_mass,Unlocked{})
         .def("relight",&relight_frame)
 ;
-    py::class_<Mask,Cover>(m,"Mask").def_property_readonly("any",[](Mask& m){return m.used>0;});
+    py::class_<Mask,Cover>(m,"Mask").def("any",[](Mask& m){return m.used>0;}).def("holds",&stands);
     py::class_<Lens>(m,"Lens").def(py::init<D,L,L,L,L,L,L,L,vector<D>,vector<D>,bool>());
     py::class_<cut::Rules>(m,"Price").def(py::init<vector<cut::Rate>,D,D,I,I,I>());
     py::class_<View,Optical>(m,"View")
@@ -123,7 +130,10 @@ void expose(py::module_& m){
         .def("propose",&propose)
         .def("summits",&summits)
         .def("rows",&hill_rows)
-        .def("label",&Trace::label,Unlocked{});
+        .def("sheet_stats",&Trace::sheet_stats,Unlocked{})
+        .def("label",&Trace::label,py::arg("fresh"),py::arg("far"),py::arg("fine"),py::arg("floor"),
+             py::arg("tall"),py::arg("mine"),py::arg("z0")=vector<D>{},py::arg("sig_z")=0.,
+             py::arg("px_z")=0.5,py::arg("hz")=0,py::arg("keep_rz")=vector<B>{},Unlocked{});
 }
 } // namespace septum_stream::atlas
 PYBIND11_MODULE(_stream,m){septum_stream::atlas::expose(m);}

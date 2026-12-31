@@ -1,5 +1,92 @@
 # Changelog
 
+## [0.28.0] - 2026-12-30
+
+### Blind confirmation on human colon cancer
+One registered run (`xcolon_p1/REGISTRATION.md`, SHA-256 e077f109f7b5461dc6a35a8789ca95487f7ea7a659ca70a57ab6fc852824f449). Xenium v1, 422 genes, FFPE human colon cancer, patient P1 (10x Genomics, CC BY 4.0), 97.9 % of the cells outlined from membrane and interior stains. All 43 squares of 1 mm with 100 cells or more, 28.4 million molecules, 312,345 cell pieces, 52 molecules in the middle one. Molecule F1 with one-to-one matching, mean over the squares; if nuclei are given, their own molecules do not count. Up and down count the squares that move by more than half a point.
+
+| | 0.27.1 | 0.28.0 | circle of 5 µm | squares up / down |
+|---|---:|---:|---:|---:|
+| **Nuclei on one side only** | .365 | .526 | .357 | 41 / 1 |
+| Nuclei in every other patch | .365 | .518 | .341 | 42 / 0 |
+| Half of the nuclei | .455 | .480 | .348 | 39 / 2 |
+| A quarter | .421 | .462 | .205 | 41 / 1 |
+| A tenth | .396 | .447 | .101 | 38 / 3 |
+| One kind of cells without nuclei | .510 | .552 | .524 | 34 / 3 |
+| **All nuclei** | .654 | .676 | .686 | 22 / 2 |
+| All nuclei, a third of the molecules | .609 | .619 | .655 | 22 / 5 |
+| All nuclei, a tenth | .529 | .522 | .579 | 10 / 14 |
+| All nuclei, a thirtieth | .453 | .455 | .458 | 15 / 14 |
+| **No nuclei** | .382 | .384 |  | 13 / 7 |
+| No nuclei, a third of the molecules | .344 | .377 |  | 27 / 5 |
+| No nuclei, a tenth | .257 | .355 |  | 41 / 1 |
+| No nuclei, a thirtieth | .132 | .283 |  | 35 / 1 |
+| One side, a tenth of the molecules | .400 | .492 | .286 | 39 / 2 |
+| Half of the nuclei, a tenth of the molecules | .441 | .460 | .316 | 25 / 9 |
+
+Of 58 lines written down before the run, 57 came out within their ranges. The other one is better than expected: with all nuclei at full depth 0.28.0 gains .021 (range up to .010). No stop rule was hit.
+
+**What it shows**
+- A stain that covers only a part of the slide costs much less accuracy. On a colon cancer section that 0.28.0 had never seen, with nuclei on one side only, F1 rose from .365 to .526. It rose by more than half a point in 41 of 43 squares and fell in one. With nuclei in every other patch: .365 to .518.
+- With half of the nuclei .455 to .480, with a tenth .396 to .447, with one kind of cells without nuclei .510 to .552.
+- With all nuclei .654 to .676. Most of this comes from nine squares of one thin region, where 0.27.1 cut cells too close to their nuclei and called too many cells that have none.
+- Thin data without nuclei: .257 to .355 at a tenth of the molecules, .132 to .283 at a thirtieth. At full depth nothing is gained (.382, .384).
+- The disk version gives the same cells and the same chances as the version in memory in all 43 squares, without nuclei, with all and with those of one side. Single precision changes no cell.
+- Time: .94 of that of 0.27.1 without nuclei, 1.08 with all nuclei, .54 with those of one side.
+
+**What it does not show, or shows against us**
+- **With all nuclei given, a plain circle of 5 µm around every nucleus is better here than SEPTUM:** .686 against .676 at full depth, .655 against .619 at a third of the molecules, .579 against .522 at a tenth, .458 against .455 at a thirtieth. 0.27.1 was behind it too, by more at full depth (.654).
+- SEPTUM is better than the circle when nuclei are missing: .526 against .357 with nuclei on one side, .552 against .524 if one kind of cells has none, .480 against .348 with half of them.
+- With all nuclei and a tenth of the molecules 0.28.0 is a little behind 0.27.1 (.522 against .529; 10 squares up, 14 down, up to 7 points).
+- Without nuclei the program calls .73 as many cells here as the outlines have (.66 in 0.27.1): many of its cells hold more than one. And it calls more cells on bare glass (10,504 against 7,022 in all squares together, with 0.3 % of the molecules).
+- Without nuclei, at full depth, 7 of the 43 squares lose more than half a point, up to 2.3 points.
+
+**Two ARI numbers, full depth**
+
+| | 0.27.1 | 0.28.0 |
+|---|---:|---:|
+| No nuclei: ARI over the molecules that both the program and the outlines place in a cell | .408 | .414 |
+| No nuclei: ARI over all molecules inside of outlined cells (foreground ARI) | .145 | .136 |
+| All nuclei: both placed | .847 | .852 |
+| All nuclei: foreground | .160 | .190 |
+| Nuclei on one side: both placed | .594 | .669 |
+| Nuclei on one side: foreground | .006 | .128 |
+
+The foreground ARI treats all molecules that the program leaves out as one big cell, so it is low wherever much is left out. That is why both numbers stand side by side.
+
+### Where nuclei are missing
+- **A stain that covers only a part of the slide, or misses nuclei, costs much less accuracy.** F1 outside of the given nuclei, mean of eight tissues (156 development sets), 0.27.1 to 0.28.0: nuclei on one side only 0.490 to 0.620, half of the nuclei 0.536 to 0.583, a tenth of them 0.489 to 0.561, one kind of cells without nuclei 0.538 to 0.584. With all nuclei given it stays as it was (0.667, 0.668). Four whole slides with half of the nuclei: 0.536 to 0.597.
+- **How:** the given nuclei teach which genes are nuclear, and cells without a given nucleus are looked for where these genes are. Places without any nucleus are told from places where some are missing, and are judged by themselves.
+- **Fewer given cells are split.** Whether a cell without a nucleus is called is now decided by the expected F1 counted in molecules and in cells alike. In a lung carcinoma (CosMx, 3 fields) F1 over all molecules goes from 0.769 to 0.775; with molecules alone it would have fallen to 0.766.
+
+### Without a stain
+- **Thin tissue is found.** At a tenth of the depth F1 goes from 0.435 to 0.490, at a thirtieth from 0.323 to 0.434, at a hundredth from 0.189 to 0.331; at full depth it stays at 0.552. Where the usual votes are silent, SEPTUM now asks whether molecules of different genes lie closer together than the molecules farther away would predict. If they do, there are cells.
+- **One law for the width of the cells** at every depth and for every size of the field.
+- **The gene weights settle.** With thousands of genes and few molecules they swung between two states until the limit of 1,000 rounds (21 of 624 runs, now 1).
+
+### In 3D
+- **Molecules at another depth no longer join a cell below or above them.** In simulated layers of cells, flat or bent, with loose molecules above them, F1 goes from 0.67 to 0.93 without nuclei and from 0.67 to 0.97 with them (10 fields each).
+- **Cells above each other are told apart more often without a stain.** In simulated stacks of three layers F1 goes from 0.48 to 0.58 if the layers lie 6 um apart and from 0.69 to 0.81 at 9 um; at 4 um nothing is gained (0.48). With nuclei given nothing changes (0.90 to 0.95).
+- On six real tissues with a z coordinate the change made no difference.
+
+### Speed and memory
+- **A tall stack streams ten times as fast** (640,000 molecules: 230 to 24 s).
+- **About a seventh less memory with nuclei given** (8 million molecules in 3D: 1.45 to 1.25 GB; the largest whole slide, 51 million molecules: 7.7 to 6.5 GB).
+- Without nuclei CosMx fields run about a tenth faster.
+
+### Fixes
+- A mirrored field could give other cells here and there, because the last bit of its scale differed. It gives the same cells now.
+- A molecule exactly at the reach could be treated differently in memory and from disk.
+- `segment_stream` crashed on CosMx pixel coordinates with a z column when no pixel size was given (`warnings` was not imported).
+- Reading a `.pbx` file with `cell/spatial` coordinates now says that molecules or small bins are expected, not whole cells.
+
+### What gets worse
+- **Slower from disk with nuclei given:** 53 million molecules of a prostate section take 110 to 123 s in place of 81 s on 8 threads, 82 to 83 s in place of 66 s on 16, with 0.47 in place of 0.40 GB on 8. In memory, 8 million molecules in 3D take 31.5 s in place of 28 s, and slides thinned to less than 5 million molecules about 1.4 times as long.
+- **Human lymph node, all nuclei given (62 fields):** cytoplasm F1 0.655 to 0.650, as more cells are called without a given nucleus. **U-2 OS cells without a stain (144 fields):** 0.653 to 0.647.
+- **Thin data with all nuclei given are a trade:** at a tenth of the depth 8 of 156 sets lose more than 0.03 and 7 gain as much; a whole colon slide goes from 0.542 to 0.530. There a plain circle of 5 um around every nucleus is still ahead, by 0.007 to 0.032 at a tenth of the depth and by 0.021 to 0.069 at a thirtieth. At full depth SEPTUM is ahead by 0.004 to 0.028 on these development squares, but behind by 0.010 on the blind section above.
+- **Noise beside thin tissue:** without a stain it is taken for tissue more often (54 of 156 sets at a tenth of the depth, 18 before). Nuclei painted on such noise get more cells at a tenth of the depth (9,006 in 132 sets, 5,598 before), fewer at full depth (253, 306 before).
+- Three open constants are added (13 in all, `C3_CONSTANT_AUDIT.md`).
+
 ## [0.27.1] - 2026-12-30
 
 ### Fixed
@@ -461,7 +548,7 @@ All notable changes to SEPTUM are documented here.
 
 ## [0.4.0] - 2026-12-20 (Held off PyPI — superseded by 0.5.0)
 
-*Note: Version 0.4.0 was held off PyPI after its independent five-tissue blind evaluations showed a depth-matched purity regression vs. 0.3.0 (`-0.0104 +/- 0.0063`, fixed-nucleus `-0.0106 +/- 0.0059`, `cell_to_nuclei_ratio = 1.4281`) and a negative pooled delta when including the excluded tiny vendor fixture. Version 0.5.0 fixes both root causes and ships directly over 0.3.1.*
+*Note: Version 0.4.0 was held off PyPI after its independent evaluation on five unseen tissues showed a depth-matched purity regression vs. 0.3.0 (`-0.0104 +/- 0.0063`, fixed-nucleus `-0.0106 +/- 0.0059`, `cell_to_nuclei_ratio = 1.4281`) and a negative pooled delta when including the excluded tiny vendor fixture. Version 0.5.0 fixes both root causes and ships directly over 0.3.1.*
 
 ### Added
 - **Confined 2D Steiner-shell cytoplasmic extent:** Computes a fixed, local, area-conserving disk-annulus reach `W_c = sqrt(R_loc,c^2 + B_loc,c) - R_loc,c` and unique-site spacing `h_c = g_med * sqrt(pi / 2)` once upfront via two-channel dyadic Lepski median pooling (`k = 12..1024`, appending `k_lim` when `2 * k_lim >= 3 * scales[-1]`) over exact `d == 0` deduplicated sites (`lexsort`), capping per-site area at `A_nuc` before dividing by multiplicity `mult` (preserving exact invariance under exact `d == 0` duplication even when the cap binds), and replacing the unbounded exponential tail with `T_surf = (1 + b / (R_{n,c} + b) - d / b) - (softplus((d - W_c) / h_c) - ln 2)` identically across C++20, reference, and CUDA backends (confinement disabled when `g_med <= 0`). Non-zero-jitter (`d > 0`) optical duplicate collapse is deferred to `0.4.1`.
@@ -473,7 +560,7 @@ All notable changes to SEPTUM are documented here.
 - **Zero-dependency test suite additions:** Pure-NumPy/SciPy ARI helper (no `scikit-learn` import), extent-invariant oracle suite, 9-orientation O(2) invariance test, low-depth/widened-mask no-collapse test, direct `u_n == 1` & `g_m == 0` guard test, slide-spanning stray-anchor hull validation test, sparse-tissue 10x exact-duplication cap-invariance test, 3D hull-refresh parity test, separated stain-free tissue test, flat-density checkerboard test, polarized tubule test, and 800k fake-prior null test.
 
 ### Changed (paired prebuilt-wheel comparison vs. 0.3.1)
-- **Open stain-referenced F1 (development/open tier, pending independent blind evaluations):** Mean across the 4 stain-referenced sections rises from 0.6380 to 0.6654 (+0.0275; median 0.6429 to 0.6508): CosMx lung 6 rises 0.6554 to 0.7232 (+0.0678), CosMx lung 9 rises 0.6107 to 0.6369 (+0.0262), CosMx lung 12 rises 0.6437 to 0.6636 (+0.0199), and Xenium lung cancer moves 0.6420 to 0.6380 (-0.0040, tying 5 um Voronoi at 0.6379).
+- **Open stain-referenced F1 (development/open tier, pending an independent evaluation on unseen tissue):** Mean across the 4 stain-referenced sections rises from 0.6380 to 0.6654 (+0.0275; median 0.6429 to 0.6508): CosMx lung 6 rises 0.6554 to 0.7232 (+0.0678), CosMx lung 9 rises 0.6107 to 0.6369 (+0.0262), CosMx lung 12 rises 0.6437 to 0.6636 (+0.0199), and Xenium lung cancer moves 0.6420 to 0.6380 (-0.0040, tying 5 um Voronoi at 0.6379).
 - **Development/expansion sections:** Healthy kidney rises 0.5590 to 0.5913 (+0.0323, above 0.2.0's 0.5875), breast ROI 0.6843 to 0.6844, breast rep1 0.6220 to 0.6309, pancreas 0.6187 to 0.6334, brain 0.6378 to 0.6399.
 - **Matched-depth co-expression purity:** Beats 5 um Voronoi on 6 of 6 open sections, 3 um Voronoi on 5 of 6 (4 of 4 stain-referenced), 0.3.1 on 4 of 6, and Baysor 0.9.0 on healthy kidney (-0.00146) and kidney cancer (-0.00188).
 - **Synthetics & held-out retention:** S5 corrupted-prior ARI 0.9268 to 0.9283; S4 stain-free background recall 0.7912 to 0.8123; held-out 600-cell stain-free transcript assignment 0.9848–0.9882 to 0.9854–0.9884; low-depth 20-tx/cell cytoplasm assignment 0.9557 to 0.9604; flat-density tile-50 checkerboard unchanged at 1/13 seeds (max 6 cells).

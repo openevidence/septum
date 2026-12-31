@@ -31,7 +31,12 @@ struct Job {
     bool active()const{return source.prep.active&&!source.field.collinear;}
     publish::Report finish(int cells,int post){
         require(bool(answers),"inactive output");
-        auto report=answers->finish(team,source.scratch,cells,post);answers.reset();return report;
+        vector<int> dead;
+        dead.reserve(2+files.size());
+        dead.push_back(source.store.file);
+        dead.push_back(source.scratch.file);
+        for(int fd:files)dead.push_back(fd);
+        auto report=answers->finish(team,source.scratch,cells,post,&dead);answers.reset();return report;
     }
 };
 using Session=shared_ptr<Job>;
@@ -78,7 +83,7 @@ struct Frame {
             L n=min(row_block,f.nuclei-i);f.names.read(names.data(),i,n);
             for(L j=0;j<n;++j)above=max(above,names[j]);
         }
-        return std::make_tuple(f.n,f.gap,g.lx,g.ly,g.scale,g.z.planes,bool(f.layers),f.nuclei,f.core,f.tall,above,bool(f.weight));
+        return std::make_tuple(f.n,f.gap,g.lx,g.ly,g.scale,g.z.planes,bool(f.layers),f.nuclei,f.core,f.tall,above,bool(f.weight),g.side);
     }
 };
 // A complete width request. Aperture, taps and the choice of support
@@ -253,11 +258,16 @@ struct Trace {
         auto held_vec=frame->gene_mass();
         return std::make_tuple(fit.rounds,fit.size,std::exp(fit.r1-fit.r0),fit.nu,std::move(lean_vec),std::move(held_vec));
     }
-    L label(L fresh,I far,I fine,D floor,const vector<D>& tall,const vector<D>& mine){
+    auto sheet_stats(I coarse,I grid_k,I far_max){
+        return sheet_z::sf_stats(frame->physical(),paths.hill,alive,coarse,grid_k,far_max,frame->temp());
+    }
+    L label(L fresh,I far,I fine,D floor,const vector<D>& tall,const vector<D>& mine,
+            vector<D> z0={},D sig_z=0.,D px_z=0.5,I hz=0,vector<B> keep_rz={}){
         auto& job=*frame->run;
         require(grid.paired&&grid.rims&&job.answers,"incomplete held-out comparison");
         Arena::Scope scope(frame->temp());
-        auto d=settle::assign(frame->physical(),grid,paths,alive,fresh,{far,fine,floor},tall,mine,*job.answers,frame->temp(),job.team);
+        sheet_z::Spec sheet{std::move(z0),sig_z,px_z,hz,std::move(keep_rz)};
+        auto d=settle::assign(frame->physical(),grid,paths,alive,fresh,{far,fine,floor},tall,mine,sheet,*job.answers,frame->temp(),job.team);
         return fresh+d.live;
     }
 };

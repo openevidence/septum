@@ -274,7 +274,7 @@ inline py::tuple two_phases(
             nu = std::min(std::max(b / std::max(c, tiny), tiny), 1.0 - tiny);
         };
         fit();
-        std::vector<double> old(static_cast<size_t>(genes), 0.0), mean(static_cast<size_t>(keys), 0.0);
+        std::vector<double> old(static_cast<size_t>(genes), 0.0), step_(static_cast<size_t>(genes), 0.0), mean(static_cast<size_t>(keys), 0.0);
         std::vector<i64> pull_of(static_cast<size_t>(genes), 0);
         for (;;) {
             std::copy(lean, lean + genes, old.begin());
@@ -291,14 +291,18 @@ inline py::tuple two_phases(
             fit();
             ++rounds;
             // Settled: the weights move by next to nothing beside their own size and their counting noise.
-            double moved = 0.0;
+            double moved = 0.0, onward = 0.0;
             size = 0.0;
             for (i64 g = 0; g < genes; ++g) {
-                const double c = static_cast<double>(of_gene[g]) / all;
-                moved += c * (lean[g] - old[g]) * (lean[g] - old[g]);
+                const double c = static_cast<double>(of_gene[g]) / all, d = lean[g] - old[g];
+                moved += c * d * d;
+                onward += c * d * step_[g];
                 size += c * (lean[g] * lean[g] + noise[g]);
+                step_[g] = d;
             }
             if (moved <= tight * tight * size || rounds >= most) break;
+            // Each half learns from the other, so the weights may swing for ever.  Where they turn back they go half the way.
+            if (onward < 0.0) for (i64 g = 0; g < genes; ++g) lean[g] = std::nearbyint((old[g] + 0.5 * step_[g]) * 1048576.0) / 1048576.0;
         }
         // The genes truly differ by the spread beyond their counting noise; every gene keeps its own share of that.  The spread
         // is one more number to tell, so it has to be worth its price, half the logarithm of the number of genes.

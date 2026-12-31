@@ -1,4 +1,4 @@
-# SEPTUM 0.24.0 — Mathematical Method & Architecture
+# SEPTUM 0.28.0 — Mathematical Method & Architecture
 
 **SEPTUM** assigns 2D or 3D subcellular spatial transcriptomics molecules (Xenium, CosMx, MERFISH/MERSCOPE, Stereo-seq, Visium HD) to cells with **zero tuning knobs**, running identically in both **stain-free** mode (from transcript coordinates and gene identities alone) and **prior-guided** mode (when nuclear or membrane masks are provided).
 
@@ -73,7 +73,7 @@ Version `0.20.0` adds zero new statistical constants and preserves 100% bit-exac
 
 ### Two-Phase Stain-Free Nuclear-Gene Weighting & Zero-Constant Guided Rescues (`0.21.0`)
 Version `0.21.0` adds zero new empirical cliff constants (`9` open cliffs unchanged) and introduces four unified, bit-exact (`CPU == reference.py`) mathematical refinements:
-- **Two-phase nuclear-gene enrichment (`two_phases.hpp`, `solver.py`):** After initial stain-free hill discovery, an `O(mz)` z-brick streaming EM loop separates inner-versus-outer transcript distributions per gene across hills (converging at `TIGHT = 1e-3`, exact fixed-point accumulation for bit-identical multi-threading and `CPU == reference.py` parity) and reweights the field by learned nuclear-gene enrichment, lifting stain-free whole-cell recovery across large-cell and neuropil-rich tissues.
+- **Two-phase nuclear-gene enrichment (`two_phases.hpp`, `solver.py`):** After initial stain-free hill discovery, an `O(mz)` z-brick streaming EM loop separates inner-versus-outer transcript distributions per gene across hills (converging at `TIGHT = 1e-3`, exact fixed-point accumulation for bit-identical multi-threading and `CPU == reference.py` parity) and reweights the field by learned nuclear-gene enrichment, lifting stain-free whole-cell recovery across large-cell and neuropil-rich tissues. Each gene half learns from the other, so nothing keeps the weights from turning back at every round: with thousands of genes and few molecules they swung between two states until the limit of 1,000 rounds. Since `0.28.0` they go half the way where they turn back. Of 624 runs on development sets 21 met the limit before and one does now, where the genes tell nothing and no weight is used in the end; half of the runs settle within 17 rounds, all others within 123.
 - **Linear contrast-times-evidence scale selection & multi-width `_apart()` (`solver.py`):** Walks stain-free smoothing width uphill from the evidence peak by `E(w) * C(w)` (retaining `L5b` valley-margin compensation for guided borders) and verifies standing-apart separation across widths between the evidence peak and the chosen scale so very deep hollow cells recover cleanly while all smooth/blurred nulls remain at `0`.
 - **Pooled patch-vote rescue.** Removed in `0.27.0`, see "Do the given nuclei and the RNA belong together?"
 - **Nuclear-surface bridge reach (`B2_bridge_rms`, `field_accel.hpp::nuclear_bridge_half`):** Inside accepted tissue `T*`, floors guided cytoplasmic reach at the free inter-nuclear midpoint `0.5 * median(max(0, d_nn - r_rms_i - r_rms_j))` in 2D and scaled 3D, preventing sub-cellular density hills from truncating packed large cells while preserving `0` false calls on every null.
@@ -115,8 +115,8 @@ A stain misses nuclei: some at random, and sometimes those of a whole cell type.
 - **Genes speak within given cells (`_by_genes`, `_witnesses`).** Every given cell is compared with itself without its nucleus, so differences between kinds of cells do not matter. Two things are learned: the log odds of every gene, without the cell that is judged; and how many molecules of one cell are as good as independent witnesses, because every cell has a composition of its own and its thousandth molecule says little that is new. Genes that given cells do not show say nothing: a hill made of them is judged by its mass alone.
 - **Cells are like the given cells around them (`K.near_mean`).** What is left of each hill's mass, and its height, are divided by the mean of the `16` nearest given cells (`POPULATION`), so that uneven depth does not matter. A cell takes each rank among the given ones alike. Pieces of cells take low ranks: a mixture of laws that fall evenly over the ranks, and none stands above all given cells. Background has the genes of whole cells, but it is both light and low.
 - **The likeliest mixture, found exactly (`_mixed`).** All laws that raise the likelihood most among their neighbours join the mixture at once, Newton's method without negative parts finds the shares, and it ends when no law can add anything in 64 bits. This is done without background, with one law for it, with two, and so on, as long as one more pays for itself; the answers are averaged by their evidence (Schwarz).
-- **Two passes.** A wide hill hides a missing cell behind a given one. A narrow hill breaks a cell up, but the mixture sees that. So the cells without a given nucleus are first counted on hills as narrow as half a nuclear radius. That count gives the share of all nuclei that is known, the share sets the width of the hills (`_nuclear_width`), and the second pass reads them.
-- **Decision.** As many new cells are called as make the expected F1 over all cells greatest. A new cell takes its hill from the nearest given ones, and what they would have been right about counts against it.
+- **Two passes** (three since `0.28.0`, see "Where nuclei are missing"). A wide hill hides a missing cell behind a given one. A narrow hill breaks a cell up, but the mixture sees that. So the cells without a given nucleus are first counted on hills as narrow as half a nuclear radius. That count gives the share of all nuclei that is known, the share sets the width of the hills (`_nuclear_width`), and the second pass reads them.
+- **Decision (`_additional`).** As many new cells are called as make the F1 to expect over all cells greatest. A new cell takes its hill from the nearest given ones, and what they would have been right about counts against it. Since `0.28.0` it is the sum of two F1, one that counts molecules and one that counts cells. In molecules alone, what lies within the reach of a given nucleus is called anyway, so a given cell could be split for nothing; in cells alone, a cell with three molecules would count as much as one with three hundred. Neither count is known to matter more, so both have the same weight. On three fields of a lung carcinoma (CosMx), where the genes hardly tell a nucleus from its surroundings, this leaves out 650 of 4,616 new cells, and F1 rises from 0.766 to 0.775.
 - **Rounding.** With nuclei given, the pixels stay on the ladder of widths and only the smoothing follows the exact width. Otherwise a width that differs by a trifle would redraw the borders of all hills. The number of witnesses is searched continuously, not in steps.
 
 ### Do the given nuclei and the RNA belong together? (`0.27.0`)
@@ -130,7 +130,7 @@ Where data are thin or blurred, the RNA by itself shows no cells. The given nucl
 - **Where they belong together (`_where_true`).** Every square gets a likelihood ratio: the lesson holds there as strongly as in the whole region, or not at all. The error is measured from the squares, each taken with those next to it. So neighbours that say the same, because one cell lies in both, count once. It is never less than if every molecule spoke for itself. The likeliest region is found by the same exact cut and at the same price per edge as tissue (`region_cut`). Squares without a nucleus say nothing, but they connect.
 - **The price.** Every connected piece, taken in or left out, must be worth `log(3 n)` nats beyond its border: chance brings that on any of the three boards once in `n` fields, the number of molecules. The evidence of single pieces is as rare in noise as it should be, or rarer. In 15,000 fields of even, sloped, patchy or doubled noise, 6 nats came up in 0.1 % of the fields; three boards allow 0.7 %.
 - **Nuclei are places.** Most of what lies in the middle of the nuclei of a piece must be their own. Labels that were carried apart with blurred molecules fail here.
-- **What follows.** All given nuclei whose middle lies in that region are kept, and the others are not. No cell without a nucleus is called there, because the RNA shows none.
+- **What follows.** All given nuclei whose middle lies in that region are kept, and the others are not. No cell without a nucleus is called there, because the RNA shows none. (Since `0.28.0` crowds of molecules may show the tissue instead, see "Where nuclei are missing".)
 - **In memory and from disk.** Both hand out their molecules a quarter of a million at a time to the same lines of `solver.py`, so there is one test and not two. All sums are of whole parts and do not depend on the order of the molecules.
 
 On 132 development sets none of 1,320 false grids of nuclei passes, and 2 of 5,275 other false nuclei do (mirrored, moved or painted at random, at eight depths and blurs), both on one tissue and by less than one nat. Of the true nuclei, those of 131 sets pass at full and at a tenth of the depth, 128 at a thirtieth, and 105 at a hundredth. Where noise consists of patches as large as cells, each with its own genes and its own density, nuclei drawn on the densest spots do pass in some fields (131 of 912, before 110): there the genes tell where the nuclei lie.
@@ -138,20 +138,49 @@ On 132 development sets none of 1,320 false grids of nuclei passes, and 2 of 5,2
 If the RNA shows tissue in one part of a field only, the rest is a field of its own and the test is made there. The size of nuclei (`core`) is taken from those seen in two places or more, so nuclei of single molecules do not make it zero.
 
 ### How well is the width known without a stain? (measured for `0.27.0`)
-Without nuclei the size of a cell has to come out of the RNA itself. The program knows no unit: if all coordinates are multiplied by 1000, the cells stay the same. This has a price, and we measured it on 146 sets of seven tissues, at full depth and thinned to a third and a tenth. The numbers are F1 over all molecules, as means over the tissues.
+Without nuclei the size of a cell has to come out of the RNA itself. The program knows no unit: if all coordinates are multiplied by 1000, the cells stay the same. This has a price, and we measured it on 146 sets of seven tissues at five depths. The numbers are F1 over all molecules when every molecule climbs a hill of the given width, as means over the tissues, in the sets where the program finds cells.
 
-| Width | Full depth | A third | A tenth | Mean |
-|---|---:|---:|---:|---:|
-| the program's own choice | 0.510 | 0.473 | 0.386 | 0.456 |
-| one constant for all sets, 1.8 um | 0.525 | 0.498 | 0.440 | 0.488 |
-| 0.26 times the true distance between neighbouring cells | 0.524 | 0.503 | 0.451 | 0.493 |
-| the best width of every set | 0.536 | 0.511 | 0.458 | 0.502 |
+| Width | Full depth | A third | A tenth | A thirtieth | A hundredth | Mean |
+|---|---:|---:|---:|---:|---:|---:|
+| the program's own choice in `0.27.0` | 0.524 | 0.494 | 0.445 | 0.408 | 0.404 | 0.455 |
+| the program's own choice in `0.28.0` | 0.523 | 0.501 | 0.463 | 0.437 | 0.430 | 0.471 |
+| one constant for all sets, 2.1 um | 0.529 | 0.522 | 0.506 | 0.523 | 0.579 | 0.532 |
+| 0.28 times the true distance between neighbouring cells | 0.538 | 0.527 | 0.516 | 0.538 | 0.596 | 0.543 |
+| the best width of every set | 0.552 | 0.534 | 0.521 | 0.548 | 0.601 | 0.551 |
 
-- **A constant does better in ordinary tissue.** The constant was chosen on the other tissues each time and came out as 1.8 um every time. In human and mouse tissue the distance between neighbouring cells differs by only 21 % from set to set, while the program's own width errs by 40 %. The loss is greatest in thin colon (0.244 against 0.375 at a tenth of the depth) and thin ileum (0.210 against 0.410).
-- **It fails where cells have another size.** In cultured cells that lie 21 um apart the constant gives 0.43 and the program 0.72. The same would hold for pixels, for bins and for tissue of other organisms. So no size of a cell is built in.
-- **Why the data do not tell the size better.** The density of the RNA has no scale of its own. The excess of pairs of molecules falls with the logarithm of their distance from 0.3 to 30 um, and the number of hills times the square of the width stays the same within 5 to 10 % at every width. Some 200 rulers made from the density and from contrasts between genes err by 25 to 40 %. Those that seemed to do better had a micrometre hidden in them: a smallest distance, the size of a tile, the limit of a spectrum.
-- **One ruler works, but it needs a teacher.** The genes of true nuclei alternate with those of the cytoplasm at the distance of the cells, and give 0.490. Without a stain the program finds these genes only in part.
+- **A constant does better in ordinary tissue.** It was chosen on the other tissues each time and came out as 2.1 um every time. In human and mouse tissue the distance between neighbouring cells differs by only 20 % from set to set, while the program's own width errs by 27 % at full depth, 39 % at a tenth of it and 65 % at a hundredth.
+- **It fails where cells have another size.** In cultured cells that lie 18 um apart the constant gives 0.56 at full depth and the program 0.76. The same would hold for pixels, for bins and for tissue of other organisms. So no size of a cell is built in.
+- **Why the data do not tell the size better.** The density of the RNA has no scale of its own. The excess of pairs of molecules falls with the logarithm of their distance from 0.3 to 30 um, and the number of hills times the square of the width stays the same within 5 to 10 % at every width. Some 200 rulers made from the density and from contrasts between genes err by 25 to 40 % at full depth. Those that seemed to do better had a micrometre hidden in them: a smallest distance, the size of a tile, the limit of a spectrum.
+- **One ruler works, but it needs a teacher.** The genes of true nuclei alternate with those of the cytoplasm at the distance of the cells. With them the width errs by 18 % at full depth, 21 % at a third and 24 % at a tenth. Without a stain the program finds these genes only in part.
 - **What to do.** `diagnostics["width"]` tells the width that was used. In tissue whose cells lie 5 to 10 um apart, a value above 3 um means that hills hold several cells; with nuclei, even with some of them, the size is known.
+
+### The width of the cells: the middle between two numbers of cells (`0.28.0`)
+Without nuclei the cells of a field are cut at one width $w$. The scan of section 3 gives two rulers for it.
+
+- **$A$, the width at which the votes hold most evidence.** It depends on the depth. It is never much less than the spacing of the molecules, whatever the cells are like: in the median it is 0.26 times the distance between neighbouring cells at full depth, and 0.99 times at a thirtieth of it.
+- **$B$, the width at which the power is greatest once it is divided by the root of the width.** (The power tells how far the two gene halves agree on where the RNA is denser than in the ring around.) It hardly depends on the depth (0.24 and 0.35), but it errs by about 40 % from tissue to tissue.
+
+Until now the cells were cut at $\sqrt{AB}$. In thin tissue that is too wide. It also made the cells depend on the size of the field: in a small thin field the votes are silent and $B$ alone decides, in a large one they speak, and bring their $A$ with them.
+
+The number of hills falls with the square of their width, in every tissue and at every width. So each ruler foretells a number of cells, and neither of them is known to be the better one. The cells are now cut so that their number lies in the middle of the two:
+
+$$\frac{1}{w^2}=\frac12\left(\frac{1}{A^2}+\frac{1}{B^2}\right).$$
+
+No number is fitted, and $w$ is never more than $\sqrt2$ times the smaller ruler. $B$ is now looked for down to 0.28 spacings, where a smoothing window ($4\pi w^2$) holds one molecule on the average, and no longer only to half the spacing. What evidence there is at widths that only $B$ has looked at does not count for whether there are cells. Where the votes are silent, $w=B$.
+
+| F1 without nuclei, `0.27.0` → `0.28.0` | Full depth | A third | A tenth | A thirtieth | A hundredth |
+|---|---:|---:|---:|---:|---:|
+| Four whole slides | 0.556 | 0.531 → 0.532 | 0.463 → 0.491 | 0.432 → 0.485 | 0.340 → 0.477 |
+| The same slides, every square alone | 0.540 → 0.543 | 0.489 → 0.505 | 0.446 → 0.482 | 0.345 → 0.442 | 0.189 → 0.339 |
+| 156 sets of eight tissues | 0.552 | 0.517 → 0.528 | 0.435 → 0.490 | 0.323 → 0.434 | 0.189 → 0.331 |
+| The same sets, one half replaced by even noise | 0.523 → 0.525 | 0.437 → 0.470 | 0.316 → 0.399 | 0.200 → 0.310 | 0.082 → 0.213 |
+| Sets that lose, gain more than 0.03 | 3, 2 | 3, 14 | 4, 56 | 0, 79 | 0, 63 |
+
+  These numbers hold what this section and the next bring together. By itself, with the question of the next section asked in both, the law of the width raises the mean over the sets by 0.006 at a third of the depth, by 0.014 at a tenth and by 0.032 at a thirtieth. The slides are those squares of 1 mm of a colon cancer (24), an ovary (24), a brain (12) and a prostate (20) that were open for development, as one field each with up to 51 million molecules; F1 is the mean over the squares.
+
+- **A whole slide is now as good as its squares or better, at every depth.** Before, thin slides were worse than their squares alone.
+- **Noise.** Of 4,610 fields without cells (962 and 3,648, as in the next section) the same 116 return cells as before, and no other.
+- **What remains.** (1) One brain square with few molecules loses 0.095 at full depth, as the votes there see structures inside of cells; within the whole slide it does not. (2) Lung (CosMx) loses 0.004 to 0.006 from full depth to a tenth of it. (3) The width stays the largest error in thin tissue, as the table above shows.
 
 ### RNA between the cells, without a stain (`0.27.0`)
 Without nuclei, every molecule in tissue went to the cell whose hill it climbs. But not all RNA lies in cells: in our brain data 43 % of it lies outside of the outlined cells. `solver.py::_between` leaves out what the genes show not to be the cell's.
@@ -187,6 +216,103 @@ $$\hat\lambda=\frac{\sum_h\sum_{i\in h} f_i\,(\ell_h-\ell_i)}{\sum_h \ell_h\sum_
 - **Why it stops at one.** In real tissue the genes say that even more is foreign than suspected ($\hat\lambda$ is 1.0 to 1.4 at full depth, as the median of each tissue). To follow them further, up to all RNA at the height where hills meet, gains more in brain and colon, but it takes own RNA from cultured cells and from cells with thin cytoplasm.
 - **With nuclei given nothing changes.** There the reach of the cells does this work. The same cut on top of it gained in brain only and lost in most other tissues.
 - **Fixed numbers.** The core is what lies above half of the height; anything from 0.35 to 0.7 gives the same F1 within 0.0002. Six cells around a cell are the average in a plane (Euler); twelve give the same within 0.0001.
+
+### Thin tissue: molecules of different genes that crowd (`0.28.0`)
+Without nuclei, the votes of two gene halves tell whether there are cells (section 2). They need many molecules. In a field of 1,600 cells with ten molecules each, where the eye sees every cell, the votes are silent and no cell was found. When they are silent, `solver.py::_crowd` asks another question: do molecules of different genes lie closer together than those farther away foretell? It is asked for the whole field, and again for what is left of it once the tissue that the votes show has been taken out.
+
+- **A bet that no even density can win (`K.neighbors`).** Every molecule is held against its 200 nearest, which lie within eight spacings on the average. Let $r_j$ be the distance to the $j$-th, and $r_K$ that to the last. Where the density is even, however high it is, they are spread evenly over the disc that they fill, so $u=(r/r_K)^2$ is spread evenly from 0 to 1. For any $h$ with $\int_0^1 h\,du=0$ the mean of $1+v\,h(u)$ is then one, and who bets on it gains nothing on the average. A molecule gains
+
+$$\tfrac12\sum_{j\,:\,\text{another gene}}\ln\bigl(1+v\,h(u_j)\bigr).$$
+
+  It is one half because both molecules of a pair count it. Pairs of one gene do not count: they may be one molecule that was read twice. A place with several molecules counts once. At its edges the field goes on as in a mirror.
+- **What $h$ sees.** It is a bump as wide as the spacing, $e^{-r^2}$, without its parts along $1$ and $r$ on the disc (the sharp law), and without its part along $r^2$ as well (the strict law). So a density that falls evenly with distance gains nothing, as beside any border of a dense patch; by the strict law, a blurred image gains nothing either.
+- **All divisions of the field at once (`K.regions`).** Squares of two spacings add up the gains of their molecules, at most $\ln 2$ each, so that no clump speaks alone. A square is noise, or tissue in which cells are denser than their surroundings by $v=1/16,1/8,\dots,1$. Four squares have a parent, four parents have one, and so on; a child has the label of its parent, or a new one with a small chance. One pass up this tree sums over all labels of all squares exactly, one pass down gives the chance of every square to be noise. The mean is taken over five such chances ($1/4$ to $1/1024$) and three positions of the tree, so that every place lies well inside a square of one of them. No border needs a price: all borders are weighed together.
+- **Whether, and where.** In noise the mean of $e^E$ is about one or less, so $E\ge\ln M$, with $M$ squares, is wrong about once in $M$ fields. The strict law decides whether there is tissue. The sharp law, which sees weaker tissue, tells where: in the squares that are tissue with a chance above one half.
+- **A crowd has to be as wide as a disc that holds one molecule (`_crowd_laws`).** Molecules that were read several times under other names crowd as well, but closer, and so do clumps of stray RNA on bare glass. Crowds of eight widths, from a quarter of that disc to 2.8 times of it, are held against all distances in the field. If one that is narrower than the disc explains them best, there are no cells. In 24 rectangles of real glass from four slides this leaves cells in one, as in `0.27.0`; if crowds of half that width counted, it would be six. The price is paid where cells hold two or three molecules: at a thirtieth of the depth 10 more of 156 sets stay without cells.
+- **The width of the cells.** Only one ruler is left, that of the greatest power (see the section before). It is looked for between 0.28 spacings and one, as the votes were silent from the spacing on. Fields as thin as this cannot tell the genes of nuclei from others, so molecules climb the plain density.
+- **The same from disk.** `segment_stream` calls the same function. The gains are whole numbers and the field is read in strips; how it is cut changes nothing. In 21 million molecules of noise, where the question is asked for the whole field, it takes 14 s more on 8 threads (23 s in place of 9 s) and no more memory; from disk 46 s in place of 29 s, at 317 MB.
+
+| F1 without nuclei, `0.27.0` → `0.28.0` | Full depth | A third | A tenth | A thirtieth | A hundredth |
+|---|---:|---:|---:|---:|---:|
+| Brain (12) | 0.612 → 0.611 | 0.590 → 0.597 | 0.558 → 0.565 | 0.482 → 0.527 | 0.413 → 0.490 |
+| Prostate (20) | 0.559 | 0.516 → 0.520 | 0.492 → 0.504 | 0.436 → 0.490 | 0.224 → 0.364 |
+| Colon cancer (24) | 0.375 → 0.387 | 0.289 → 0.339 | 0.250 → 0.341 | 0.117 → 0.287 | 0.040 → 0.170 |
+| Ovary (24) | 0.613 → 0.614 | 0.562 → 0.563 | 0.482 → 0.516 | 0.343 → 0.463 | 0.079 → 0.332 |
+| Lung (CosMx) (19) | 0.591 → 0.587 | 0.576 → 0.570 | 0.514 → 0.509 | 0.417 → 0.473 | 0.128 → 0.391 |
+| Ileum (MERFISH) (8) | 0.373 → 0.364 | 0.331 → 0.357 | 0.212 → 0.259 | 0.150 → 0.215 | 0.055 → 0.193 |
+| Xenium v1 (41) | 0.549 → 0.548 | 0.535 → 0.541 | 0.256 → 0.522 | 0.009 → 0.332 | 0.000 → 0.065 |
+| Cultured cells (8) | 0.742 → 0.740 | 0.739 → 0.740 | 0.714 → 0.707 | 0.631 → 0.682 | 0.572 → 0.639 |
+| **Mean of the eight** | **0.552** | **0.517 → 0.528** | **0.435 → 0.490** | **0.323 → 0.434** | **0.189 → 0.331** |
+| Sets without any cell | 0 | 4 → 2 | 25 → 3 | 55 → 21 | 89 → 53 |
+| One half replaced by even noise | 0.523 → 0.525 | 0.437 → 0.470 | 0.316 → 0.399 | 0.200 → 0.310 | 0.082 → 0.213 |
+
+  F1 over all molecules, thinned to the given share, in fields of mostly less than one square millimetre; the number of sets stands in brackets (at a hundredth, six sets with fewer than 500 molecules are left out). The law of the width (the section above) has its part in these numbers. By itself the question about crowds changes nothing at full depth, and no set loses by it.
+
+- **Thin beside dense.** The question is asked for the whole field, and again for what is left of it once the tissue that the votes show has been taken out. In fields in which one half is ten times thinner than the other, F1 in the thin half goes from 0.442 to 0.487 if the dense half has its full depth, from 0.356 to 0.465 if that has a third of it, and from 0.253 to 0.451 at a tenth. The dense half does not lose.
+- **Noise.** In 962 fields without cells the count of fields with cells stays at 19 (all of them real tissue blurred by 6 um), in 3,648 fields of dense and thin patches, doubled molecules and patches of genes at 97. No new one is among them.
+- **Fixed numbers.** Bumps of 0.7 to 1.4 spacings give nearly the same evidence. Weaker strengths, down to $1/64$, find one set more in 150. The bar for a square may lie at 0.5 or 0.7. `C3_CONSTANT_AUDIT.md` has every new number halved and doubled.
+- **What remains.** (1) Cells with two or three molecules are not found. (2) Noise beside thin tissue is often taken along: at a tenth of the depth cells lie deep in the noise half of 54 of 156 sets (18 before). (3) Pieces of glass that are cut out along the border of the tissue and run as a field of their own get cells more often than before (27 of 49, 5 before); rectangles of glass do not. In whole slides at full depth 2.3 % of the cells lie on glass (2.1 % before), at a third of the depth 2.4 % (1.6 % before).
+
+### Cells in a field with a depth: layers, or one bent sheet (`0.28.0`)
+Molecules often come with a third coordinate. Two things have to be known: whether cells lie above each other, and, if they do not, which molecules lie so far above or below a cell that they are not its own.
+
+**Are there layers? (`_depth`, `_layers`)**
+- **With nuclei:** the third axis is stretched until the nuclei are as tall as they are wide. The field is deep if more nuclear molecules then have a molecule of their own nucleus as nearest neighbour than without a depth. If no width of cells was found in the plane at all, it is deep as well when nothing is lost that way and the field is taller than two nuclear radii.
+- **Without nuclei:** the votes of the two gene halves are taken from layer to layer, at the width of the cells if one is known, and else at every width looked at up to four spacings of the molecules. More than half of the votes have to come in pairs. If several widths are tried, each pays `log(n)` for its `n` votes (Schwarz), so that trying many finds nothing in noise.
+- A field of fewer than 4 layers without nuclei, or 2 with them, is segmented in the plane. A warning tells so.
+
+**One sheet, flat or bent (`_middles`, `_on_sheet`, `_sheet_z_keep_rz`).** In the plane a molecule far above a cell looks like one of its own. So every cell gets a middle along the depth, and what lies too far from it is left out. As every cell has its own middle, the sheet may be bent or tilted.
+
+1. **The middle.** Without nuclei it is the middle of the shortest stretch that holds a quarter of the molecules of a hill. Loose molecules above or below hardly move it. With nuclei it is the median of the molecules in the nucleus; a cell without one takes the median of all.
+2. **The spread.** Without nuclei, twice the median length of these stretches; with nuclei, twice the median distance of nuclear molecules from their middle. It is never less than one step of the depth coordinate. All distances from the middle are counted in spreads, in bins of half a spread, for all cells together.
+3. **How far a cell goes.** Both gene halves are smoothed by one spread, and every bin climbs to the top of its half. The share of molecules that reach the top at the middle, in both halves, falls with the distance and is made to fall evenly. A cell goes as far as the F1 to expect rises (`_least`, as in the plane). Molecules farther away belong to no cell. Those in a given nucleus always stay.
+
+There is no limit to the number of steps a bin climbs: every step goes up, so none is taken twice. If a field has several layers, cells are cut in all three directions and this step is not needed.
+
+**Where it goes wrong.** A strongly bent sheet can look like layers. In 6 of 20 simulated sheets that rise and fall by 7.5 um, with cells about 10 um wide, the program found layers without nuclei. In five of them the number of cells stayed right (49 to 53 for 49); in one the 49 cells were cut into 418 pieces. With nuclei given this did not happen.
+
+`stream_sheet_z.hpp` and `stream_claim.hpp::guided_sheet_stats` do the same from disk. The compiled `owner_depths` reads cell by cell what `reference.py` sorts as a whole. `C3_CONSTANT_AUDIT.md` shows what happens if the numbers are halved and doubled.
+
+### Where nuclei are missing (`0.28.0`)
+A stain may cover one part of a slide only, and where it does it misses some nuclei. Until now both did more harm than the given nuclei could make good. With a tenth of the nuclei F1 over all molecules was 0.508, without any 0.552. There were three reasons. Molecules climbed the plain density, although the given nuclei know best where nuclei lie. One share of missing nuclei was taken for the whole field, even if they were complete on one side and absent on the other. And in thin tissue no cell without a given nucleus was called at all. `solver.py::_deal` now goes over the field three times:
+
+1. **Narrow hills tell how many cells have no given nucleus.** A wide hill hides a missing cell behind a given one; a narrow one breaks cells up, and that is seen (`0.25.0`).
+2. **Hills of the right width tell how far a cell goes.** These are hills of density, and the law of distance is learned from them alone.
+3. **Hills of nuclear genes show which of them are cells.** The given nuclei teach the genes (`_taught`), and the molecules climb the map of these genes that the program without a stain has used since `0.26.0`. A hill of this map ends where the nuclear genes do, so it is not asked how far a cell goes: in flat cultured cells the reach would come out as short as the nucleus.
+
+**What the nuclei teach (`_taught`).** Every gene is counted inside of the given nuclei and in a ring around them that is one nuclear radius wide. The log ratio of both is drawn to the mean of all genes as far as it may be chance (DerSimonian and Laird, 1986). A gene counts less if it is rarer in and around the given nuclei than in the whole field: then it belongs to other cells, and the given ones know nothing about it.
+
+**How many cells are missing (`_missing_probability`).** What the hills of missing cells look like is learned from the hills with one given nucleus, but for two reasons these are heavier. If $k$ cells share a hill, it has a given nucleus about $k$ times as often. And in thin data no molecule may lie in the nucleus of a small cell; such a nucleus is as good as missing. So the count came out two to four times too low when few nuclei were given. Now every hill with a given nucleus counts as
+
+$$\frac{1}{\bigl(1+\lambda\,(1-q)\bigr)\,s},$$
+
+where $q$ is the share of all cells whose nuclei are given, $\lambda$ how many further cells to expect on the hill, and $s$ the chance that at least one molecule of the cell lies in its nucleus. $\lambda$ grows with the square of what the hill holds, and its size follows from how often two given nuclei share a hill. $q$ follows from the count and the count from $q$; two to five rounds are enough. Of five laws for $\lambda$ the square found the share best: with a tenth of the nuclei given it is off by more than 1.5 times in 38 of 154 sets, without any law in 108. Without both corrections F1 falls by 0.02 at full depth and by 0.06 at a thirtieth of it when a tenth of the nuclei is given.
+
+**How wide the hills are.** The nuclei tell which width suits the cells they belong to, the share $q$. For the others, neither the nuclei nor the RNA are known to tell it better. So, as without nuclei, the number of cells lies in the middle of what both foretell: $1/w^2=a/w_n^2+(1-a)/w_r^2$ with $a=(1+q)/2$.
+
+**Places without any nucleus (`_unlit`, `_sites`).** Let hills have a given nucleus with the chance $q$, the same wherever nuclei are given. Then $m$ hills that lie together have none, somewhere in a field of $N$ hills, about once by chance if $(1-q)^m=1/N$. Where $m$ hills lie nearer than the nearest one with a given nucleus, no nuclei were given. Such places tell nothing about the share, the width or the reach. Their hills are judged by themselves, against the given cells.
+
+**Is there tissue in such a place (`_beyond`)?** It may as well be glass or noise. The votes of section 2 are counted there, at the width at which the votes around the given nuclei say most, from the spacing of the molecules on. If they agree about as often as those, rather than half of the time as in noise, all of its hills may be cells. If not, only those may be cells that lie where the votes tell of tissue, or where the RNA shows it by itself as in a field without nuclei.
+
+**Thin tissue.** Where the votes are silent, crowds of molecules (the section above) are now asked with nuclei given, too. Before, only the nuclei could vouch for tissue, and no cell without one was called there. The borders of crowds are coarse. So nuclei that do not belong together with the RNA are left out with what surrounds them, if others do belong.
+
+| Nuclei given, F1 `0.27.0` → `0.28.0` | Full depth | A third | A tenth | A thirtieth |
+|---|---:|---:|---:|---:|
+| All nuclei | 0.667 → 0.668 | 0.653 → 0.655 | 0.619 → 0.621 | 0.550 → 0.554 |
+| Four of five | 0.602 → 0.623 | 0.589 → 0.606 | 0.563 → 0.576 | 0.509 → 0.524 |
+| Half of them | 0.536 → 0.583 | 0.528 → 0.560 | 0.506 → 0.541 | 0.442 → 0.493 |
+| A tenth | 0.489 → 0.561 | 0.483 → 0.532 | 0.433 → 0.516 | 0.358 → 0.473 |
+| One side only | 0.490 → 0.620 | 0.481 → 0.597 | 0.470 → 0.572 | 0.430 → 0.517 |
+| Every other patch | 0.497 → 0.618 | 0.490 → 0.593 | 0.479 → 0.570 | 0.442 → 0.514 |
+| One kind of cells without | 0.538 → 0.584 | 0.547 → 0.574 | 0.538 → 0.555 | 0.527 → 0.547 |
+| None (all molecules) | 0.552 → 0.551 | 0.517 → 0.528 | 0.435 → 0.490 | 0.323 → 0.434 |
+
+  F1 of the molecules outside of the given nuclei, over all cells, also those whose nucleus was withheld; means of eight tissues (156 sets, `CLAIM.md`). "One side": the nuclei left of the middle. "Every other patch": a chequerboard of six by six. "One kind": the most frequent kind of cells has no nucleus (116 sets at a tenth of the depth and 74 at a thirtieth, where kinds can still be told).
+
+- **Few nuclei are now better than none.** Over all molecules, a tenth of them gives 0.577 at full depth and none 0.551; at a thirtieth of the depth 0.486 against 0.434.
+- **Noise.** In 7,882 fields of noise with painted nuclei the same 344 have cells as before and no other: patches with genes of their own (325), and real tissue blurred by 6 um (19). Noise beside the tissue gets fewer cells: 1,820 to 925 in 156 sets at full depth, 9,977 to 1,337 at a tenth.
+- **What did not help.** The width chosen on the map of nuclear genes. One mixture for places with and without nuclei. A share of missing nuclei of its own for every place, not only for those without any (complete tissue lost up to 0.2). The reach learned on the map of genes (cultured cells lost 0.09). The middles of nuclei, or squares, in place of the ring. Cells in places without nuclei only if as many of their hills look like cells as elsewhere, or none there at all (F1 with one side given falls from 0.62 to 0.34).
+- **What remains.** (1) With all nuclei given nothing is gained, and thin data are a trade (`CLAIM.md`). (2) The reach in thin tissue: in brain at a tenth of the depth half of it would be better (F1 0.68 to 0.73 in one square), but in healthy kidney a longer one. (3) Two nuclei on one hill are still told apart by distance alone.
 
 ### How Far a Cell Reaches, and One Width for a Field (`0.25.0`)
 **Reach.** The reach around the nuclei is known within a factor of four (`DOUBT`). It is cut where nothing more is to be gained by any of three readings of how likely a molecule at every distance is the cell's; the longest of the three holds:

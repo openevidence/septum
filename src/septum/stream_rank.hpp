@@ -352,14 +352,15 @@ struct Axis {
         // The full-axis scale is computed on median-centered sorted
         // values *before* orientation and translation. It is distinct
         // from the later percentile on unique occupied sites.
-        auto quantile=[&](L percent){
-            D r=D(percent*(size-1))/D(5+95);L j=L(r);D z=r-D(j);
-            L k=min<L>(2,size-j);Key<T> x[2];
-            m.pull(j,k,x,temp.get());
-            D lo=m.as_double(x[0])-middle,hi=m.as_double(x[k-1])-middle;
-            return lo+z*(hi-lo);
+        // Both ends are found alike, so that a mirrored axis has the same
+        // extent to the last bit.
+        auto quantile=[&](bool top){
+            const D r=D(5*(size-1))/D(5+95);const L j=L(r),k=min<L>(2,size-j);const D z=r-D(j);
+            Key<T> x[2];m.pull(top?size-j-k:j,k,x,temp.get());
+            const D out=m.as_double(x[top?k-1:0])-middle,in=m.as_double(x[top?0:k-1])-middle;
+            return out+z*(in-out);
         };
-        p05=quantile(5);p95=quantile(95);
+        p05=quantile(false);p95=quantile(true);
     }
     template<class T>void close(const Measure<T>& m,D factor,D limit,bool depth){
         require(std::isfinite(factor)&&factor>0&&std::isfinite(limit)&&limit>=0&&m.n==size,"invalid normalization");

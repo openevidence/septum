@@ -1,6 +1,7 @@
 """Disk-backed observations for the shared field segmentation law."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 import time
+import warnings
 from typing import Any
 
 import numpy as np
@@ -45,6 +47,15 @@ class _Ground:
         else:
             mask = w.job.mask(w.lease(), _c_aligned(tissue, dtype=np.bool_))
         return _Ground(w, self.sheets + ((mask, float(side)),))
+
+    def none(self) -> "_Ground":
+        return _Ground(self.work)
+
+    def holds(self, y: np.ndarray, x: np.ndarray) -> np.ndarray:
+        out = np.zeros(y.size, dtype=np.bool_)
+        for mask, side in self.sheets:
+            out |= mask.holds(y / side, x / side)
+        return out
 
 
 def _single(pitch: float) -> bool:
@@ -89,7 +100,7 @@ class _Physical:
         self.forget_nuclei()
         self.depth = float(depth)
         (self.n, self.gap, self.Lx, self.Ly, self.scale, self.planes, axial,
-         self.seeds, self.core, self.tall, self.last, self.weighted) = frame.header()
+         self.seeds, self.core, self.tall, self.last, self.weighted, self.side) = frame.header()
         self.nuc = frame if self.seeds else None
         self.Z = frame if axial else None
         self.threads = work.threads
@@ -98,6 +109,10 @@ class _Physical:
         """The molecules in their order, a quarter of a million at a time, as a field in memory has them."""
         for i in range(0, self.n, 1 << 18):
             yield self.frame.rows(i, min(1 << 18, self.n - i))
+
+    def scratch(self, shape: tuple[int, ...], dtype) -> np.ndarray:
+        with self.work.temporary() as f:
+            return np.memmap(f, dtype=dtype, mode="w+", shape=shape)
 
     def view(self):
         if self.deck is None:
@@ -143,6 +158,21 @@ class _Physical:
                 return [None, contrast, power, offer.upper, offer.value]
         return [0.0, contrast, power, 0.0, None]
 
+    def tissue(self, s: float, L: int):
+        """Where the votes at width s tell of cells, and what there is to tell."""
+        q = self.exposure(s, L, True)
+        mask, told = _decide(q, self.view(), self.work.lease(), q.header()[5], True)
+        self.rest()
+        return mask, told
+
+    def ballot(self, s: float, L: int) -> tuple[int, int]:
+        """How many votes at width s agree, and how many do not."""
+        up, dn, no = self.exposure(s, L, False).header()[5]
+        return up + dn, no
+
+    def mask(self, tissue: np.ndarray):
+        return self.work.job.mask(self.work.lease(), tissue)
+
     def stripes(self, s: float, L: int, is_3d: bool, pitch: float, sparse: bool):
         for axis in range(1, 3 + int(is_3d)):
             for phase in (0, 1):
@@ -159,8 +189,8 @@ class _Physical:
         return self.view().apart(self.lens(s, L), float(S.COARSE))
 
     def without(self, ground: _Ground) -> "_Physical | None":
-        frame = self.frame.restrict(ground.sheets, 32, S.POPULATION, self.work.lease())
-        return _Physical(self.work, frame, ground, self.depth) if frame is not None else None
+        frame = self.frame.restrict(ground.sheets, 32, S.POPULATION if self.nuc is not None else 0, self.work.lease())
+        return _Physical(self.work, frame, ground, 0.0) if frame is not None else None
 
     def nuclear_depth(self):
         self.rest()
@@ -226,31 +256,17 @@ class _Physical:
         )
         r["L"], r["width"] = L, width
 
-    def trace(self, s: float, L: int, nuclear: float = 0.0, wide: float = 0.0, need_rims: bool = False, lean: np.ndarray | None = None) -> dict[str, Any]:
-        r, support = S._support(self, s, L, nuclear)
-        if support is None:
-            return r
-        silent, rows, cols, step, px = support
-        s_use, r["planes"] = r["s"], L
-        if silent:
-            tissue, r["ev"] = S._vouched(self, rows, cols, step, px, L > 1)
-            mask = self.work.job.mask(self.work.lease(), tissue)
-        else:
-            q = self.exposure(s_use, L, True)
-            _, _, _, _, _, counts = q.header()
-            mask, r["ev"] = _decide(q, self.view(), self.work.lease(), counts, True)
-            self.rest()
-            del q
+    def trace(self, s: float, L: int, nuclear: float = 0.0, wide: float = 0.0, need_rims: bool = False, lean: np.ndarray | None = None, found=None) -> dict[str, Any]:
+        r = S._support(self, s, L, nuclear, found)
         self.K.trim_heap()
-        if mask.any:
-            r["tissue"] = mask
+        if "tissue" in r:
             if lean is not None:
                 if self._orig_frame is not None:
                     self.frame = self._orig_frame
                     self._orig_frame = None
                     self.rest()
                 self.look_for_nuclei(lean, wide, S._layers(self, wide) if L > 1 else 1)
-            self._stand(r, wide or nuclear or s_use, need_rims)
+            self._stand(r, wide or nuclear or r["s"], need_rims)
         return r
 
     def reweight(self, r: dict[str, Any], w: float) -> tuple[np.ndarray, dict[str, Any]]:
@@ -275,33 +291,47 @@ class _Physical:
         self.rest()
         return lean, info
 
-    def assign(self, r: dict[str, Any], s: float, L: int, width_at, note: dict[str, Any], cell, post, fresh: int) -> tuple[int, int]:
+    def assign(self, r: dict[str, Any], s: float, L: int, note: dict[str, Any], cell, post, fresh: int) -> tuple[int, int]:
         if self.nuc is None:
             hills = r["hill"]
             peak, alive, tall, first, last, layer, row, px = hills.summits()
             own, note["between_cells"] = S._between(self.K, self.n, lambda i, j: hills.rows(peak, alive, tall, S.GRAIN, i, j - i), (first, last),
                                               S._places_of(peak, layer, row, px, s), alive, np.asarray(self.frame.gene_mass()), self.work.threads)
+            if L == 1 and self.Z is not None:
+                z0, sig_z, px_z, hz, g0, g1 = hills.sheet_stats(S.COARSE, S.GRID, S.FAR)
+                keep_rz = S._sheet_z_keep_rz(g0, g1, px_z, hz)
+                return hills.label(fresh, S.FAR, S.FINE, 1e-6, tall, own, z0, sig_z, px_z, hz, keep_rz), 0
             return hills.label(fresh, S.FAR, S.FINE, 1e-6, tall, own), 0
-        run = None
-        bridge = 0.0
-        law = None
-        precise = 1.0
-        sure = np.empty(0, dtype=np.float64)
-        q_given = 1.0
-        for turn in (1, 2):
+        lean = None
+        for turn in ("narrow", "wide", "nuclear"):   # as in `_deal`, on hills and molecules that are kept on disk
             L = r["L"]
             run = Population(self, r["hill"].propose(), s, L)
             if not run.kept:
                 return fresh, 0
-            bridge, law, precise, sure, n_alone = run.calibrate_and_score(allow_unstained=(r["ev"]["rate_tissue"] > 0.5))
-            q_given = n_alone / (n_alone + float(sure.sum()))
-            if turn == 1:
-                del run
-                r["hill"] = None
-                s = width_at(q_given)
-                self._stand(r, s, False)
+            top, tall, many, alive, held = run.hills()
+            given = many > 0
+            shown, dark = S._sites(self, r, top, alive, given)
+            step = s / 8.0
+            told = run.near(step, places=turn != "nuclear")
+            if turn != "nuclear":
+                law = run.learned(step, S._outweigh(held, given, alive & ~given & ~dark), *told)
+            if turn == "wide":
+                self.look_for_nuclei(lean, s, L)
+                if self._shape:
+                    run = r["hill"] = None
+                    self._stand(r, s, False)
+                    continue
+            sure, q_given = S._missing_probability(self.K, self.threads, top, tall, *run.unstained(law["told"], many), many, shown, dark)
+            if turn != "narrow":
+                break
+            lean = S._taught(*run.by_gene())
+            run = r["hill"] = None
+            s = r.pop("width_at")(q_given)
+            self._stand(r, s, False)
         note.update(nuclei_given=q_given, width=float(s * self.scale), layers=int(L), dim=(3 if int(L) > 1 else 2))
-        return run.finish(bridge, law, precise, sure, note, fresh)
+        if dark.any():
+            note["without_nuclei"] = dict(hills=float(dark[alive].mean()), cells=float(shown[dark].mean()), alike=r["places"][1] is True)
+        return run.finish(law, step, sure, note, fresh)
 
 
 def _straight(x, y, n: int) -> bool:
@@ -429,6 +459,7 @@ def _streaming_provenance(
     cols: tuple[Column | None, ...],
     out_target: Path,
     info: dict[str, Any],
+    threads: int = 1,
 ) -> dict[str, Any]:
     """Compute exact septum_provenance/v1 Merkle SHA-256 over binary columns in O(4 MiB) RAM."""
     from . import __version__
@@ -447,37 +478,55 @@ def _streaming_provenance(
     dim = int(info.get("dim", 3 if zc is not None else 2))
     n_cells = int(info["n_cells"])
     n_tx = int(info["n_tx"])
-    x_h = _sha256_column_file(xc, np.dtype("<f8"))
-    y_h = _sha256_column_file(yc, np.dtype("<f8"))
-    z_h = _sha256_column_file(zc, np.dtype("<f8"))
     orig_g_sha = Path(gc.path).parent / "g_orig.sha256" if gc is not None else None
-    g_h = orig_g_sha.read_text().strip() if (orig_g_sha is not None and orig_g_sha.exists()) else _sha256_column_file(gc, np.dtype("<i8"))
-    w_h = _sha256_column_file(wc, np.dtype("<f8"))
-    p_in_h = _sha256_column_file(pc, np.dtype("<i8"))
-    in_hash = hashlib.sha256("|".join([x_h, y_h, z_h, g_h, w_h, p_in_h]).encode("ascii")).hexdigest()
+    have_g_sha = orig_g_sha is not None and orig_g_sha.exists()
     cid_col = Column(out_target / "cell_id", np.int64) if (out_target / "cell_id").exists() else None
     post_col = Column(out_target / "posterior", np.float64) if (out_target / "posterior").exists() else None
-    n_assigned = 0
-    if n_tx == 0:
-        c_h = hashlib.sha256(b"(0,)<i8").hexdigest()
-        p_h = hashlib.sha256(b"(0,)<f8").hexdigest()
-    else:
-        # Hash cell_id & count assigned molecules in one O(4 MiB) pass!
+
+    def _hash_cid() -> tuple[str, int]:
+        if n_tx == 0:
+            return hashlib.sha256(b"(0,)<i8").hexdigest(), 0
         h_c = hashlib.sha256()
         h_c.update(f"({n_tx},)".encode("ascii"))
         h_c.update(np.dtype("<i8").str.encode("ascii"))
+        assigned = 0
         with Path(cid_col.path).open("rb") as fh:
             rem = n_tx
             while rem > 0:
                 buf = np.fromfile(fh, dtype=np.int64, count=min(rem, 524_288))
                 if buf.size == 0:
                     break
-                n_assigned += int(np.count_nonzero(buf > 0))
+                assigned += int(np.count_nonzero(buf > 0))
                 le = _c_aligned(buf, dtype=np.dtype("<i8"))
                 h_c.update(memoryview(le).cast("B"))
                 rem -= buf.size
-        c_h = h_c.hexdigest()
-        p_h = _sha256_column_file(post_col, np.dtype("<f8"))
+        return h_c.hexdigest(), assigned
+
+    jobs = {
+        "x": lambda: _sha256_column_file(xc, np.dtype("<f8")),
+        "y": lambda: _sha256_column_file(yc, np.dtype("<f8")),
+        "z": lambda: _sha256_column_file(zc, np.dtype("<f8")),
+        "g": (lambda: orig_g_sha.read_text().strip()) if have_g_sha else (lambda: _sha256_column_file(gc, np.dtype("<i8"))),
+        "w": lambda: _sha256_column_file(wc, np.dtype("<f8")),
+        "p_in": lambda: _sha256_column_file(pc, np.dtype("<i8")),
+        "c": _hash_cid,
+        "p": (lambda: hashlib.sha256(b"(0,)<f8").hexdigest()) if n_tx == 0 else (lambda: _sha256_column_file(post_col, np.dtype("<f8"))),
+    }
+    max_w = max(1, min(int(threads), len(jobs)))
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            max_w = min(max_w, max(1, len(os.sched_getaffinity(0))))
+        except OSError:
+            pass
+    if max_w > 1 and n_tx >= 65_536:
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            futs = {k: ex.submit(fn) for k, fn in jobs.items()}
+            res_h = {k: f.result() for k, f in futs.items()}
+    else:
+        res_h = {k: fn() for k, fn in jobs.items()}
+    in_hash = hashlib.sha256("|".join([res_h["x"], res_h["y"], res_h["z"], res_h["g"], res_h["w"], res_h["p_in"]]).encode("ascii")).hexdigest()
+    c_h, n_assigned = res_h["c"]
+    p_h = res_h["p"]
     info["assigned_fraction"] = float(n_assigned / n_tx) if n_tx > 0 else 0.0
     out_hash = hashlib.sha256(f"{c_h}|{p_h}".encode("ascii")).hexdigest()
     merkle = hashlib.sha256(
@@ -986,7 +1035,7 @@ def segment_stream(
                     out_stage.rename(target)
                     published = True
                     _sync(destination)
-                    info["provenance"] = _streaming_provenance(cols, target, info)
+                    info["provenance"] = _streaming_provenance(cols, target, info, threads=n_threads)
                 except Exception:
                     import shutil
                     shutil.rmtree(out_stage, ignore_errors=True)

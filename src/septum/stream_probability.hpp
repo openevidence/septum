@@ -1,4 +1,5 @@
 #pragma once
+#include <mutex>
 #include "stream_claim.hpp"
 
 namespace septum_stream::expression {
@@ -120,6 +121,7 @@ struct Score {
     const D* told;
     const Totals out;
     Arena& temp;
+    Team& team;
     const Budget budget;
     // Place each owned row into the next position of its hill. The
     // source is in the same spatial order as the resident field.
@@ -165,7 +167,184 @@ struct Score {
     }
     // Sum within a gene in physical order, then within a hill in gene
     // order. Between hills, add to each gene in increasing summit order.
+    template<class T>struct StripeRec {
+        I hill;
+        T val;
+    };
+    template<class T>Measures transpose_striped(Paged<Gene>& table,Column& compact){
+        Arena::Scope scope(temp);
+        const auto& f=d.f;
+        const L m=d.evidence.summary.n;
+        const L g_n=table.n;
+        // 1. Read hill counts and partition [0, m) into contiguous hill stripes <= 48 MiB each in RAM!
+        vector<I> h_cnt(static_cast<size_t>(m));
+        {
+            vector<crown::Summary> sb(size_t(min(m,row_block)));
+            for(L i=0;i<m;i+=row_block){
+                const L k=min(m-i,row_block);d.evidence.summary.read(sb.data(),i,k);
+                for(L j=0;j<k;++j)h_cnt[size_t(i+j)]=sb[size_t(j)].count;
+            }
+        }
+        const L max_rows_per_stripe=max<L>(1,(48LL<<20)/L(sizeof(T)));
+        vector<L> s_lo,s_hi,s_rows;
+        vector<I> hill_stripe(static_cast<size_t>(m));
+        {
+            L cur_lo=0,cur_rows=0;
+            for(L i=0;i<m;++i){
+                const L c=h_cnt[size_t(i)];
+                if(i>cur_lo && cur_rows+c>max_rows_per_stripe){
+                    s_lo.push_back(cur_lo);s_hi.push_back(i);s_rows.push_back(cur_rows);
+                    cur_lo=i;cur_rows=0;
+                }
+                hill_stripe[size_t(i)]=I(s_lo.size());
+                cur_rows+=c;
+            }
+            if(cur_lo<m){s_lo.push_back(cur_lo);s_hi.push_back(m);s_rows.push_back(cur_rows);}
+        }
+        const L S=L(s_lo.size());
+        const int nt=team.size();
+        // Prepare ticks & flat homes lookup (4 B * nuclei, tiny!)
+        vector<U> ticks(static_cast<size_t>(d.scale.last+2),U(grid));
+        for(L i=0;i<=d.scale.last;++i)ticks[size_t(i)]=U(std::nearbyint((1.-told[i])*grid));
+        vector<I> homes(static_cast<size_t>(d.home.n));
+        for(L i=0;i<d.home.n;i+=row_block){
+            const L k=min(d.home.n-i,row_block);d.home.read(homes.data()+i,i,k);
+        }
+        // 2. Parallel Pass 1: partition owned rows into sequential (stripe, thread) chunks in Arena!
+        // Each (stripe, thread) list preserves exact physical order; thread order 0..nt-1 preserves global physical order!
+        struct Chunk {L at,n;};
+        vector<vector<Chunk>> chunks(static_cast<size_t>(S*nt));
+        vector<std::atomic<uint8_t>> has_io(static_cast<size_t>(m));
+        for(L i=0;i<m;++i)has_io[size_t(i)].store(0,std::memory_order_relaxed);
+        std::mutex arena_gate;
+        const L rec_bytes=L(sizeof(StripeRec<T>));
+        const L buf_cap=max<L>(256,min<L>(4096,(2LL<<20)/(max<L>(1,S*nt)*rec_bytes)));
+        std::atomic<L> total_placed{0};
+        team.each(f.n,[&](L lo,L hi,int tid){
+            Window tw(f);
+            const L tb=min(hi-lo,row_block);
+            vector<I> th(static_cast<size_t>(tb));vector<B> tflg(static_cast<size_t>(tb));vector<claim::Reply> tpr(static_cast<size_t>(tb));
+            vector<vector<StripeRec<T>>> bufs(static_cast<size_t>(S));
+            for(L s=0;s<S;++s)bufs[size_t(s)].reserve(static_cast<size_t>(buf_cap));
+            auto flush=[&](L s){
+                auto& b=bufs[size_t(s)];
+                if(b.empty())return;
+                const L cnt=L(b.size()),bytes=cnt*rec_bytes;
+                L at=0;
+                {std::lock_guard<std::mutex> lk(arena_gate);at=temp.book(bytes);}
+                temp.send(b.data(),bytes,at);
+                chunks[size_t(s*nt+tid)].push_back({at,cnt});
+                b.clear();
+            };
+            L placed_loc=0;
+            for(L i=lo;i<hi;i+=tb){
+                const L k=min(tb,hi-i);
+                tw.load(i,k,genes|weights);d.paths.hill.read(th.data(),i,k);
+                d.evidence.members.read(tflg.data(),i,k);near.read(tpr.data(),i,k);
+                for(L j=0;j<k;++j){
+                    if(!(tflg[size_t(j)]&crown::owned))continue;
+                    const I hid=th[size_t(j)];
+                    const auto& r=tpr[size_t(j)];
+                    const bool mine=r.id>=0&&hid==homes[size_t(r.id)];
+                    const bool there=(mine?r.other:r.id)>=0;
+                    const L bin=there?L(d.scale.radius(mine?r.second:r.first)):d.scale.last+1;
+                    const bool inside=(tflg[size_t(j)]&crown::given)!=0;
+                    has_io[size_t(hid)].fetch_or(uint8_t(inside?1:2),std::memory_order_relaxed);
+                    T v{};v.code=U(tw.gene(j))*2+U(!inside);v.ticks=ticks[size_t(bin)];
+                    if constexpr(std::is_same_v<T,Weighted>)v.units=tw.units(j);
+                    const L s=hill_stripe[size_t(hid)];
+                    bufs[size_t(s)].push_back({hid,v});
+                    if(L(bufs[size_t(s)].size())==buf_cap)flush(s);
+                    ++placed_loc;
+                }
+            }
+            for(L s=0;s<S;++s)flush(s);
+            total_placed.fetch_add(placed_loc,std::memory_order_relaxed);
+        });
+        require(total_placed.load()==d.evidence.terms,"lost hill votes");
+        for(L i=0;i<m;++i){
+            const uint8_t fl=has_io[size_t(i)].load(std::memory_order_relaxed);
+            if(fl&1)out.inside[i]=true;
+            if(fl&2)out.exterior[i]=true;
+        }
+        // 3. Stripe-by-stripe 100% in-RAM scatter + parallel per-hill reduction + exact summit-order gene merge!
+        Column::Buffer<Pair> save(compact);
+        Measures q;
+        vector<Gene> g_tot(static_cast<size_t>(g_n));
+        for(L s=0;s<S;++s){
+            const L h0=s_lo[size_t(s)],h1=s_hi[size_t(s)],hm=h1-h0,sr=s_rows[size_t(s)];
+            if(sr==0)continue;
+            vector<L> off(static_cast<size_t>(hm+1),0);
+            for(L i=0;i<hm;++i)off[size_t(i+1)]=off[size_t(i)]+h_cnt[size_t(h0+i)];
+            require(off[size_t(hm)]==sr,"stripe row mismatch");
+            vector<L> cur(off.begin(),off.begin()+ptrdiff_t(hm));
+            vector<T> deck(static_cast<size_t>(sr));
+            vector<StripeRec<T>> rbuf;
+            for(int tid=0;tid<nt;++tid){
+                for(const auto& ch:chunks[size_t(s*nt+tid)]){
+                    rbuf.resize(static_cast<size_t>(ch.n));
+                    temp.fetch(rbuf.data(),ch.n*rec_bytes,ch.at);
+                    for(L j=0;j<ch.n;++j){
+                        const L lh=L(rbuf[size_t(j)].hill)-h0;
+                        deck[size_t(cur[size_t(lh)]++)]=rbuf[size_t(j)].val;
+                    }
+                }
+            }
+            // Reduce hills [h0, h1) IN PARALLEL into per-thread Pair vectors (exact per-hill gene sort & exact order!)
+            vector<vector<Pair>> t_pairs(static_cast<size_t>(nt));
+            team.each(hm,[&](L lo,L hi,int tid){
+                auto& tp=t_pairs[size_t(tid)];
+                vector<D> loc_all(static_cast<size_t>(g_n),0.),loc_oth(static_cast<size_t>(g_n),0.);
+                vector<I> touched;touched.reserve(256);
+                vector<B> seen_g(static_cast<size_t>(g_n),0);
+                for(L lh=lo;lh<hi;++lh){
+                    const L a=off[size_t(lh)],b=off[size_t(lh+1)];
+                    if(a==b)continue;
+                    D mass=0.,count=0.,bare=0.;
+                    touched.clear();
+                    for(L j=a;j<b;++j){
+                        const T v=deck[size_t(j)];
+                        const I g=I(v.code>>1);
+                        const bool outside=bool(v.code&1);
+                        D u=D(v.ticks)/grid;
+                        if constexpr(std::is_same_v<T,Weighted>)u*=D(v.units)/Mass::scale;
+                        if(!seen_g[size_t(g)]){seen_g[size_t(g)]=1;touched.push_back(g);}
+                        loc_all[size_t(g)]+=u;
+                        if(outside)loc_oth[size_t(g)]+=u;
+                        mass+=u;
+                    }
+                    std::sort(touched.begin(),touched.end());
+                    for(I g:touched){count+=loc_all[size_t(g)];bare+=loc_oth[size_t(g)];}
+                    const L hid=h0+lh;
+                    out.mass[hid]=mass;out.count[hid]=count;out.outside[hid]=bare;
+                    for(I g:touched){
+                        tp.push_back({I(hid),g,loc_all[size_t(g)],loc_oth[size_t(g)]});
+                        loc_all[size_t(g)]=0.;loc_oth[size_t(g)]=0.;seen_g[size_t(g)]=0;
+                    }
+                }
+            });
+            // Merge thread Pair chunks in exact 0..nt-1 (= exact increasing hill i) order into g_tot & compact!
+            for(int tid=0;tid<nt;++tid){
+                for(const auto& pr:t_pairs[size_t(tid)]){
+                    auto& v=g_tot[size_t(pr.g)];
+                    v.all+=pr.all;
+                    if(out.given[pr.h]){
+                        const D portion=out.outside[pr.h]/max(out.count[pr.h],1e-300);
+                        v.seen+=pr.all;v.expected+=pr.all*portion;v.bare+=pr.bare;
+                    }
+                    save.append(pr);
+                    ++q.groups;q.alphabet=max(q.alphabet,L(pr.g)+1);
+                }
+            }
+        }
+        for(L g=0;g<g_n;++g)table[g]=g_tot[size_t(g)];
+        save.finish(q.groups);
+        return q;
+    }
     template<class T>Measures transpose(Paged<Gene>& table,Column& compact){
+        if(d.f.n>=65536 && d.f.genes<=(1LL<<18) && d.home.n<=(1LL<<23) && d.evidence.summary.n<=(1LL<<22)){
+            return transpose_striped<T>(table,compact);
+        }
         Arena::Scope scope(temp);
         const L m=d.evidence.summary.n;
         Scatter<T> deck(temp,d.evidence.terms,budget);

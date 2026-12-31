@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include "team.hpp"
 #include "direct.hpp"
@@ -51,6 +52,30 @@ inline void write_bytes(int fd,const void* data,L size,L offset){
         if(n<=0)system_error();
         start+=n;size-=n;offset+=n;
     }
+}
+
+inline void evict_clean(int fd, L offset, L length) noexcept {
+#ifdef __linux__
+    if (fd >= 0 && offset >= 0 && length >= 0) {
+        (void)::posix_fadvise(fd, static_cast<off_t>(offset), static_cast<off_t>(length), POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)fd; (void)offset; (void)length;
+#endif
+}
+inline void punch_dead_extent(int fd, L start, L end) noexcept {
+#if defined(__linux__) && defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+    if (fd >= 0 && end - start >= (1LL << 20)) {
+        const L pg = max<L>(4096, static_cast<L>(::sysconf(_SC_PAGESIZE)));
+        const L lo = (start + pg - 1) & ~(pg - 1);
+        const L hi = end & ~(pg - 1);
+        if (hi > lo) {
+            (void)::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(lo), static_cast<off_t>(hi - lo));
+        }
+    }
+#else
+    (void)fd; (void)start; (void)end;
+#endif
 }
 inline void read_bytes(int fd,void* data,L size,L offset){
     auto* start=static_cast<char*>(data);

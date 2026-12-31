@@ -2,6 +2,7 @@
 #include "stream_crown.hpp"
 #include "stream_room.hpp"
 #include "stream_publish.hpp"
+#include "stream_sheet_z.hpp"
 
 namespace septum_stream::claim {
 using crown::given;
@@ -96,24 +97,16 @@ struct Moment {
     void merge(const Moment& x)noexcept{total+=x.total;bits|=x.bits;seen+=x.seen;}
     bool exact()const noexcept{return !bits||(total>>std::countr_zero(bits))<=(Wide(1)<<53);}
 };
-enum Measure : int {nuclear=0,own=1,beside=2,overlap=3,alive=4,squared=5};
-using Moments=std::array<Moment,6>;
-using Amounts=std::array<D,6>;
-struct Class {
-    bool here,inside,on_home,known;
-    void add(Moments& v,Q mass,Q share)const noexcept{
-        if(!here)return;
-        v[alive].add(mass);v[squared].add(mass*mass);
-        if(inside){v[nuclear].add(mass);v[own].add(on_home?mass*share:0);}
-        else if(known){v[beside].add(mass);v[overlap].add(mass*share);}
-    }
-    bool contains(int k)const noexcept{return here&&(k<2?inside:k<4?known&&!inside:true);}
-};
+// Of the molecules inside of the nuclei: how many they are, and how many of them are their own hill's.
+enum Measure : int {nuclear=0,own=1};
+using Moments=std::array<Moment,2>;
+using Amounts=std::array<D,2>;
+struct Class {bool inside,on_home,known;};
 struct Histogram {
-    D count=0.,same=0.,hits=0.,fooled=0.,other=0.,known=0.,total=0.;
+    D count=0.,same=0.,hits=0.,fooled=0.,other=0.,known=0.;
     void merge(const Histogram& v)noexcept{
         count+=v.count;same+=v.same;hits+=v.hits;fooled+=v.fooled;
-        other+=v.other;known+=v.known;total+=v.total;
+        other+=v.other;known+=v.known;
     }
 };
 struct Survey {
@@ -121,25 +114,20 @@ struct Survey {
     vector<Histogram> bins;
     Report report;
 };
-// A group of held labels and a set of selected unseeded hills are
-// independent notions. Mark both once, in increasing summit order.
+// The hill of every nucleus, and whether any is given on a hill.
 struct Census {
     Array<I> home;
     Array<B> flags;
-    Census(const Data& d,const NewCells& picked,Arena& temp,const Budget& b):
+    Census(const Data& d,Arena& temp,const Budget& b):
         home(temp,d.home.n,b.labels),flags(temp,d.evidence.summary.n,b.peaks){
         vector<I> owners(min(home.n,row_block));
         for(L j=0;j<home.n;j+=row_block){L k=min(home.n-j,row_block);d.home.read(owners.data(),j,k);home.store(j,owners.data(),k);}
-        vector<crown::Summary> rows(min(flags.n,row_block));vector<B> state(rows.size());L at=0;
+        vector<crown::Summary> rows(min(flags.n,row_block));vector<B> state(rows.size());
         for(L j=0;j<flags.n;j+=row_block){
             L k=min(flags.n-j,row_block);d.evidence.summary.read(rows.data(),j,k);
-            for(L i=0;i<k;++i){
-                bool keep=at<picked.n&&picked.peaks[at]==j+i;
-                state[i]=B((rows[i].known>0)|(int(keep)<<1));at+=keep;
-            }
+            for(L i=0;i<k;++i)state[i]=rows[i].known>0;
             flags.store(j,state.data(),k);
         }
-        require(at==picked.n,"unsorted recovered hills");
     }
 };
 struct Reader {
@@ -163,33 +151,30 @@ struct Reader {
             L k=min(row_block,lo+n-i);read(i,k);
             for(L j=0;j<k;++j){
                 const auto r=reply[j];if(!(mask[j]&visible)||r.id<0)continue;
-                const auto attr=flags.read(hill[j]);
-                Class c{true,(mask[j]&given)!=0,hill[j]==homes.read(r.id),(attr&1)!=0};
-                send(j,c,(attr&2)&&!c.inside);
+                send(j,Class{(mask[j]&given)!=0,hill[j]==homes.read(r.id),flags.read(hill[j])!=0});
             }
         }
     }
-    void count(L lo,L n,Histogram* bins,Moments& totals){
-        visit(lo,n,[&](L j,Class c,bool apart){
-            const auto& r=reply[j];D weight=w.mass(j);
-            c.add(totals,w.units(j),Q(D(share[j])*1048576.));
-            if(!c.inside){
-                auto& v=bins[d.scale.bin(r.first)];v.total+=weight;
-                if(!apart){
-                    v.count+=weight;
-                    if(c.on_home){v.same+=D(share[j])*weight;v.hits+=weight;}
-                    else{v.other+=D(share[j])*weight;if(c.known)v.known+=weight;}
-                }
+    void count(L lo,L n,Histogram* bins,Moments& totals,L& seen){
+        visit(lo,n,[&](L j,Class c){
+            const auto& r=reply[j];D weight=w.mass(j);++seen;
+            if(c.inside){
+                const Q u=w.units(j);totals[nuclear].add(u);
+                totals[own].add(c.on_home?u*Q(D(share[j])*1048576.):0);
+            }else{
+                auto& v=bins[d.scale.bin(r.first)];v.count+=weight;
+                if(c.on_home){v.same+=D(share[j])*weight;v.hits+=weight;}
+                else{v.other+=D(share[j])*weight;if(c.known)v.known+=weight;}
             }
-            if(!apart&&r.other>=0&&hill[j]==homes.read(r.other))bins[L(d.scale.radius(r.second))].fooled+=weight;
+            if(r.other>=0&&hill[j]==homes.read(r.other))bins[L(d.scale.radius(r.second))].fooled+=weight;
         });
     }
     void extract(int k,L expected,D* a,D* b){
         L at=0;
-        visit(0,d.f.n,[&](L j,Class c,bool){
-            if(!c.contains(k))return;
+        visit(0,d.f.n,[&](L j,Class c){
+            if(!c.inside)return;
             require(at<expected,"too many mass terms");
-            a[at]=k==own?(c.on_home?D(share[j]):0.):k==overlap?D(share[j]):w.mass(j);
+            a[at]=k!=own?w.mass(j):c.on_home?D(share[j]):0.;
             if(b)b[at]=w.mass(j);
             ++at;
         });
@@ -198,33 +183,31 @@ struct Reader {
 };
 // Block boundaries here are the original array formula's boundaries,
 // independent of the I/O page size and of physical worker assignment.
-template<class Dot>Survey measure(const Data& d,const Distance& pairs,NewCells chosen,Dot dot,
-                                   Team& team,Arena& temp,Budget b={}){
-    Arena::Scope scratch(temp);Census rows(d,chosen,temp,b);
+template<class Dot>Survey measure(const Data& d,const Distance& pairs,Dot dot,Team& team,Arena& temp,Budget b={}){
+    Arena::Scope scratch(temp);Census rows(d,temp,b);
     const L n=d.f.n,part=L(1)<<18,blocks=near::div_up(n,part),length=d.scale.last+1;
     const L step=min(blocks,max<L>(1,b.histogram/(length*L(sizeof(Histogram)))));
     Survey s;s.bins.resize(length);Moments combined{};
-    vector<Histogram> data(length*step);vector<Moments> local(step);
+    vector<Histogram> data(length*step);vector<Moments> local(step);vector<L> seen(step);
     for(L j=0;j<blocks;j+=step){
         L k=min(step,blocks-j);
-        std::fill_n(data.begin(),k*length,Histogram{});std::fill_n(local.begin(),k,Moments{});
+        std::fill_n(data.begin(),k*length,Histogram{});std::fill_n(local.begin(),k,Moments{});std::fill_n(seen.begin(),k,0);
         team.each(k,[&](L left,L right,int){
             Reader source(rows,d,pairs.values);
-            for(L i=left;i<right;++i){L lo=(j+i)*part;source.count(lo,min(n-lo,part),data.data()+i*length,local[i]);}
+            for(L i=left;i<right;++i){L lo=(j+i)*part;source.count(lo,min(n-lo,part),data.data()+i*length,local[i],seen[i]);}
         });
         for(L i=0;i<k;++i){
             for(L t=0;t<length;++t)s.bins[t].merge(data[i*length+t]);
-            for(int t=0;t<6;++t)combined[t].merge(local[i][t]);
+            for(int t:{nuclear,own})combined[t].merge(local[i][t]);
+            s.report.raw+=seen[i];
         }
     }
-    s.report.raw=combined[alive].seen;require(s.report.raw==pairs.report.valid,"missing viable observations");
+    require(s.report.raw==pairs.report.valid,"missing viable observations");
     D weight=d.f.weight?Mass::scale:1.;
-    for(int k=0;k<6;++k){
+    for(int k:{nuclear,own}){
         const auto& u=combined[k];
-        if(u.exact()){
-            D unit=k==own||k==overlap?1048576.*weight:k==squared?weight*weight:weight;
-            s.amounts[k]=D(u.total)/unit;
-        }else{
+        if(u.exact())s.amounts[k]=D(u.total)/(k==own?1048576.*weight:weight);
+        else{
             ++s.report.fallback;s.report.largest=max(s.report.largest,u.seen);
             s.amounts[k]=dot(k,u.seen,[&](D* a,D* b){Reader source(rows,d,pairs.values);source.extract(k,u.seen,a,b);});
         }
@@ -268,8 +251,115 @@ inline D chance(D a,D b)noexcept{
     D both=1.-a*b;
     return both>0.?a*(1.-b)/max(both,1e-300):.5;
 }
+
+inline std::tuple<vector<D>, D, D, I, vector<D>, vector<D>> guided_sheet_stats(
+    const Data& d, const Distance& original, NewCells add, I coarse, I far_max,
+    Team& team, const vector<int>& files, Arena& store, Arena& temp, Budget b = {}
+) {
+    const auto& f = d.f; const L n = f.n;
+    if (!f.layers || d.scale.depth > 0. || n <= 0) return {{}, 0., 0.5, 0, {}, {}};
+    Arena::Scope work(temp);
+    Seats row(d, add, temp, b.peaks);
+    Distance renewed;
+    Column seed_col = d.evidence.seed;
+    if (add.n) {
+        seed_col = row.expand(d, add.n, store, team);
+        renewed = distances(d, seed_col, {}, [](D) { return 0.; }, false, team, files, store, temp, b);
+    }
+    const auto& measure = add.n ? renewed : original;
+    const L n_owners = f.nuclei + add.n;
+    if (n_owners <= 0) return {{}, 0., 0.5, 0, {}, {}};
+
+    // Collect nuclear / seed Z per owner `u` (0 .. n_owners - 1)
+    Runs<sheet_z::OwnerZ> runs(temp, n, 16LL << 20);
+    Window w(f);
+    Look<I> seats(row.seat);
+    const L block = std::min(n, row_block); const size_t cap = size_t(block);
+    vector<B> flags(cap);
+    vector<I> hill(add.n ? cap : 0);
+    L nuc_cnt = 0;
+    for (L i = 0; i < n; i += block) {
+        const L k = std::min(block, n - i);
+        w.load(i, k, layer | nuclei);
+        d.evidence.members.read(flags.data(), i, k);
+        if (add.n) d.paths.hill.read(hill.data(), i, k);
+        for (L j = 0; j < k; ++j) {
+            if (!(flags[size_t(j)] & visible)) continue;
+            I u = -1;
+            if (flags[size_t(j)] & given) u = w.nucleus(j);
+            else if (add.n && (flags[size_t(j)] & top)) u = seats.read(hill[size_t(j)]);
+            if (u >= 0 && u < n_owners) { runs.add({u, w.z(j)}); ++nuc_cnt; }
+        }
+    }
+    if (nuc_cnt < 2) return {{}, 0., 0.5, 0, {}, {}};
+    runs.finish();
+
+    vector<D> z0(size_t(n_owners), 0.), cur_zs, all_in_z, dz_in;
+    vector<B> has_z0(size_t(n_owners), 0);
+    I cur_u = -1;
+    auto flush_u = [&]() {
+        if (cur_u >= 0 && !cur_zs.empty()) {
+            const size_t m = cur_zs.size();
+            const D med = 0.5 * (cur_zs[(m - 1) / 2] + cur_zs[m / 2]);
+            z0[size_t(cur_u)] = med;
+            has_z0[size_t(cur_u)] = 1;
+            for (D zv : cur_zs) { dz_in.push_back(std::abs(zv - med)); all_in_z.push_back(zv); }
+            cur_zs.clear();
+        }
+    };
+    runs.visit([&](const sheet_z::OwnerZ& r) {
+        if (r.owner != cur_u) { flush_u(); cur_u = r.owner; }
+        cur_zs.push_back(r.z);
+    });
+    flush_u();
+    if (dz_in.empty()) return {{}, 0., 0.5, 0, {}, {}};
+    const D global_med = sheet_z::sym_median(all_in_z);
+    for (L u = 0; u < n_owners; ++u) if (!has_z0[size_t(u)]) z0[size_t(u)] = global_med;
+    const D nyq_z = 1. / D(std::max<L>(f.grid.z.planes - 1, 1));
+    const D sig_z = std::max({2. * sheet_z::sym_median(dz_in), nyq_z, 1e-12});
+
+    D u_max = 0.;
+    vector<Reply> pairs(cap);
+    for (L i = 0; i < n; i += block) {
+        const L k = std::min(block, n - i);
+        w.load(i, k, layer);
+        d.evidence.members.read(flags.data(), i, k);
+        measure.values.read(pairs.data(), i, k);
+        for (L j = 0; j < k; ++j) {
+            const auto r = pairs[size_t(j)];
+            if (!(flags[size_t(j)] & visible) || r.id < 0 || r.id >= n_owners) continue;
+            u_max = std::max(u_max, std::abs(w.z(j) - z0[size_t(r.id)]) / sig_z);
+        }
+    }
+    const D px_z = std::max(1. / D(coarse), u_max / D(far_max - coarse));
+    const I hz = I(std::min<L>(L(u_max / px_z) + L(coarse), L(far_max)));
+    const size_t nz = size_t(2 * hz + 1);
+    vector<Q> q0(nz, 0), q1(nz, 0);
+    vector<B> half_buf(cap);
+    for (L i = 0; i < n; i += block) {
+        const L k = std::min(block, n - i);
+        w.load(i, k, layer | weights);
+        d.evidence.members.read(flags.data(), i, k);
+        measure.values.read(pairs.data(), i, k);
+        f.half.read(half_buf.data(), i, k);
+        for (L j = 0; j < k; ++j) {
+            const auto r = pairs[size_t(j)];
+            if (!(flags[size_t(j)] & visible) || r.id < 0 || r.id >= n_owners) continue;
+            const D uz = (w.z(j) - z0[size_t(r.id)]) / sig_z;
+            const size_t bz = size_t(std::clamp<L>(L(std::nearbyint(uz / px_z)) + L(hz), 0, 2 * L(hz)));
+            const Q u = Q(w.units(j));
+            if (half_buf[size_t(j)] == 0) q0[bz] += u;
+            else q1[bz] += u;
+        }
+    }
+    const D scale = f.weight ? Mass::scale : 1.;
+    vector<D> g0(nz, 0.), g1(nz, 0.);
+    for (size_t b_i = 0; b_i < nz; ++b_i) { g0[b_i] = D(q0[b_i]) / scale; g1[b_i] = D(q1[b_i]) / scale; }
+    return {std::move(z0), sig_z, px_z, hz, std::move(g0), std::move(g1)};
+}
+
 inline Report assign(const Data& d,const Distance& original,NewCells add,L fresh,const D* told,D reach,
-                     publish::Answers& result,Team& team,const vector<int>& files,Arena& store,Arena& temp,
+                     const sheet_z::Spec& sheet,publish::Answers& result,Team& team,const vector<int>& files,Arena& store,Arena& temp,
                      Budget b={}){
     require(reach>=0.&&fresh>0&&fresh<=INT64_MAX-add.n,"invalid recovered assignment");
     Arena::Scope work(temp);Seats row(d,add,temp,b.peaks);
@@ -285,16 +375,19 @@ inline Report assign(const Data& d,const Distance& original,NewCells add,L fresh
     vector<L> count(team.size());
     result.insert(team,n,[&](L lo,L hi,int worker,auto send){
         Look<I> seats(row.seat);Look<L> label(names);
+        Window win(f);const bool check_z=sheet.active()&&bool(f.layers);
         L size=min(hi-lo,row_block),used=0;
         vector<I> hill(add.n?size:0),order(size);vector<B> flags(size);vector<Reply> pairs(size);
         for(L i=lo;i<hi;i+=size){
             L k=min(hi-i,size);f.order.read(order.data(),i,k);measure.values.read(pairs.data(),i,k);
             d.evidence.members.read(flags.data(),i,k);if(add.n)d.paths.hill.read(hill.data(),i,k);
+            if(check_z)win.load(i,k,layer);
             for(L j=0;j<k;++j){
                 auto r=pairs[j];if(!(flags[j]&visible)||r.id<0)continue;
                 bool own=(flags[j]&given)||(add.n&&(flags[j]&top)&&seats.read(hill[j])>=0);
                 D posterior=1.;
                 if(!own){
+                    if(check_z&&!sheet.allows(r.id,win.z(j)))continue;
                     F far=d.scale.distance(r.first);if(!(D(far)<threshold))continue;
                     D alternate=r.other>=0?told[d.scale.bin(r.second)]:0.;
                     posterior=chance(told[L(far)],alternate);

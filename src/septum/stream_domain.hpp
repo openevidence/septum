@@ -117,7 +117,7 @@ struct Selection {
     }
     struct Nucleus {D before=0,after=0;I next=0;};
     bool number(Field& dest,Arena& scratch,Arena& store,L population,const Limits& cap,Record& stat){
-        if(!f.nucleus)return true;
+        if(!f.nucleus||!population)return true;    // of nuclei that nobody asks for nothing is kept
         Arena::Scope work(scratch);Paged<Nucleus> label(scratch,f.nuclei,cap.labels);
         stat.disk=!label.direct;
         Window view(f);vector<Word> mask(words);

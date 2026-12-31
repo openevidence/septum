@@ -57,7 +57,7 @@ Verification relies on:
 
 ## Version 0.5.0 Addendum *(historical; superseded by 0.6.0 below)*
 
-- **Release lineage:** Version `0.4.0` was held off PyPI after its independent five-tissue blind evaluations showed a depth-matched purity regression vs. `0.3.0` (`-0.0104 +/- 0.0063`, fixed-nucleus `-0.0106 +/- 0.0059`, with `cell_to_nuclei_ratio = 1.4281` and a negative pooled delta when adding the excluded tiny fixture). Version `0.5.0` ships directly over `0.3.1`.
+- **Release lineage:** Version `0.4.0` was held off PyPI after its independent evaluation on five unseen tissues showed a depth-matched purity regression vs. `0.3.0` (`-0.0104 +/- 0.0063`, fixed-nucleus `-0.0106 +/- 0.0059`, with `cell_to_nuclei_ratio = 1.4281` and a negative pooled delta when adding the excluded tiny fixture). Version `0.5.0` ships directly over `0.3.1`.
 - **Disconnected-noise invariance (`M1`):** In `0.5.0`, tissue-side ARI under a 4×-area disconnected uniform noise box was `0.960` (superseded by `0.9426` / `>= 0.94` in `0.6.0` below) (restored from `0.936` prior to stripping `+b/(R+b)`; `0.958` in `0.4.0`, `0.960` in `0.3.1`), with `0` false cells in the noise box.
 - **Confined Steiner-shell extent & detached apical lobes (`M2`):** With centroid-vs-centroid unanchored peak partitioning (`d_ac <= d_u`) and `_SURFACE_OFFSET = 1.0`, the synthetic mixed polarized tubule fixture spawns `15` unanchored peaks inside its `20` detached apical lobes; partitioning those peaks out of basal nuclei yields `W_med = 1.5549` (vs. `2.7791` without partitioning), inner decay ratio `0.8729` (asserted `>= 0.85`), and total apical recovery `0.290` (`0.036` anchored; `32` total cells across all three versions), compared with `0.339` (`0.041` anchored) in `0.3.1`, `0.445` (`0.089` anchored) in `0.4.0`, and `0.411` without peak partitioning. In `0.5.0`, `test_m2` asserted `w_med >= 1.5` and `api_rec >= 0.25` (superseded by `0.6.0` below, which restores `>= 2.0` and `>= 0.34`).
 
@@ -186,7 +186,7 @@ Known limits of 0.25.0:
 
 ## Version 0.27.0 Addendum (Known Limit: the Size of a Cell Without a Stain)
 
-Without nuclei, one constant width of 1.8 um does better than the program's own choice in ordinary human and mouse tissue: F1 0.488 against 0.456, as the mean of seven tissues (146 sets) at three depths. With the true distance between cells it would be 0.493. The loss is greatest in thin colon (0.244 against 0.375 at a tenth of the depth) and in thin ileum (0.210 against 0.410). In cultured cells that lie 21 um apart the constant fails (0.43 against 0.72).
+Without nuclei, one constant width of 2.1 um does better than the program's own choice in ordinary human and mouse tissue: F1 0.529 against 0.523 at full depth, 0.506 against 0.463 at a tenth of it and 0.579 against 0.430 at a hundredth, as the mean of seven tissues (146 sets; the program's numbers are those of 0.28.0). With the true distance between cells it would be 0.538, 0.516 and 0.596. In cultured cells that lie 18 um apart the constant fails (0.56 against 0.76).
 
 We keep the program free of units all the same. It gives the same cells whatever the unit of the coordinates is, and no size of a cell is built in. With nuclei, even with some of them, the size is known, and this limit does not hold. `METHOD.md` ("How well is the width known without a stain?") tells what was tried and why the density of the RNA does not hold the size.
 
@@ -199,7 +199,7 @@ Without nuclei, SEPTUM now leaves out RNA that the genes show to lie between the
 2. **Cells keep a little less of their own RNA.** At full depth recall falls from 0.636 to 0.617 while precision rises from 0.479 to 0.510. Cells with thin or spread-out cytoplasm pay most: recall in lung (CosMx) goes from 0.668 to 0.623, in cultured cells from 0.761 to 0.733. The worst set loses 3.9 points of F1 (cultured cells at a third of the depth).
 3. **Much of the RNA outside of the outlines still gets a cell:** 65 % in brain, 79 % in ovary, 95 % in ileum. Only as much is left out as raises the F1 to be expected.
 4. **Thin data tell little.** At a thirtieth of the depth F1 rises in brain only by more than half a point. In bins of 8 um nothing changes (+0.001).
-5. **False cells in noise beside thin tissue remain.** Without nuclei, even noise beside the tissue can be taken for cells, in this version as before: at a tenth of the depth in 18 of 155 sets, at full depth in 6 (with 29 cells in all).
+5. **False cells in noise beside thin tissue remain.** Without nuclei, even noise beside the tissue can be taken for cells, in this version as before: at a tenth of the depth in 18 of 155 sets, at full depth in 6 (with 29 cells in all). In 0.28.0 there are more of them (see "Thin Tissue Without a Stain").
 
 ## Blind Confirmation & Honest Limits (`v0.27.0`, FFPE Human Brain Glioblastoma)
 
@@ -243,3 +243,107 @@ The second number falls because it treats all molecules that the program leaves 
 - Without nuclei the program finds about half as many cells here as the outlines have (.54 of them, mean over the squares): many of its cells hold more than one.
 - Without nuclei and with a thirtieth of the molecules (3 per cell) neither version finds cells: 95 of 114 squares stay empty.
 
+## Blind Confirmation & Honest Limits (`v0.28.0`, FFPE Human Colon Cancer P1)
+One registered run (`xcolon_p1/REGISTRATION.md`, SHA-256 e077f109f7b5461dc6a35a8789ca95487f7ea7a659ca70a57ab6fc852824f449). Xenium v1, 422 genes, FFPE human colon cancer, patient P1 (10x Genomics, CC BY 4.0), 97.9 % of the cells outlined from membrane and interior stains. All 43 squares of 1 mm with 100 cells or more, 28.4 million molecules, 312,345 cell pieces, 52 molecules in the middle one. Molecule F1 with one-to-one matching, mean over the squares; if nuclei are given, their own molecules do not count. Up and down count the squares that move by more than half a point.
+
+| | 0.27.1 | 0.28.0 | circle of 5 µm | squares up / down |
+|---|---:|---:|---:|---:|
+| **Nuclei on one side only** | .365 | .526 | .357 | 41 / 1 |
+| Nuclei in every other patch | .365 | .518 | .341 | 42 / 0 |
+| Half of the nuclei | .455 | .480 | .348 | 39 / 2 |
+| A quarter | .421 | .462 | .205 | 41 / 1 |
+| A tenth | .396 | .447 | .101 | 38 / 3 |
+| One kind of cells without nuclei | .510 | .552 | .524 | 34 / 3 |
+| **All nuclei** | .654 | .676 | .686 | 22 / 2 |
+| All nuclei, a third of the molecules | .609 | .619 | .655 | 22 / 5 |
+| All nuclei, a tenth | .529 | .522 | .579 | 10 / 14 |
+| All nuclei, a thirtieth | .453 | .455 | .458 | 15 / 14 |
+| **No nuclei** | .382 | .384 |  | 13 / 7 |
+| No nuclei, a third of the molecules | .344 | .377 |  | 27 / 5 |
+| No nuclei, a tenth | .257 | .355 |  | 41 / 1 |
+| No nuclei, a thirtieth | .132 | .283 |  | 35 / 1 |
+| One side, a tenth of the molecules | .400 | .492 | .286 | 39 / 2 |
+| Half of the nuclei, a tenth of the molecules | .441 | .460 | .316 | 25 / 9 |
+
+Of 58 lines written down before the run, 57 came out within their ranges. The other one is better than expected: with all nuclei at full depth 0.28.0 gains .021 (range up to .010). No stop rule was hit.
+
+**What it shows**
+- A stain that covers only a part of the slide costs much less accuracy. On a colon cancer section that 0.28.0 had never seen, with nuclei on one side only, F1 rose from .365 to .526. It rose by more than half a point in 41 of 43 squares and fell in one. With nuclei in every other patch: .365 to .518.
+- With half of the nuclei .455 to .480, with a tenth .396 to .447, with one kind of cells without nuclei .510 to .552.
+- With all nuclei .654 to .676. Most of this comes from nine squares of one thin region, where 0.27.1 cut cells too close to their nuclei and called too many cells that have none.
+- Thin data without nuclei: .257 to .355 at a tenth of the molecules, .132 to .283 at a thirtieth. At full depth nothing is gained (.382, .384).
+- The disk version gives the same cells and the same chances as the version in memory in all 43 squares, without nuclei, with all and with those of one side. Single precision changes no cell.
+- Time: .94 of that of 0.27.1 without nuclei, 1.08 with all nuclei, .54 with those of one side.
+
+**What it does not show, or shows against us**
+- **With all nuclei given, a plain circle of 5 µm around every nucleus is better here than SEPTUM:** .686 against .676 at full depth, .655 against .619 at a third of the molecules, .579 against .522 at a tenth, .458 against .455 at a thirtieth. 0.27.1 was behind it too, by more at full depth (.654).
+- SEPTUM is better than the circle when nuclei are missing: .526 against .357 with nuclei on one side, .552 against .524 if one kind of cells has none, .480 against .348 with half of them.
+- With all nuclei and a tenth of the molecules 0.28.0 is a little behind 0.27.1 (.522 against .529; 10 squares up, 14 down, up to 7 points).
+- Without nuclei the program calls .73 as many cells here as the outlines have (.66 in 0.27.1): many of its cells hold more than one. And it calls more cells on bare glass (10,504 against 7,022 in all squares together, with 0.3 % of the molecules).
+- Without nuclei, at full depth, 7 of the 43 squares lose more than half a point, up to 2.3 points.
+
+**Two ARI numbers, full depth**
+
+| | 0.27.1 | 0.28.0 |
+|---|---:|---:|
+| No nuclei: ARI over the molecules that both the program and the outlines place in a cell | .408 | .414 |
+| No nuclei: ARI over all molecules inside of outlined cells (foreground ARI) | .145 | .136 |
+| All nuclei: both placed | .847 | .852 |
+| All nuclei: foreground | .160 | .190 |
+| Nuclei on one side: both placed | .594 | .669 |
+| Nuclei on one side: foreground | .006 | .128 |
+
+The foreground ARI treats all molecules that the program leaves out as one big cell, so it is low wherever much is left out. That is why both numbers stand side by side.
+
+## Version 0.28.0 Addendum (One Law for the Width at Every Depth)
+
+Without nuclei, the width at which cells are cut no longer grows with the size of the field or as the data get thinner. Two rulers foretell two numbers of cells, and the cells are cut so that their number lies in the middle. On four whole slides thinned to a tenth of their depth F1 rises from 0.463 to 0.491, at a thirtieth from 0.432 to 0.485, at a hundredth from 0.340 to 0.477; at full depth it stays at 0.556. Thin tissue (the addendum below) has its part in these numbers. `METHOD.md` ("The width of the cells: the middle between two numbers of cells") has the law. With nuclei given, the same law gives the width of the cells whose nuclei are missing.
+
+**Limits**
+1. **Single sets lose.** At full depth 3 of 156 sets lose more than 0.03, at a third 3 and at a tenth 4; at a thirtieth and a hundredth none. The most is 0.095 in one brain square with few molecules. In lung (CosMx) F1 falls by 0.004 to 0.006 from full depth to a tenth of it, and the whole colon slide at full depth by 0.007.
+2. **In thin tissue the width is still the largest error** (see the addendum above).
+
+## Version 0.28.0 Addendum (Thin Tissue Without a Stain)
+
+Without nuclei, SEPTUM now finds cells in tissue that is too thin for its votes: it looks for places where molecules of different genes lie closer together than the molecules farther away would predict. On 156 sets of eight kinds of tissue, thinned to a tenth of their depth, F1 rises from 0.435 to 0.490; at a thirtieth from 0.323 to 0.434; at a hundredth from 0.189 to 0.331; at full depth it stays at 0.552. The law of the width above has its part in this. `METHOD.md` ("Thin tissue: molecules of different genes that crowd") has all numbers.
+
+The question is asked wherever the votes leave something over, not only in fields where they are silent altogether. Where one half of a field is ten times thinner than the other, F1 in the thin half rises from 0.442 to 0.487 if the dense half has its full depth, and from 0.253 to 0.451 if that has a tenth of it. The dense half does not lose.
+
+**Limits**
+1. **Noise beside thin tissue is taken along more often.** At a tenth of the depth, even noise beside the tissue has cells in 54 of 156 sets (18 before), and 15 % of its molecules get one. F1 over the whole field still rises there, from 0.316 to 0.399, because the tissue itself is found. At full depth nothing changes (27 cells in 7 sets; 29 in 6 before).
+2. **Two or three molecules are too few for a cell.** At a hundredth of the depth, 53 of 150 sets still have no cell (89 before), most of them Xenium v1.
+3. **Bare glass.** Stray RNA on glass lies in clumps, and clumps look like cells. A crowd therefore has to be as wide as a disc that holds one molecule on the average. With this rule, whole rectangles of glass get cells as rarely as before (1 of 24). In whole slides at full depth 2.3 % of the cells lie on glass (2.1 % before), at a third of the depth 2.4 % (1.6 % before). But pieces of glass cut out along the border of the tissue, each run as a field of its own, get cells more often than before: 27 of 49 at full depth, 5 before. Give the program the slide, or a rectangle of it.
+
+## Version 0.28.0 Addendum (Where Nuclei Are Missing)
+
+If the stain covers a part of the slide only, or misses nuclei, SEPTUM now loses much less. The given nuclei teach which genes are nuclear, and the cells without a given nucleus are found where these genes are. Places without any nucleus are told apart from places where some are missing, and are judged by themselves. `METHOD.md` ("Where nuclei are missing") has the method.
+
+| Nuclei given, 0.27.0 → 0.28.0 | All | Half of them | A tenth | One side only | One kind of cells without | None |
+|---|---:|---:|---:|---:|---:|---:|
+| Colon cancer (24) | 0.639 → 0.643 | 0.451 → 0.485 | 0.374 → 0.443 | 0.417 → 0.530 | 0.501 → 0.522 | 0.375 → 0.387 |
+| Ovary (24) | 0.745 → 0.746 | 0.558 → 0.638 | 0.492 → 0.609 | 0.494 → 0.667 | 0.587 → 0.649 | 0.613 → 0.614 |
+| Prostate (20) | 0.678 → 0.679 | 0.519 → 0.589 | 0.478 → 0.551 | 0.444 → 0.624 | 0.520 → 0.575 | 0.559 |
+| Brain (12) | 0.730 → 0.729 | 0.627 → 0.680 | 0.536 → 0.574 | 0.641 → 0.714 | 0.560 → 0.658 | 0.612 → 0.611 |
+| Lung (CosMx) (19) | 0.646 → 0.649 | 0.524 → 0.586 | 0.495 → 0.581 | 0.417 → 0.613 | 0.503 → 0.564 | 0.591 → 0.588 |
+| Ileum (MERFISH) (8) | 0.321 → 0.320 | 0.337 → 0.369 | 0.325 → 0.392 | 0.321 → 0.387 | 0.344 → 0.358 | 0.373 → 0.364 |
+| Xenium v1 (41) | 0.694 → 0.697 | 0.544 → 0.555 | 0.530 → 0.583 | 0.467 → 0.611 | 0.543 → 0.578 | 0.549 → 0.548 |
+| Cultured cells (8) | 0.883 | 0.726 → 0.760 | 0.682 → 0.761 | 0.723 → 0.810 | 0.744 → 0.772 | 0.742 → 0.740 |
+| **Mean of the eight** | **0.667 → 0.668** | **0.536 → 0.583** | **0.489 → 0.561** | **0.490 → 0.620** | **0.538 → 0.584** | **0.552** |
+| The same at a tenth of the depth | 0.619 → 0.621 | 0.506 → 0.541 | 0.433 → 0.516 | 0.470 → 0.572 | 0.538 → 0.555 | 0.435 → 0.490 |
+
+  F1 of the molecules outside of the given nuclei, over all cells, also those whose nucleus was withheld (without nuclei, of all molecules); means over the sets of a tissue, their number in brackets. These are development sets: the method was made on them. The outlines are drawn from stained membranes in all but Xenium v1, where most are grown from nuclei.
+
+**What holds**
+1. **With all nuclei given nothing changes on the average:** 0.667 to 0.668 at full depth, 0.619 to 0.621 at a tenth of it. **Whole slides gain as single squares do:** on four of them F1 goes from 0.536 to 0.597 with half of the nuclei given at full depth, and from 0.526 to 0.551 at a tenth of it; with all nuclei it stays at 0.701.
+2. **The disk version gives the same cells and the same chances, bit for bit,** in all 4,245 runs with nuclei, all 624 without, and on four whole slides and their thinned copies, the largest with 51 million molecules.
+3. **No new cells in noise.** Of 7,882 fields of noise with painted nuclei the same 344 have cells as in 0.27.1, and no other: 325 consist of patches with genes of their own, 19 are real tissue blurred by 6 um. The other 7,538 have none. Of 4,610 fields of noise without nuclei the same 116 have cells as before, of the same two kinds.
+4. **The same field gives the same cells from every side.** Mirroring a field could change the last bit of its scale, and with it a border here and there. Both ends of an axis are now measured alike. And a molecule that lies exactly at the reach is now treated alike in memory and from disk.
+5. **As fast as before, with a sixth less memory.** With nuclei given, 18 runs on whole slides with 5 to 51 million molecules take 777 s (783 s before) on 16 threads, and the largest needs 6.5 GB in place of 7.7 GB. From disk no run needs more than 0.6 GB. Where nuclei are given on one side only, squares of 1 mm run ten times as fast, because the other side is no longer cut into far too many pieces.
+
+**Limits**
+1. **Single sets lose.** With half of the nuclei given 3 of 156 sets lose more than 0.03 at full depth, the most in kidney cancer (0.656 to 0.611), and 89 gain more than that. With a tenth 2 lose, one breast field 0.12, and 117 gain. With the nuclei of one side none loses, and 151 gain.
+2. **With all nuclei given, thin data are a trade.** At a tenth of the depth 8 of 156 sets lose more than 0.03, healthy kidney the most (0.635 to 0.561), and 7 gain as much; at a thirtieth 13 lose, one lung field 0.11, and 14 gain. On a whole colon slide at a tenth of the depth F1 falls from 0.542 to 0.530, because more cells are called without a given nucleus, and more than half of their molecules belong to no cell; at a thirtieth it falls from 0.472 to 0.442. The slides of ovary, prostate and brain stay as they were (within 0.002), and at a hundredth of the depth all four gain (0.462 to 0.483 in the mean).
+3. **In thin tissue a plain circle of 5 um around every nucleus is still ahead, with all nuclei given, as it was of 0.27.0.** On the blind section above the circle is ahead at full depth, too (0.686 against 0.676). On the 80 development squares of 1 mm from four sections with stained membranes, F1 outside of the nuclei lies 0.004 to 0.028 above it at full depth, but below it at a tenth of the depth by 0.032 in colon (14 molecules per cell), 0.012 in prostate, 0.008 in ovary and 0.007 in brain, and at a thirtieth by 0.051, 0.042, 0.021 and 0.069. The reach comes out too long there. A circle of 5 um is not the answer in general: it knows the unit and the size of the cells.
+4. **Nuclei drawn on noise beside thin tissue.** At a tenth of the depth the program keeps 98.5 % of the true nuclei (96.4 % before), and 2.5 % of those painted on the noise beside them (1.9 % before). At full depth 0.1 % of the painted ones are kept, as before.
+5. **Noise beside the tissue, where no nuclei are given,** gets cells in about as many sets as before (117 of 156 at full depth, 112 before), but fewer of them: 925 (1,820 before), at a tenth of the depth 1,337 (9,977 before). **Nuclei painted on such noise** make it worse in thin data: over 132 sets at a tenth of the depth 9,006 cells lie in the noise (5,598 before), at full depth 253 (306 before).
+6. **Small and thin fields take longer.** With nuclei given, 22 runs on slides thinned to less than 5 million molecules take 153 s in place of 112 s in all, as the hills are climbed three times and not twice. Fields in which the votes find no cells take two to three times as long (1,027 of them 709 s in place of 265 s, with and without painted nuclei), as crowds are asked for as well. From disk, too, nuclei cost more time: 53 million molecules of a prostate section take 110 to 123 s in place of 81 s on 8 threads, and 82 to 83 s in place of 66 s on 16. Without nuclei the times are the same.

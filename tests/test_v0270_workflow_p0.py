@@ -339,3 +339,25 @@ def test_sp02_large_int64_cell_id_geojson_no_overflow(tmp_path):
         _core.geojson_bytes(x, y, np.array([0], np.int64), np.array([x.size + 1], np.int64), np.array([base_id], np.int64), 0.5, 1)
     with pytest.raises(ValueError):
         _core.cell_hulls(x, y[:10], np.array([0], np.int64), np.array([5], np.int64), 0.5, 1)
+
+
+def test_sp05_stream_cosmx_pixel_parquet_with_z_warns_cleanly(tmp_path: Path):
+    """Streaming CosMx pixel-coordinate Parquet with Z and no pixel_size_um emits UserWarning instead of NameError."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    rng = np.random.default_rng(2805)
+    n = 120
+    inp = tmp_path / "cosmx_px_z.parquet"
+    pq.write_table(pa.table({
+        "x_global_px": pa.array(rng.uniform(0.0, 500.0, n)),
+        "y_global_px": pa.array(rng.uniform(0.0, 500.0, n)),
+        "z": pa.array(rng.uniform(0.0, 5.0, n)),
+        "target": pa.array([f"G{i % 6}" for i in range(n)], type=pa.string()),
+    }), inp)
+    import warnings as _w
+    with _w.catch_warnings(record=True) as caught:
+        _w.simplefilter("always")
+        res = septum.segment_stream(inp, output=tmp_path / "out", scratch=tmp_path / "scr", n_threads=2)
+    assert any("pixel coordinates" in str(w.message) for w in caught), f"Expected pixel coordinates warning, got {[str(w.message) for w in caught]}"
+    assert res.n_transcripts == n
