@@ -119,7 +119,20 @@ def _first(X: np.ndarray, Y: np.ndarray, code: np.ndarray, size: int) -> tuple[n
 
 def _frequent(X: np.ndarray, Y: np.ndarray, gene: np.ndarray, w: np.ndarray | None = None) -> np.ndarray:
     """Genes from the most to the least frequent; ties broken by first spatial appearance, never by label."""
-    count = np.bincount(gene) if w is None else np.bincount(gene, weights=w)
+    if w is None:
+        count = np.bincount(gene)
+    else:  # equal totals must tie whatever the units or row order
+        w = np.asarray(w, dtype=np.float64)
+        scale = float(np.max(np.abs(w))) if w.size else 0.0
+        if scale > 0.0 and np.isfinite(scale):
+            count = np.bincount(gene, weights=w / scale)
+            mx = float(np.max(np.abs(count))) if count.size else 0.0
+            if mx > 0.0 and np.isfinite(mx):
+                count = (count / mx).astype(np.float32)
+            else:
+                count = count.astype(np.float32)
+        else:
+            count = np.bincount(gene, weights=w).astype(np.float32)
     a, b = _first(X, Y, gene, count.size)
     return np.lexsort((b, a, -count)).astype(np.int64)
 
