@@ -1,5 +1,7 @@
 # SEPTUM
 
+Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
+
 **SEPTUM** assigns single-molecule spatial transcripts to cells in 2D and 3D with zero tuning knobs. It works across Xenium, CosMx, MERFISH and MERSCOPE, Stereo-seq (`.gem`/`.gem.gz`), 2 µm binned Visium HD directories, and Panbiota spatial `.pbx` files (with physical `cell/spatial` coordinates), either with nuclear stains or completely stain-free, in memory or streamed directly from disk.
 
 ![SEPTUM benchmark overview](figures/septum_overview.png)
